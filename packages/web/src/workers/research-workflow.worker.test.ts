@@ -1,12 +1,14 @@
 import { describe, it } from 'bun:test';
 import assert from 'node:assert/strict';
-import { serializeAnalysisRecord, parseAnalysisRecord, createAnalysisRecord } from '@phage-explorer/core';
+import { analysisJson, serializeAnalysisRecord, parseAnalysisRecord, createAnalysisRecord } from '@phage-explorer/core';
 import { executeResearchRequest, type ResearchPlanEdit } from './research-workflow.worker';
 import { importLocalGenomes, exportLocalGenomeBundle } from '../../../core/src/genome-import';
 import { serializeCommandPlan, parseCommandTape, COMMAND_LIMITS, type CommandPlan } from '../../../core/src/command-session';
 import { parseWorkflowResults, workflowResultIndex } from '../../../core/src/workflow-results';
 import { recordResearchPlan, replayResearchTape } from '../../../tui/src/research-replay';
 import { replaySpacerRecord, type SpacerGenome, type SpacerLibrary, type ReferenceSpacerHit } from '../../../core/src/analysis/spacer-reference';
+import { researchRNAParameters, researchSpacerParameters, researchPangenomeParameters, researchPhylogenyParameters } from '../keyboard/ResearchWorkflow';
+import type { RNAStructureAnalysis } from '../../../core/src/analysis/rna-structure';
 
 // Independently located 20-base targets: forward [4,24), reverse [34,54).
 // Both have guide-oriented 3-prime AGG; the reverse genomic flank is CCT.
@@ -289,6 +291,86 @@ describe('browser command plan authoring', () => {
     if (empty.type !== 'plan-reviewed') throw new Error('Expected empty draft');
     assert.deepEqual(empty.plan.commands, []);
     await assert.rejects(executeResearchRequest({ type: 'plan-record', content: serializeCommandPlan(empty.plan) }), /no planned commands/i);
+  });
+
+
+  it('appends source-bound form commands without execution and retains exact references through whole-plan replay', async () => {
+    const parsed = await importLocalGenomes({ name: 'form-plan.fa',
+      text: '>row [topology=circular]\nGAATTCAA\n>spacer [topology=linear]\n' + spacerGenome.sequence + '\n' });
+    const [row, spacer] = parsed.genomes.map(genome => genome.phage.localGenome!.contentId);
+    const libraryText = JSON.stringify(spacerLibrary, null, 2);
+    const plan: CommandPlan = { format: 'phage-explorer-command-plan', version: 1, name: 'Form-built experiment',
+      context: { bundle: exportLocalGenomeBundle(parsed.genomes) }, commands: [] };
+    const steps: CommandPlan['commands'] = [
+      { actionId: 'overlay.gcSkew', parameters: { contentId: row, windowSize: 4, stepSize: 4 } },
+      { actionId: 'overlay.rnaStructure', parameters: analysisJson(researchRNAParameters(row,
+        { geneId: null, start: 0, end: 6, strand: '+' },
+        { windowSize: 6, stepSize: 6, minLoopSize: 0, allowWobble: false, frame: 0, includeSynonymousStress: false })) },
+      { actionId: 'overlay.crispr', parameters: analysisJson(researchSpacerParameters(spacer,
+        libraryText, 'linear', { hostId: 'matched', maxMismatches: 0 })) },
+    ];
+    let content = serializeCommandPlan(plan);
+    for (const [index, step] of steps.entries()) {
+      const output = await executeResearchRequest({ type: 'plan-edit', content,
+        edit: { kind: 'set-step', index: null, actionId: step.actionId, parametersText: JSON.stringify(step.parameters) } });
+      if (output.type !== 'plan-reviewed') throw new Error('Appending a form must review without computing results.');
+      assert.equal('record' in output || 'result' in output, false);
+      assert.deepEqual(output.plan.context, plan.context);
+      assert.deepEqual(output.plan.commands, steps.slice(0, index + 1));
+      assert(output.plan.commands.every(step => !Object.hasOwn(step, 'expected')));
+      content = serializeCommandPlan(output.plan);
+    }
+    assert.deepEqual(plan.commands, [], 'Accepted edits never mutate the original draft.');
+    const completed = await executeResearchRequest({ type: 'plan-record', content });
+    if (completed.type !== 'plan-recorded') throw new Error('Expected computed plan');
+    const archive = await parseWorkflowResults(completed.result.allResultsJson);
+    assert.equal(archive.records.length, 3);
+    assert.deepEqual(archive.records[0].fields.windows.value, [
+      { start: 0, end: 4, g: 1, c: 0, resolvedBases: 4, skew: 1, cumulative: 1 },
+      { start: 4, end: 8, g: 0, c: 1, resolvedBases: 4, skew: -1, cumulative: 1 },
+    ]);
+    const rna = archive.records[1].fields.analysis.value as unknown as RNAStructureAnalysis;
+    assert.equal(rna.windows[0].sequence, 'GAAUUC');
+    assert.equal(rna.windows[0].structure, '((()))');
+    assert.deepEqual(rna.windows[0].pairs, [[0, 5], [1, 4], [2, 3]]);
+    assert.deepEqual((archive.records[2].fields.matches.value as unknown as ReferenceSpacerHit[])
+      .map(hit => [hit.start, hit.end, hit.strand, hit.pam.status]),
+      [[4, 24, '+', 'matched'], [34, 54, '-', 'matched']]);
+    assert.deepEqual(archive.records[2].inputs[1].data, spacerLibrary);
+    assert.equal((parseCommandTape(completed.result.tapeJson).commands[2].parameters as { libraryText: string }).libraryText, libraryText);
+    assert.equal((await replayResearchTape(completed.result.tapeJson, { captureResults: true })).allResultsJson,
+      completed.result.allResultsJson);
+  });
+
+  it('refuses uncaptured live sources in form appends, including same-accession and nested graph references', async () => {
+    const parsed = await importLocalGenomes({ name: 'captured.fa',
+      text: '>same\nGAATTCAA\n>second\nCCAATTAA\n>third\nGCAATTAA\n' });
+    const substituted = await importLocalGenomes({ name: 'replacement.fa', text: '>same\nGGAATTCC\n' });
+    const ids = parsed.genomes.map(genome => genome.phage.localGenome!.contentId);
+    const foreign = substituted.genomes[0].phage.localGenome!.contentId;
+    assert.equal(substituted.genomes[0].phage.accession, parsed.genomes[0].phage.accession);
+    assert.notEqual(foreign, ids[0]);
+    const plan: CommandPlan = { format: 'phage-explorer-command-plan', version: 1, name: 'Captured originals',
+      context: { bundle: exportLocalGenomeBundle(parsed.genomes) },
+      commands: [{ actionId: 'overlay.gcSkew', parameters: { contentId: ids[0], windowSize: 4, stepSize: 4 } }] };
+    const content = serializeCommandPlan(plan);
+    const graph = researchPangenomeParameters(ids,
+      { referenceId: 'local-' + ids[0], alignment: 'provided', terminalGaps: 'alleles' });
+    const foreignGraph = researchPangenomeParameters([ids[0], ids[1], foreign],
+      { referenceId: 'local-' + ids[0], alignment: 'provided', terminalGaps: 'alleles' });
+    const steps: CommandPlan['commands'] = [
+      { actionId: 'overlay.gcSkew', parameters: { contentId: foreign, windowSize: 4, stepSize: 4 } },
+      { actionId: 'overlay.dotPlot', parameters: { contentId: ids[0], comparisonContentId: foreign, bins: 2, window: 2 } },
+      { actionId: 'overlay.pangenomeGraph', parameters: analysisJson({ ...graph, annotation: { contentId: foreign, geneIds: null } }) },
+      { actionId: 'overlay.phylodynamics', parameters: analysisJson(researchPhylogenyParameters(foreignGraph,
+        'Declared example alignment', 'Synthetic columns, no biological homology claim')) },
+    ];
+    for (const step of steps) {
+      await assert.rejects(executeResearchRequest({ type: 'plan-edit', content,
+        edit: { kind: 'set-step', index: null, actionId: step.actionId, parametersText: JSON.stringify(step.parameters) } }),
+      /Step 2.*captured input bundle/);
+      assert.equal(serializeCommandPlan(plan), content);
+    }
   });
 
   it('terminates cancelled whole-plan work and ignores its late result before allowing a fresh worker', async () => {

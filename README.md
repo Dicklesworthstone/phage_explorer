@@ -1637,22 +1637,33 @@ workflow editor and native workflow commands.
    import a plan with **Review command plan JSON**, or choose **Make editable copy
    of loaded workflow**. Forking retains the recording's inputs and parameters
    while omitting its expected outputs. The original recording stays available
-   for replay with its original expectations.
-2. Inspect the captured genome identities, rename the plan, and append, edit,
-   duplicate, remove or reorder commands. The step editor accepts an explicit
-   action and JSON parameters. Every accepted change validates the complete plan
-   against the existing command adapters and its captured genome bundle. Apply
-   or discard an unfinished edit before continuing. Replacing an existing draft
-   requires reviewing the proposed replacement in the panel.
-3. Choose **Export editable command plan** to keep the unexecuted draft, or
+   for replay with its original expectations. If the captured genomes are not
+   already loaded, choose **Prepare plan genomes for import**, then **Add workflow
+   genomes** below. This restores the plan's own inputs for form editing through
+   the existing accession-collision controls.
+2. Use the scientific forms below the plan and choose **Add … to plan** to
+   append a saved view or an analysis with explicit settings. These controls
+   cover exact repeats, CDS analysis, dot plots, genome comparison, annotation
+   synteny, restriction digests, mosaic similarity, spacer comparison, RNA pairing,
+   non-B DNA, GC skew, reference-backed CDS analysis, pangenomes and linked
+   phylogeny. Reference files stay embedded in their requested parameters.
+   Adding a step validates the draft without running a command.
+3. Rename the plan, edit, duplicate, remove or reorder its steps as needed. The
+   JSON step editor remains available for exact parameter edits. Every accepted
+   change validates the complete plan against the command adapters and its
+   original captured genome bundle. Every selected source must belong to that
+   bundle, including comparison genomes and nested annotation/phylogeny inputs.
+   Apply or discard an unfinished edit before continuing. Replacing an existing
+   draft requires reviewing the proposed replacement in the panel.
+4. Choose **Export editable command plan** to keep the unexecuted draft, or
    **Compute command plan** to run it. The run uses the plan's embedded inputs and
    the same numerical producers as native recording. Saved views are recorded
    without moving the explorer.
-4. Use **Export computed workflow** for the replayable command tape and
+5. Use **Export computed workflow** for the replayable command tape and
    **Export all computed results** for every numerical record, including results
    preceding a final navigation command. These are newly computed baselines;
    they have not yet passed replay verification.
-5. Choose **Load computed workflow for replay**, then **Add workflow genomes**
+6. Choose **Load computed workflow for replay**, then **Add workflow genomes**
    and **Replay and verify loaded complete results**. This recomputes the
    recorded outputs through the existing browser workflow.
 

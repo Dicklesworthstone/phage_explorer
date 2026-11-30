@@ -36,6 +36,10 @@ const SPACER_LIBRARY: SpacerLibrary = {
 
 interface WorkflowFixture extends Window {
   workflowIds: string[];
+  workflowRequestTypes: string[];
+  addWorkflowCollision(): Promise<string>;
+  clearWorkflowGenomes(): void;
+  holdWorkflowParseReply: boolean;
   holdWorkflowReply: boolean;
   workflowReplyHeld: boolean;
   releaseWorkflowReply(): void;
@@ -75,7 +79,15 @@ const test = base.extend<{ workflowFixture: void }>({
             useLocalGenomes.getState().add(parsed, false, []);
             useLocalGenomes.getState().acknowledgeSelection(parsed.genomes[0].phage.id);
             window.workflowIds = parsed.genomes.map(g => g.phage.localGenome.contentId);
+            window.workflowRequestTypes = [];
+            window.clearWorkflowGenomes = () => useLocalGenomes.setState({ genomes: [] });
             window.removeWorkflowComparison = () => useLocalGenomes.setState({ genomes: [parsed.genomes[0]] });
+            window.addWorkflowCollision = async () => {
+              const changed = await importLocalGenomes({ name: 'replacement.fa',
+                text: '>row [topology=circular]\\nGGAATTCC\\n' });
+              useLocalGenomes.getState().add(changed, true, []);
+              return changed.genomes[0].phage.localGenome.contentId;
+            };
             window.addNonBSources = async () => {
               const motifs = await importLocalGenomes({ name: 'workflow-non-b.fa',
                 text: '>non-b-positive\\n' + 'G'.repeat(25) + '\\n>non-b-unresolved\\n' + 'N'.repeat(25) + '\\n' });
@@ -92,13 +104,20 @@ const test = base.extend<{ workflowFixture: void }>({
               constructor(url, options) {
                 super(url, options);
                 this.addEventListener('message', event => {
-                  if (!window.holdWorkflowReply || !['analysis', 'plan-recorded', 'plan-reviewed'].includes(event.data?.result?.type)) return;
+                  const type = event.data?.result?.type;
+                  if (!(window.holdWorkflowReply && ['analysis', 'plan-recorded', 'plan-reviewed'].includes(type))
+                    && !(window.holdWorkflowParseReply && type === 'parsed')) return;
                   window.holdWorkflowReply = false;
+                  window.holdWorkflowParseReply = false;
                   window.workflowReplyHeld = true;
                   const data = event.data;
                   event.stopImmediatePropagation();
                   window.releaseWorkflowReply = () => this.dispatchEvent(new MessageEvent('message', { data }));
                 });
+              }
+              postMessage(message, ...transfer) {
+                window.workflowRequestTypes.push(message?.type ?? 'untyped');
+                return super.postMessage(message, ...transfer);
               }
             };
             createRoot(document.getElementById('root')).render(<ResearchWorkflowPanel />);
@@ -747,6 +766,179 @@ test('reviews and computes an imported command plan, preserves completed outputs
   await page.getByRole('button', { name: 'Replay and verify loaded complete results', exact: true }).click();
   await expect(page.getByTestId('workflow-results-status')).toContainText('numerical output was verified');
   expect(await download(page, 'Export complete workflow results JSON')).toBe(archiveJson);
+});
+
+
+test('builds a complete scientific plan from forms without recording or running until explicitly requested', async ({ page }) => {
+  const [row, , spacer] = await page.evaluate(() => (window as unknown as WorkflowFixture).workflowIds);
+  await page.getByRole('button', { name: 'New plan from local genomes', exact: true }).click();
+  await expect(page.getByTestId('workflow-plan-review')).toContainText('0 requested commands');
+  const original = parseCommandPlan(await download(page, 'Export editable command plan'));
+  for (const name of ['Apply and record view', 'Run and record repeats', 'Run and record CDS analysis', 'Run and record GC skew']) {
+    await expect(page.getByRole('button', { name, exact: true })).toBeDisabled();
+  }
+
+  await page.getByLabel('Workflow GC-skew window (bp)', { exact: true }).fill('4');
+  await page.getByLabel('Workflow GC-skew step (bp)', { exact: true }).fill('4');
+  await page.getByRole('button', { name: 'Add GC skew to plan', exact: true }).click();
+  await expect(page.getByTestId('workflow-plan-review')).toContainText('1 requested commands');
+  await page.getByLabel('Workflow RNA end (inclusive)', { exact: true }).fill('6');
+  await page.getByLabel('Workflow RNA window (bases)', { exact: true }).fill('6');
+  await page.getByLabel('Workflow RNA step (bases)', { exact: true }).fill('6');
+  await page.getByLabel('Workflow RNA minimum loop (bases)', { exact: true }).fill('0');
+  await page.getByRole('checkbox', { name: 'Allow GU wobble in workflow RNA folds', exact: true }).uncheck();
+  await page.getByRole('button', { name: 'Add RNA pairing to plan', exact: true }).click();
+  await expect(page.getByTestId('workflow-plan-review')).toContainText('2 requested commands');
+
+  await page.getByLabel('Workflow genome', { exact: true }).selectOption(spacer);
+  const libraryText = JSON.stringify(SPACER_LIBRARY, null, 2);
+  await page.getByLabel('Workflow spacer reference library JSON', { exact: true }).setInputFiles({
+    name: 'plan-spacers.json', mimeType: 'application/json', buffer: Buffer.from(libraryText),
+  });
+  await expect(page.getByTestId('workflow-spacer-draft')).toContainText(SPACER_LIBRARY.name);
+  await page.getByRole('combobox', { name: 'Workflow spacer host scope', exact: true }).selectOption('one');
+  await page.getByRole('button', { name: 'Add spacer comparison to plan', exact: true }).click();
+  await expect(page.getByTestId('workflow-plan-review')).toContainText('3 requested commands');
+  await expect(page.getByTestId('workflow-status')).toContainText('0 recorded commands');
+  await expect(page.getByTestId('workflow-result')).toHaveCount(0);
+  await expect(page.getByTestId('workflow-plan-output')).toHaveCount(0);
+  expect(await page.evaluate(() => (window as unknown as WorkflowFixture).workflowRequestTypes)).toEqual([
+    'plan-review', 'plan-edit', 'plan-edit', 'plan-edit',
+  ]);
+
+  const plan = parseCommandPlan(await download(page, 'Export editable command plan'));
+  expect(plan.context).toEqual(original.context);
+  expect(plan.commands.map(step => step.actionId)).toEqual(['overlay.gcSkew', 'overlay.rnaStructure', 'overlay.crispr']);
+  expect(plan.commands.every(step => !Object.hasOwn(step, 'expected'))).toBe(true);
+  expect(plan.commands[0].parameters).toEqual({ contentId: row, windowSize: 4, stepSize: 4 });
+  expect(plan.commands[1].parameters).toMatchObject({ contentId: row, geneId: null, start: 0, end: 6, strand: '+',
+    options: { windowSize: 6, stepSize: 6, minLoopSize: 0, allowWobble: false } });
+  expect(plan.commands[2].parameters).toEqual({ contentId: spacer, libraryText, topology: 'linear', hostId: 'one', maxMismatches: 0 });
+
+  await page.getByRole('button', { name: 'Compute command plan', exact: true }).click();
+  await expect(page.getByTestId('workflow-plan-output')).toContainText('3 commands');
+  const archiveText = await download(page, 'Export all computed results');
+  const archive = await parseWorkflowResults(archiveText);
+  expect(archive.records[0].fields.windows.value).toEqual([
+    { start: 0, end: 4, g: 1, c: 0, resolvedBases: 4, skew: 1, cumulative: 1 },
+    { start: 4, end: 8, g: 0, c: 1, resolvedBases: 4, skew: -1, cumulative: 1 },
+  ]);
+  const rna = archive.records[1].fields.analysis.value as unknown as RNAStructureAnalysis;
+  expect(rna.windows[0].sequence).toBe('GAAUUC');
+  expect(rna.windows[0].pairs).toEqual([[0, 5], [1, 4], [2, 3]]);
+  expect((archive.records[2].fields.matches.value as unknown as ReferenceSpacerHit[])
+    .map(hit => [hit.start, hit.end, hit.strand, hit.pam.status])).toEqual([[4, 24, '+', 'matched'], [34, 54, '-', 'matched']]);
+  await page.getByRole('button', { name: 'Load computed workflow for replay', exact: true }).click();
+  await expect(page.getByTestId('workflow-status')).toContainText('3 recorded commands');
+  await page.getByRole('button', { name: 'Replay and verify loaded complete results', exact: true }).click();
+  await expect(page.getByTestId('workflow-results-status')).toContainText('numerical output was verified');
+  expect(await download(page, 'Export complete workflow results JSON')).toBe(archiveText);
+});
+
+test('restores captured plan genomes by explicit review and import before appending forms in a fresh session', async ({ page }) => {
+  await page.evaluate(() => (window as unknown as WorkflowFixture).clearWorkflowGenomes());
+  const sources = await importLocalGenomes({ name: 'incoming-plan.fa', text: '>PLAN_ONLY [topology=linear]\nNNNNGGCCGGGG\n' });
+  const id = sources.genomes[0].phage.localGenome!.contentId;
+  const incoming: CommandPlan = {
+    format: 'phage-explorer-command-plan', version: 1, name: 'Captured sources from another session',
+    context: { bundle: exportLocalGenomeBundle(sources.genomes) }, commands: [],
+  };
+  await page.getByLabel('Review command plan JSON (up to 10 MiB)', { exact: true }).setInputFiles({
+    name: 'incoming-plan.json', mimeType: 'application/json', buffer: Buffer.from(serializeCommandPlan(incoming)),
+  });
+  await expect(page.getByTestId('workflow-plan-review')).toContainText('PLAN_ONLY');
+  await expect(page.getByTestId('workflow-plan-review')).toContainText('0 requested commands');
+  const source = page.getByLabel('Workflow genome', { exact: true });
+  await expect(source).toBeDisabled();
+  await expect(source.locator('option')).toHaveCount(0);
+  const accepted = await download(page, 'Export editable command plan');
+
+  const prepare = page.getByRole('button', { name: 'Prepare plan genomes for import', exact: true });
+  const add = page.getByRole('button', { name: 'Add workflow genomes', exact: true });
+  await prepare.click();
+  await expect(add).toBeEnabled();
+  await expect(page.getByText('1 bundled genomes validated. Adding them is separate from running any recorded command.', { exact: true })).toBeVisible();
+  await expect(source.locator('option')).toHaveCount(0); // Review does not admit or replace live sources.
+
+  // A cancelled reparse must preserve the already accepted genome review.
+  await page.evaluate(() => { (window as unknown as WorkflowFixture).holdWorkflowParseReply = true; });
+  await prepare.click();
+  await expect.poll(() => page.evaluate(() => (window as unknown as WorkflowFixture).workflowReplyHeld)).toBe(true);
+  await expect(add).toHaveCount(1);
+  await page.getByRole('button', { name: 'Cancel current work', exact: true }).click();
+  await page.evaluate(() => (window as unknown as WorkflowFixture).releaseWorkflowReply());
+  await expect(add).toBeEnabled();
+  await expect(source.locator('option')).toHaveCount(0);
+  expect(await download(page, 'Export editable command plan')).toBe(accepted);
+
+  await add.click();
+  await expect(source).toBeEnabled();
+  await source.selectOption(id);
+  await expect(source.locator('option')).toHaveCount(1);
+  await page.getByLabel('Workflow GC-skew window (bp)', { exact: true }).fill('4');
+  await page.getByLabel('Workflow GC-skew step (bp)', { exact: true }).fill('4');
+  await page.getByRole('button', { name: 'Add GC skew to plan', exact: true }).click();
+  await expect(page.getByTestId('workflow-plan-review')).toContainText('1 requested commands');
+  const edited = parseCommandPlan(await download(page, 'Export editable command plan'));
+  expect(edited.context).toEqual(incoming.context);
+  expect(edited.commands).toEqual([{ actionId: 'overlay.gcSkew', parameters: { contentId: id, windowSize: 4, stepSize: 4 } }]);
+  await expect(page.getByTestId('workflow-status')).toContainText('0 recorded commands');
+  await expect(page.getByTestId('workflow-result')).toHaveCount(0);
+  await expect(page.getByTestId('workflow-plan-output')).toHaveCount(0);
+  expect(await page.evaluate(() => (window as unknown as WorkflowFixture).workflowRequestTypes)).toEqual([
+    'plan-review', 'parse', 'parse', 'plan-edit',
+  ]);
+});
+
+test('preserves captured plans, original recordings and complete results on rejected or cancelled form appends', async ({ page }) => {
+  const original = await captureMixed(page);
+  const [row] = await page.evaluate(() => (window as unknown as WorkflowFixture).workflowIds);
+  await page.getByRole('button', { name: 'Replay and retain all results', exact: true }).click();
+  await expect(page.getByTestId('workflow-results-status')).toContainText('Every command completed');
+  const originalArchive = await download(page, 'Export complete workflow results JSON');
+  await page.getByRole('button', { name: 'Make editable copy of loaded workflow', exact: true }).click();
+  await expect(page.getByTestId('workflow-plan-review')).toContainText('3 requested commands');
+  await page.getByRole('button', { name: 'Compute command plan', exact: true }).click();
+  await expect(page.getByTestId('workflow-plan-output')).toContainText('3 commands');
+  const computed = await download(page, 'Export all computed results');
+
+  await page.getByLabel('Workflow GC-skew window (bp)', { exact: true }).fill('4');
+  await page.getByLabel('Workflow GC-skew step (bp)', { exact: true }).fill('4');
+  const append = page.getByRole('button', { name: 'Add GC skew to plan', exact: true });
+  await append.click();
+  await expect(page.getByTestId('workflow-plan-review')).toContainText('4 requested commands');
+  const accepted = await download(page, 'Export editable command plan');
+  await expect(page.getByTestId('workflow-plan-output-identity')).toContainText('draft has changed');
+  expect(await download(page, 'Export research workflow')).toBe(original.tape);
+  expect(await download(page, 'Export complete workflow results JSON')).toBe(originalArchive);
+  expect(await download(page, 'Export all computed results')).toBe(computed);
+
+  const replacement = await page.evaluate(() => (window as unknown as WorkflowFixture).addWorkflowCollision());
+  expect(replacement).not.toBe(row);
+  await page.getByLabel('Workflow genome', { exact: true }).selectOption(replacement);
+  await append.click();
+  await expect(page.getByRole('alert')).toContainText('Step 5');
+  await expect(page.getByRole('alert')).toContainText('captured input bundle');
+  expect(await download(page, 'Export editable command plan')).toBe(accepted);
+  expect(await download(page, 'Export all computed results')).toBe(computed);
+
+  await page.getByLabel('Workflow genome', { exact: true }).selectOption(row);
+  await page.getByLabel('Workflow GC-skew window (bp)', { exact: true }).fill('0');
+  await expect(append).toBeDisabled();
+  await page.getByLabel('Workflow GC-skew window (bp)', { exact: true }).fill('4');
+  await page.getByLabel('Command plan name', { exact: true }).fill('Unapplied name');
+  await expect(append).toBeDisabled();
+  await page.getByRole('button', { name: 'Discard name edit', exact: true }).click();
+
+  await page.evaluate(() => { (window as unknown as WorkflowFixture).holdWorkflowReply = true; });
+  await append.click();
+  await expect.poll(() => page.evaluate(() => (window as unknown as WorkflowFixture).workflowReplyHeld)).toBe(true);
+  await page.getByRole('button', { name: 'Cancel current work', exact: true }).click();
+  await page.evaluate(() => (window as unknown as WorkflowFixture).releaseWorkflowReply());
+  expect(await download(page, 'Export editable command plan')).toBe(accepted);
+  expect(await download(page, 'Export research workflow')).toBe(original.tape);
+  expect(await download(page, 'Export complete workflow results JSON')).toBe(originalArchive);
+  expect(await download(page, 'Export all computed results')).toBe(computed);
 });
 
 test('forks and edits a browser command plan without relabeling recorded results or accepting invalid and cancelled edits', async ({ page }) => {

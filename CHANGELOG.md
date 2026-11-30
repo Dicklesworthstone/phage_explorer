@@ -88,6 +88,13 @@ All notable changes to [Phage Explorer](https://github.com/Dicklesworthstone/pha
 
 ### Editable browser command plans
 
+- Append unexecuted plan steps from the existing scientific forms, including
+  embedded codon/spacer references, without writing parameter JSON. Validate
+  exact captured input ownership before accepting a step; keep immediate
+  recording actions separate from draft authoring.
+- Prepare an imported plan's embedded genomes for explicit admission through the
+  existing source/collision controls. Preserve the prior input review on failed
+  or cancelled preparation; imported plans can then use the same forms.
 - Create a draft from imported genomes, import a portable plan, or make an
   editable copy of a loaded recording while keeping its original expectations
   available for replay.

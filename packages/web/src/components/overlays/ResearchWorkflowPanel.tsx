@@ -609,6 +609,9 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
   const active = state.mode === 'recording';
   const planDirty = planStepEdit !== null || !!planReview && planName !== planReview.review.plan.name;
   const planLocked = busy || active || planReplacement !== null;
+  const canAppendPlan = !!planReview && !planLocked && !planDirty
+    && planReview.review.plan.commands.length < COMMAND_LIMITS.commands;
+  const formLocked = busy || (!active && !canAppendPlan);
   const invoke = (action: () => void | Promise<void>) => {
     setError(null);
     void Promise.resolve().then(action).catch(cause => { if (!(cause instanceof DOMException && cause.name === 'AbortError')) setError(workflow.commands.getSnapshot().error ?? (cause instanceof Error ? cause.message : String(cause))); });
@@ -681,6 +684,21 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
       if (inputOperation.current === controller) { inputOperation.current = null; setInputBusy(false); }
     }
   };
+  const appendPlanButton = (label: string, actionId: string, parameters: (() => unknown) | null): React.ReactElement => (
+    <button type="button" disabled={!canAppendPlan || !parameters} onClick={() => {
+      if (!canAppendPlan || !parameters || !planReview || inputOperation.current
+        || workflow.commands.getSnapshot().mode !== 'idle') return;
+      try {
+        // Preserve finite JSON values, exact form settings and captured sources.
+        // Start ownership in this click so closing or cancelling cannot race it.
+        const parametersText = JSON.stringify(analysisJson(parameters()));
+        void changePlan({ type: 'plan-edit', content: planReview.content,
+          edit: { kind: 'set-step', index: null, actionId, parametersText } });
+      } catch (cause) {
+        setError(cause instanceof Error ? cause.message : String(cause));
+      }
+    }}>Add {label} to plan</button>
+  );
   const editPlan = (edit: ResearchPlanEdit) => {
     if (planReview) void changePlan({ type: 'plan-edit', content: planReview.content, edit });
   };
@@ -695,6 +713,36 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
       format: 'phage-explorer-command-plan', version: 1, name: 'Private analysis plan',
       context: { bundle: exportLocalGenomeBundle(genomes) }, commands: [],
     }) }, true));
+  };
+  const preparePlanGenomes = async () => {
+    if (planLocked || planDirty || !planReview || inputOperation.current
+      || workflow.commands.getSnapshot().mode !== 'idle') return;
+    const context = planReview.review.plan.context;
+    if (!context || typeof context !== 'object' || Array.isArray(context) || typeof context.bundle !== 'string') {
+      setError('The reviewed command plan has no captured genome bundle.'); return;
+    }
+    const expected = planReview.review.genomes.map(source => source.contentId).sort();
+    const controller = new AbortController(); inputOperation.current = controller;
+    setInputBusy(true); setError(null); setPlanNotice('Reading the captured plan genomes for import review.');
+    try {
+      const parsed = await runResearchWorker({ type: 'parse',
+        input: { name: 'workflow-plan-genomes.json', text: context.bundle } }, controller.signal);
+      if (inputOperation.current !== controller || controller.signal.aborted) return;
+      if (parsed.type !== 'parsed') throw new Error('Expected parsed command plan genomes.');
+      const actual = parsed.result.genomes.map(source => source.phage.localGenome?.contentId).sort();
+      if (actual.length !== expected.length || actual.some((id, index) => id !== expected[index])) {
+        throw new Error('Parsed genomes do not match the reviewed plan inputs.');
+      }
+      setReview(parsed.result); setCollisions(false);
+      setPlanNotice('Captured plan genomes are ready for review. Choose Add workflow genomes below to make them available to the forms.');
+    } catch (cause) {
+      if (inputOperation.current === controller && !controller.signal.aborted) {
+        setError(cause instanceof Error ? cause.message : 'Captured plan genomes could not be read.');
+        setPlanNotice('Import preparation failed. The preceding genome review and completed outputs are unchanged.');
+      }
+    } finally {
+      if (inputOperation.current === controller) { inputOperation.current = null; setInputBusy(false); }
+    }
   };
   const recordPlan = () => {
     if (planLocked || planDirty || !planReview || !planReview.review.plan.commands.length) return;
@@ -771,7 +819,7 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
     });
   };
   const loadReference = async (file: File | undefined) => {
-    if (!file || busy || !active) return;
+    if (!file || formLocked) return;
     inputOperation.current?.abort();
     const controller = new AbortController(); inputOperation.current = controller;
     setInputBusy(true); setError(null);
@@ -788,7 +836,7 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
     } finally { if (inputOperation.current === controller) { inputOperation.current = null; setInputBusy(false); } }
   };
   const loadSpacerLibrary = async (file: File | undefined) => {
-    if (!file || busy || !active) return;
+    if (!file || formLocked) return;
     inputOperation.current?.abort();
     const controller = new AbortController(); inputOperation.current = controller;
     setInputBusy(true); setError(null);
@@ -876,6 +924,10 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
         <ul aria-label="Command plan genomes">{planReview.review.genomes.map(source => <li key={source.contentId}>
           {source.accession} · {source.bases} bases · {source.mappedFeatures} mapped features · <code style={{ overflowWrap: 'anywhere' }}>{source.contentId}</code>
         </li>)}</ul>
+        <button type="button" disabled={planLocked || planDirty} onClick={() => { void preparePlanGenomes(); }}>
+          Prepare plan genomes for import
+        </button>
+        <p>If captured inputs are missing from the forms, prepare them and choose Add workflow genomes below. This imports the exact plan inputs without computing the plan.</p>
         <ol aria-label="Planned workflow commands">{planReview.review.plan.commands.map((command, index) => <li key={index}>
           {ActionRegistry[command.actionId as keyof typeof ActionRegistry]?.title ?? command.actionId}
           <details><summary>Requested parameters</summary><pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', maxHeight: '12rem', overflow: 'auto' }}>
@@ -944,7 +996,10 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
     {review && <div><p>{review.genomes.length} bundled genomes validated. Adding them is separate from running any recorded command.</p>
       <label><input type="checkbox" checked={collisions} onChange={event => setCollisions(event.target.checked)} /> Keep distinct records with matching accessions</label>
       <button type="button" disabled={busy || active} onClick={() => invoke(() => { useLocalGenomes.getState().add(review, collisions, usePhageStore.getState().phages); setReview(null); })}>Add workflow genomes</button></div>}
-    <fieldset disabled={busy || !active || !genome} style={{ display: 'grid', gap: '.5rem' }}><legend>Record content-bound commands</legend>
+    {planReview && <p>Use the forms below to add steps to <strong>{planReview.review.plan.name}</strong> without running them.
+      Every selected genome must belong to that plan's captured inputs. Choose <strong>Compute command plan</strong> when ready.
+      The original recording and completed results stay available.</p>}
+    <fieldset disabled={formLocked || !genome} style={{ display: 'grid', gap: '.5rem' }}><legend>Configure content-bound commands</legend>
       <label htmlFor="workflow-genome">Workflow genome</label><select id="workflow-genome" value={selected} onChange={event => { setSelected(event.target.value); setGene('all'); setPosition('0'); setRepeatTopology('linear'); }}>
         {genomes.map(g => <option key={g.phage.id} value={g.phage.localGenome!.contentId}>{g.phage.name}</option>)}</select>
       <label htmlFor="workflow-cds">Workflow CDS</label><select id="workflow-cds" value={gene} onChange={event => { setGene(event.target.value); const g = genome?.phage.genes.find(g => g.id === Number(event.target.value)); if (g) setPosition(String(mode === 'aa' ? Math.floor(g.startPos / 3) : g.startPos)); }}>
@@ -953,10 +1008,11 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
       <p>Positions are base offsets in DNA/dual views and residue offsets in amino-acid view. CDS extraction uses the recorded annotation, independently of the displayed frame.</p>
       <label htmlFor="workflow-mode">Workflow view mode</label><select id="workflow-mode" value={mode} onChange={event => setMode(event.target.value as ResearchView['viewMode'])}><option value="dna">DNA</option><option value="aa">Amino acids</option><option value="dual">Dual</option></select>
       <label htmlFor="workflow-frame">Workflow reading frame</label><select id="workflow-frame" value={frame} onChange={event => setFrame(Number(event.target.value) as ResearchView['readingFrame'])}>{[0, 1, 2, -1, -2, -3].map(value => <option key={value} value={value}>{value}</option>)}</select>
-      <button type="button" onClick={() => invoke(() => workflow.commands.dispatch(ActionIds.NavGoto, analysisJson(view())))}>Apply and record view</button>
+      <button type="button" disabled={!active} onClick={() => invoke(() => workflow.commands.dispatch(ActionIds.NavGoto, analysisJson(view())))}>Apply and record view</button>
+      {appendPlanButton('saved view', ActionIds.NavGoto, genome ? view : null)}
       <label>Workflow minimum repeat arm <input type="number" min={4} max={256} value={minimum} onChange={event => setMinimum(event.target.value)} /></label>
       <label>Workflow maximum repeat gap <input type="number" min={0} max={100000} value={gap} onChange={event => setGap(event.target.value)} /></label>
-      <button type="button" onClick={() => invoke(() => workflow.commands.dispatch(ActionIds.OverlayRepeats, { contentId: selected, minLength: minimum.trim() ? Number(minimum) : NaN, maxGap: gap.trim() ? Number(gap) : NaN }))}>Run and record repeats</button>
+      <button type="button" disabled={!active} onClick={() => invoke(() => workflow.commands.dispatch(ActionIds.OverlayRepeats, { contentId: selected, minLength: minimum.trim() ? Number(minimum) : NaN, maxGap: gap.trim() ? Number(gap) : NaN }))}>Run and record repeats</button>
       <label>Workflow exact pair limit <input type="number" min={1} max={20000} value={pairLimit} onChange={event => setPairLimit(event.target.value)} /></label>
       <label htmlFor="workflow-repeat-topology">Exact repeat input topology</label>
       <select id="workflow-repeat-topology" value={repeatTopology} onChange={event => setRepeatTopology(event.target.value as typeof repeatTopology)}>
@@ -975,10 +1031,14 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
         const task = workflow.commands.dispatch(ActionIds.OverlayRepeats, parameters);
         invoke(() => task);
       }}>Run and record exact repeat pairs</button>
-      <button type="button" onClick={() => invoke(() => workflow.commands.dispatch(ActionIds.OverlayCodonAdaptation, { contentId: selected, geneId: gene === 'all' ? null : Number(gene) }))}>Run and record CDS analysis</button>
+      {appendPlanButton('exact repeat pairs', ActionIds.OverlayRepeats, exactRepeatDraft.options
+        ? () => ({ contentId: selected, method: 'exact-pairs', ...exactRepeatDraft.options }) : null)}
+      <button type="button" disabled={!active} onClick={() => invoke(() => workflow.commands.dispatch(ActionIds.OverlayCodonAdaptation, { contentId: selected, geneId: gene === 'all' ? null : Number(gene) }))}>Run and record CDS analysis</button>
+      {appendPlanButton('illustrative CDS analysis', ActionIds.OverlayCodonAdaptation,
+        genome ? () => ({ contentId: selected, geneId: gene === 'all' ? null : Number(gene) }) : null)}
       <p>The CDS button above uses the existing illustrative host model. It is not the reference-backed command below.</p>
     </fieldset>
-    <fieldset disabled={busy || !active || !genome} style={{ display: 'grid', gap: '.5rem' }}><legend>Record portable dot plots</legend>
+    <fieldset disabled={formLocked || !genome} style={{ display: 'grid', gap: '.5rem' }}><legend>Record portable dot plots</legend>
       <p>Row/Y: {genome?.phage.name ?? 'select a workflow genome above'}. Column/X is chosen below, in that order. Linear windows are sampled even for circular input; a dot plot is not an alignment or an exhaustive repeat annotation.</p>
       <label htmlFor="workflow-dot-comparison">Workflow dot-plot comparison</label>
       <select id="workflow-dot-comparison" value={dotComparison} onChange={event => setDotComparison(event.target.value)}>
@@ -995,8 +1055,9 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
         const task = workflow.commands.dispatch(ActionIds.OverlayDotPlot, analysisJson(dotDraft.parameters));
         invoke(() => task);
       }}>Run and record dot plot</button>
+      {appendPlanButton('dot plot', ActionIds.OverlayDotPlot, dotDraft.parameters ? () => dotDraft.parameters : null)}
     </fieldset>
-    <fieldset disabled={busy || !active || !genome} style={{ display: 'grid', gap: '.5rem' }}><legend>Record complete genome comparisons</legend>
+    <fieldset disabled={formLocked || !genome} style={{ display: 'grid', gap: '.5rem' }}><legend>Record complete genome comparisons</legend>
       <p>Genome A: {genome?.phage.name ?? 'select a workflow genome above'}. Choose genome B explicitly. Input order, complete bases and captured annotations are retained; the same genome in both roles is a self-comparison control.</p>
       <label htmlFor="workflow-comparison-genome">Workflow comparison genome B</label>
       <select id="workflow-comparison-genome" value={comparisonId} onChange={event => setComparisonId(event.target.value)}>
@@ -1015,8 +1076,9 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
         const task = workflow.commands.dispatch(ActionIds.OverlayComparison, analysisJson(comparisonDraft.parameters));
         invoke(() => task);
       }}>Run and record complete comparison</button>
+      {appendPlanButton('genome comparison', ActionIds.OverlayComparison, comparisonDraft.parameters ? () => comparisonDraft.parameters : null)}
     </fieldset>
-    <fieldset disabled={busy || !active || !genome} style={{ display: 'grid', gap: '.5rem' }}><legend>Record annotation-order synteny</legend>
+    <fieldset disabled={formLocked || !genome} style={{ display: 'grid', gap: '.5rem' }}><legend>Record annotation-order synteny</legend>
       <p>Query: {genome?.phage.name ?? 'select a workflow genome above'}. Compare the exact captured annotation rows in their original order.
         Both inputs need annotations; FASTA alone supplies none. Selecting the same source in both roles is an explicit control.</p>
       <label htmlFor="workflow-synteny-reference">Workflow synteny reference</label>
@@ -1035,8 +1097,9 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
         const task = workflow.commands.dispatch(ActionIds.OverlaySynteny, analysisJson(syntenyDraft.parameters));
         invoke(() => task);
       }}>Run and record annotation synteny</button>
+      {appendPlanButton('annotation synteny', ActionIds.OverlaySynteny, syntenyDraft.parameters ? () => syntenyDraft.parameters : null)}
     </fieldset>
-    <fieldset disabled={busy || !active || !genome} style={{ display: 'grid', gap: '.5rem' }}><legend>Record restriction digests</legend>
+    <fieldset disabled={formLocked || !genome} style={{ display: 'grid', gap: '.5rem' }}><legend>Record restriction digests</legend>
       <p>Input: {genome?.phage.name ?? 'select a workflow genome above'}. Ideal complete digestion only, not measured gel mobility, partial digestion or methylation sensitivity.</p>
       <label>Workflow digest enzymes <input value={digestNames} onChange={event => setDigestNames(event.target.value)} /></label>
       <details><summary>Bundled enzyme names</summary><p>{RESTRICTION_ENZYMES.map(enzyme => enzyme.name).join(', ')}</p></details>
@@ -1051,8 +1114,9 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
         const task = workflow.commands.dispatch(ActionIds.OverlayGel, analysisJson(digestDraft.parameters));
         invoke(() => task);
       }}>Run and record restriction digest</button>
+      {appendPlanButton('restriction digest', ActionIds.OverlayGel, digestDraft.parameters ? () => digestDraft.parameters : null)}
     </fieldset>
-    <fieldset disabled={busy || !active || !genome} style={{ display: 'grid', gap: '.5rem' }}><legend>Record mosaic reference similarity</legend>
+    <fieldset disabled={formLocked || !genome} style={{ display: 'grid', gap: '.5rem' }}><legend>Record mosaic reference similarity</legend>
       <p>Query: {genome?.phage.name ?? 'select a workflow genome above'}. Choose up to 30 other imported genomes below.
         Complete supplied sequences are stored once in the workflow bundle; each command records the selected content identities and all effective settings.</p>
       <div style={{ maxHeight: 180, overflowY: 'auto' }}>{genomes.filter(g => g.phage.localGenome!.contentId !== selected).map(g => {
@@ -1079,8 +1143,9 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
         const task = workflow.commands.dispatch(ActionIds.OverlayMosaicRadar, analysisJson(mosaicDraft.parameters));
         invoke(() => task);
       }}>Run and record mosaic similarity</button>
+      {appendPlanButton('mosaic similarity', ActionIds.OverlayMosaicRadar, mosaicDraft.parameters ? () => mosaicDraft.parameters : null)}
     </fieldset>
-    <fieldset disabled={busy || !active || !genome} style={{ display: 'grid', gap: '.5rem' }}><legend>Record sourced spacer comparisons</legend>
+    <fieldset disabled={formLocked || !genome} style={{ display: 'grid', gap: '.5rem' }}><legend>Record sourced spacer comparisons</legend>
       <p>Query: {genome?.phage.name ?? 'select a workflow genome above'}. Import the same versioned host/array library used by the CRISPR spacer view.
         The exact library travels with each command; replay does not fetch references or follow a file path.</p>
       <label>Workflow spacer reference library JSON <input type="file" accept=".json,application/json" onChange={event => {
@@ -1108,10 +1173,11 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
         const task = workflow.commands.dispatch(ActionIds.OverlayCRISPR, analysisJson(spacerDraft.parameters));
         invoke(() => task);
       }}>Run and record spacer comparison</button>
+      {appendPlanButton('spacer comparison', ActionIds.OverlayCRISPR, spacerDraft.parameters ? () => spacerDraft.parameters : null)}
       <p>Libraries are limited to 2 MiB. All recorded commands and embedded inputs together must fit the 10 MiB workflow limit.
         Search budgets fail explicitly without accepting a partial result.</p>
     </fieldset>
-    <fieldset disabled={busy || !active || !genome} style={{ display: 'grid', gap: '.5rem' }}><legend>Record RNA pairing intervals</legend>
+    <fieldset disabled={formLocked || !genome} style={{ display: 'grid', gap: '.5rem' }}><legend>Record RNA pairing intervals</legend>
       <p>Input: {genome?.phage.name ?? 'select a workflow genome above'}. Choose a genomic interval or one annotated CDS.
         Joined and reverse-strand CDS use their extracted transcript coordinates after codon_start.</p>
       <label>Workflow RNA source <select value={rnaGene} onChange={event => setRnaGene(event.target.value)}>
@@ -1148,8 +1214,9 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
         const task = workflow.commands.dispatch(ActionIds.OverlayRNAStructure, analysisJson(rnaDraft.parameters));
         invoke(() => task);
       }}>Run and record RNA pairing</button>
+      {appendPlanButton('RNA pairing', ActionIds.OverlayRNAStructure, rnaDraft.parameters ? () => rnaDraft.parameters : null)}
     </fieldset>
-    <fieldset disabled={busy || !active || !genome} style={{ display: 'grid', gap: '.5rem' }}><legend>Record non-B DNA motif candidates</legend>
+    <fieldset disabled={formLocked || !genome} style={{ display: 'grid', gap: '.5rem' }}><legend>Record non-B DNA motif candidates</legend>
       <p>Query: {genome?.phage.name ?? 'select a workflow genome above'}. Scan the complete captured sequence with explicit G4, Z-DNA and inverted-repeat settings.</p>
       {NON_B_SETTINGS.map(field => <label key={field.key}>Workflow {field.label} <input type="number" min={field.min} max={field.max} step={field.step}
         value={nonBSettings[field.key]} onChange={event => setNonBSettings(before => ({ ...before, [field.key]: event.target.value }))} /></label>)}
@@ -1159,11 +1226,12 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
         const task = workflow.commands.dispatch(ActionIds.OverlayNonBDNA, analysisJson(nonBDraft.parameters));
         invoke(() => task);
       }}>Run and record non-B DNA</button>
+      {appendPlanButton('non-B DNA', ActionIds.OverlayNonBDNA, nonBDraft.parameters ? () => nonBDraft.parameters : null)}
       <p>These are sequence-based candidates, not observed DNA structures. The scan is linear, including for circular source annotations.
         Unresolved windows remain outside reported G4/Z-DNA coverage. Up to 1,000,000 bases and 20,000 combined candidates are supported;
         an excessive computation fails without accepting a partial result.</p>
     </fieldset>
-    <fieldset disabled={busy || !active || !genome} style={{ display: 'grid', gap: '.5rem' }}><legend>Record portable GC skew</legend>
+    <fieldset disabled={formLocked || !genome} style={{ display: 'grid', gap: '.5rem' }}><legend>Record portable GC skew</legend>
       <p>Query: {genome?.phage.name ?? 'select a workflow genome above'}. Complete linear windows only; topology is not inferred from a circular annotation.</p>
       <label>Workflow GC-skew window (bp) <input type="number" min={1} max={1000000} value={gcWindow} onChange={event => setGcWindow(event.target.value)} /></label>
       <label>Workflow GC-skew step (bp) <input type="number" min={1} max={5000000} value={gcStep} onChange={event => setGcStep(event.target.value)} /></label>
@@ -1173,10 +1241,12 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
         const task = workflow.commands.dispatch(ActionIds.OverlayGCSkew, { contentId: selected, ...gcDraft.options });
         invoke(() => task);
       }}>Run and record GC skew</button>
+      {appendPlanButton('GC skew', ActionIds.OverlayGCSkew, gcDraft.options
+        ? () => ({ contentId: selected, ...gcDraft.options }) : null)}
       <p>Portable experiments retain exact nucleotide counts and replay in the browser or CLI. At most 20,000 windows are retained; an excessive request fails before computation.
         Zero-GC windows remain unavailable. Sampled cumulative extrema are sequence-composition candidates, not experimentally identified replication sites.</p>
     </fieldset>
-    <fieldset disabled={busy || !active || !genome} style={{ display: 'grid', gap: '.5rem' }}><legend>Record reference-backed codon adaptation</legend>
+    <fieldset disabled={formLocked || !genome} style={{ display: 'grid', gap: '.5rem' }}><legend>Record reference-backed codon adaptation</legend>
       <p>Query: {genome?.phage.name ?? 'select a workflow genome above'}; CDS: {gene === 'all' ? 'all supported annotations' : gene}.
         Use the genome/CDS selection above. Coding frames come from annotations, not the displayed reading frame.</p>
       <label>Workflow codon reference JSON <input type="file" accept=".json,application/json" onChange={event => {
@@ -1196,10 +1266,11 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
         const task = workflow.commands.dispatch(ActionIds.OverlayCodonAdaptation, analysisJson(referenceDraft.parameters));
         invoke(() => task);
       }}>Run and record reference-backed CDS</button>
+      {appendPlanButton('reference-backed CDS', ActionIds.OverlayCodonAdaptation, referenceDraft.parameters ? () => referenceDraft.parameters : null)}
       <p>Missing reference families and unsupported CDS remain unavailable, not zero or fabricated scores.
         CAI is a reference-relative sequence score, not expression, host range or infection probability.</p>
     </fieldset>
-    <fieldset disabled={busy || !active} style={{ display: 'grid', gap: '.5rem' }}><legend>Record a real pangenome experiment</legend>
+    <fieldset disabled={formLocked} style={{ display: 'grid', gap: '.5rem' }}><legend>Record a real pangenome experiment</legend>
       <p>Select 2–24 imported genomes by content identity. Each run records its exact reference, alignment model and optional GenBank CDS subset; the original inputs are stored once in the workflow bundle.</p>
       <div style={{ maxHeight: 180, overflowY: 'auto' }}>{genomes.map(g => {
         const id = g.phage.localGenome!.contentId;
@@ -1240,6 +1311,7 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
         const task = workflow.commands.dispatch(ActionIds.OverlayPangenomeGraph, parameters);
         invoke(() => task);
       }}>Run and record pangenome</button>
+      {appendPlanButton('pangenome', ActionIds.OverlayPangenomeGraph, graphDraft.parameters ? () => graphDraft.parameters : null)}
       <p>The result appears below and exports as a complete pangenome experiment for the graph viewer or CLI. This command does not overwrite an open pangenome workspace. The separate single-genome CDS command above retains its illustrative host model.</p>
       <fieldset style={{ display: 'grid', gap: '.5rem' }}><legend>Record a linked unrooted phylogeny</legend>
         <p>Use at least three selected genomes and the exact parent settings above. One command reconstructs and verifies the parent alignment, excludes every reference-gap column, then uses complete deletion before neighbor joining. The exported tree contains its complete parent experiment.</p>
@@ -1263,6 +1335,7 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
           const task = workflow.commands.dispatch(ActionIds.OverlayPhylodynamics, analysisJson(treeDraft.parameters));
           invoke(() => task);
         }}>Run and record pangenome-backed phylogeny</button>
+        {appendPlanButton('linked phylogeny', ActionIds.OverlayPhylodynamics, treeDraft.parameters ? () => treeDraft.parameters : null)}
       </fieldset>
     </fieldset>
     <div><button type="button" disabled={busy || !research.undoAvailable} onClick={() => invoke(() => workflow.moveHistory(-1))}>Undo workflow view</button>
