@@ -37,19 +37,22 @@ class FakeWorker implements GenomeCdsWorker {
 async function selection(source = input): Promise<GenomeCdsSelection> {
   return { contentId: (await importLocalGenomes(source)).genomes[0].phage.localGenome!.contentId, input: { ...source } };
 }
-function fixture(scope: GenomeCdsSelection) {
+function workerFixture() {
   const workers: FakeWorker[] = [], waiting: Array<ReturnType<typeof deferred<FakeWorker>>> = [];
   let delivered = 0;
   const session = new GenomeCdsSession(() => {
     const worker = new FakeWorker(); workers.push(worker); waiting.shift()?.resolve(worker); return worker;
   });
-  session.activate(); session.setScope(scope);
+  session.activate();
   const next = () => {
     const worker = workers[delivered++];
     if (worker) return Promise.resolve(worker);
     const pending = deferred<FakeWorker>(); waiting.push(pending); return pending.promise;
   };
-  return { session, scope, workers, next };
+  return { session, workers, next };
+}
+function fixture(scope: GenomeCdsSelection) {
+  const runtime = workerFixture(); runtime.session.setScope(scope); return { ...runtime, scope };
 }
 const request = (scope: GenomeCdsSelection): GenomeCdsRequest => ({ kind: 'analyze', input: { ...scope.input }, options: { record: scope.contentId, geneIds: null } });
 async function accept(f: ReturnType<typeof fixture>, req = request(f.scope)): Promise<GenomeCdsWorkResult> {
@@ -59,6 +62,88 @@ async function accept(f: ReturnType<typeof fixture>, req = request(f.scope)): Pr
 }
 
 describe('local genome CDS browser session', () => {
+  it('reopens exact CDS and proteins without any selected genome, retaining subset and unavailable evidence', async () => {
+    const original = await executeGenomeCdsRequest(request(await selection()));
+    const content = serializeAnalysisRecord(original.experiment.record), f = workerFixture();
+    assert.equal(f.session.getSnapshot().scope, null);
+    const pending = f.session.replayStandalone('\uFEFF' + content), worker = await f.next();
+    const replay = await executeGenomeCdsRequest(worker.request!);
+    worker.send({ kind: 'result', value: replay }); assert.equal(await pending, true);
+    assert.equal(worker.terminated, true);
+    assert.equal(f.session.getSnapshot().acceptedOrigin, 'standalone');
+    assert.equal(f.session.getSnapshot().scope, null);
+    assert.deepEqual(f.session.getAccepted(null)!.experiment, original.experiment);
+    assert.equal(f.session.export(null, 'json')!.content, content);
+    assert.match(f.session.export(null, 'protein')!.content, /\nMK\*\n$/);
+    assert.equal(f.session.export(null, 'cds')!.content.split('\n').filter(line => line === 'ATGAAATAA').length, 2);
+    assert.match(f.session.export(null, 'tsv')!.content, /Unsupported \/pseudo qualifier/);
+    const subset = await executeGenomeCdsRequest({ kind: 'analyze', input, options: { geneIds: [2] } });
+    const replace = f.session.replayStandalone(serializeAnalysisRecord(subset.experiment.record)), subsetWorker = await f.next();
+    subsetWorker.send({ kind: 'result', value: await executeGenomeCdsRequest(subsetWorker.request!) });
+    assert.equal(await replace, true);
+    assert.deepEqual(f.session.getAccepted(null)!.experiment.result.rows.map(row => row.geneId), [2]);
+    assert.match(f.session.export(null, 'cds')!.content, /\nATGAAATAA\n$/);
+    assert.equal(f.session.getAccepted(null)!.experiment.result.summary.proteinsAvailable, 0);
+  });
+
+  it('keeps standalone source ownership through selection changes and verifies replacements before accepting them', async () => {
+    const original = await executeGenomeCdsRequest(request(await selection())), f = workerFixture();
+    const content = serializeAnalysisRecord(original.experiment.record);
+    const pending = f.session.replayStandalone(content), worker = await f.next();
+    const other = await selection({ ...input, text: input.text.replace('atgaaa', 'atgccc') });
+    f.session.setScope(other);
+    assert.equal(f.session.getSnapshot().busy, true); assert.equal(worker.terminated, false);
+    worker.send({ kind: 'result', value: await executeGenomeCdsRequest(worker.request!) });
+    assert.equal(await pending, true);
+    assert.strictEqual(f.session.getSnapshot().scope, other);
+    assert.equal(f.session.getAccepted(other)!.experiment.result.source.contentId, original.experiment.result.source.contentId);
+    assert.equal(f.session.export(other, 'json')!.content, content);
+    const before = f.session.getAccepted(other);
+    assert.equal(await f.session.replayStandalone('{'), false);
+    assert.strictEqual(f.session.getAccepted(other), before);
+    assert.match(f.session.getSnapshot().notice!, /Previous accepted export preserved/);
+    const replacement = f.session.replayStandalone(content), swapped = await f.next();
+    const changed = await executeGenomeCdsRequest(request(other)); changed.verified = true;
+    swapped.send({ kind: 'result', value: changed });
+    assert.equal(await replacement, false);
+    assert.match(f.session.getSnapshot().error!, /differs/);
+    assert.strictEqual(f.session.getAccepted(other), before);
+    const prepare = f.session.run(other, request(other)), selected = await f.next();
+    selected.send({ kind: 'result', value: await executeGenomeCdsRequest(selected.request!) });
+    assert.equal(await prepare, true);
+    assert.equal(f.session.getSnapshot().acceptedOrigin, 'selection');
+    assert.equal(f.session.getAccepted(other)!.experiment.result.source.contentId, other.contentId);
+    f.session.setScope(null);
+    assert.equal(f.session.getAccepted(null), null);
+  });
+
+  it('preserves accepted selected and standalone evidence on aborted file reads and late replay replies', async () => {
+    const f = fixture(await selection()); await accept(f);
+    const original = f.session.getAccepted(f.scope)!;
+    const content = serializeAnalysisRecord(original.experiment.record);
+    const delayed = deferred<string>();
+    const reading = f.session.replayStandalone(() => delayed.promise); f.session.cancel();
+    assert.equal(await reading, false);
+    delayed.resolve(content); await Promise.resolve();
+    assert.equal(f.workers.length, 1);
+    assert.strictEqual(f.session.getAccepted(f.scope), original);
+    assert.equal(f.session.getSnapshot().acceptedOrigin, 'selection');
+    const replaying = f.session.replayStandalone(content), worker = await f.next(), late = worker.onmessage;
+    f.session.cancel(); assert.equal(await replaying, false); assert.equal(worker.terminated, true);
+    late?.({ data: { kind: 'result', value: { ...original, verified: true } } } as MessageEvent<GenomeCdsMessage>);
+    assert.strictEqual(f.session.getAccepted(f.scope), original);
+    const valid = f.session.replayStandalone(content), completed = await f.next();
+    completed.send({ kind: 'result', value: await executeGenomeCdsRequest(completed.request!) }); assert.equal(await valid, true);
+    const accepted = f.session.getAccepted(null);
+    const blocked = deferred<string>(), changed = f.session.replayStandalone(() => blocked.promise);
+    f.session.setScope(null); assert.equal(f.session.getSnapshot().busy, true);
+    f.session.cancel(); assert.equal(await changed, false);
+    assert.strictEqual(f.session.getAccepted(null), accepted);
+    blocked.resolve(content); await Promise.resolve();
+    assert.equal(f.workers.length, 3);
+    assert.equal(f.session.export(null, 'json')!.content, content);
+  });
+
   it('runs real source-bound production and replay, rejecting rehashed false sequences', async () => {
     const scope = await selection(), value = await executeGenomeCdsRequest(request(scope));
     assert.deepEqual(value.experiment.result.rows.map(row => row.cds), ['ATGAAATAA', 'ATGAAATAA']);

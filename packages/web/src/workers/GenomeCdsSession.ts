@@ -1,4 +1,4 @@
-/** Exact local genome sources and accepted exports belong to one current selection. */
+/** Exact local genome exports retain either their selection or their saved source. */
 import { analysisJson, parseAnalysisRecord, serializeAnalysisRecord, type AnalysisRecord } from '../../../core/src/analysis-result';
 import type { GenomeInput } from '../../../core/src/genome-import';
 import {
@@ -44,10 +44,16 @@ interface GenomeCdsSnapshot {
   scope: GenomeCdsSelection | null;
   accepted: GenomeCdsWorkResult | null;
   acceptedScope: GenomeCdsSelection | null;
+  acceptedOrigin: 'selection' | 'standalone' | null;
   busy: boolean;
   phase: string;
   error: string | null;
   notice: string | null;
+}
+interface GenomeCdsOperation {
+  controller: AbortController;
+  /** A standalone replay is independent of changes to the explorer selection. */
+  scope: GenomeCdsSelection | null;
 }
 const abortError = () => new DOMException('Genome CDS work cancelled.', 'AbortError');
 const same = (left: unknown, right: unknown) => JSON.stringify(analysisJson(left)) === JSON.stringify(analysisJson(right));
@@ -64,15 +70,16 @@ function abortable<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> {
 }
 
 /** Failed or cancelled replacements retain accepted evidence. Selection ownership
- * is checked again at download time, so a retired result cannot become a new genome's export.
+ * is checked again at download time. Standalone replay instead owns the exact
+ * embedded source; it never installs that source into the explorer or relabels it.
  */
 export class GenomeCdsSession {
   private active = false;
   private scope: GenomeCdsSelection | null = null;
-  private operation: AbortController | null = null;
+  private operation: GenomeCdsOperation | null = null;
   private acceptedSelection: GenomeCdsSelection | null = null;
   private readonly listeners = new Set<() => void>();
-  private snapshot: GenomeCdsSnapshot = { scope: null, accepted: null, acceptedScope: null,
+  private snapshot: GenomeCdsSnapshot = { scope: null, accepted: null, acceptedScope: null, acceptedOrigin: null,
     busy: false, phase: '', error: null, notice: null };
   constructor(private readonly factory: () => GenomeCdsWorker) {}
   getSnapshot = (): GenomeCdsSnapshot => this.snapshot;
@@ -85,18 +92,29 @@ export class GenomeCdsSession {
   deactivate = (): void => { this.active = false; this.cancel(); };
   setScope = (scope: GenomeCdsSelection | null): void => {
     if (this.scope === scope) return;
-    this.scope = scope; this.cancel();
-    this.publish({ scope, error: null, notice: scope ? 'Prepare an export for this exact local genome, or replay its saved CDS JSON.' : 'Import and choose a local genome first.' });
+    this.scope = scope;
+    if (this.operation?.scope === null) {
+      this.publish({ scope });
+      return;
+    }
+    this.cancel();
+    this.publish({ scope, error: null, notice: this.snapshot.acceptedOrigin === 'standalone'
+      ? 'The saved experiment retains its own source. The explorer selection is unchanged by replay.'
+      : scope ? 'Prepare an export for this exact local genome, or replay its saved CDS JSON.'
+        : 'Choose a local genome, or reopen a standalone CDS experiment.' });
   };
   cancel = (): void => {
-    const old = this.operation; this.operation = null; old?.abort();
-    this.publish({ busy: false, phase: '', ...(old ? { notice: this.snapshot.acceptedScope === this.scope && this.snapshot.accepted
+    const old = this.operation; this.operation = null; old?.controller.abort();
+    this.publish({ busy: false, phase: '', ...(old ? { notice: this.getAccepted(this.scope)
       ? 'CDS work cancelled. Previous accepted export preserved.' : 'CDS work cancelled. No partial export was accepted.' } : {}) });
   };
-  getAccepted = (scope: GenomeCdsSelection | null): GenomeCdsWorkResult | null =>
-    this.active && scope && this.scope === scope && this.snapshot.acceptedScope === scope
+  getAccepted = (scope: GenomeCdsSelection | null): GenomeCdsWorkResult | null => {
+    if (!this.active) return null;
+    if (this.snapshot.acceptedOrigin === 'standalone') return this.snapshot.accepted;
+    return scope && this.scope === scope && this.snapshot.acceptedScope === scope
       && this.acceptedSelection && sameSelection(scope, this.acceptedSelection) ? this.snapshot.accepted : null;
-  export = (scope: GenomeCdsSelection, kind: GenomeCdsDownloadKind): { content: string; filename: string; mimeType: string } | null => {
+  };
+  export = (scope: GenomeCdsSelection | null, kind: GenomeCdsDownloadKind): { content: string; filename: string; mimeType: string } | null => {
     const accepted = this.getAccepted(scope);
     if (!accepted || this.snapshot.busy) return null;
     const experiment = accepted.experiment;
@@ -109,23 +127,33 @@ export class GenomeCdsSession {
   };
   run = async (scope: GenomeCdsSelection,
     input: GenomeCdsRequest | ((signal: AbortSignal) => Promise<GenomeCdsRequest>)): Promise<boolean> => {
-    if (!this.active || this.scope !== scope) return false;
-    let selection: GenomeCdsSelection, captured: typeof input;
+    if (this.scope !== scope) return false;
+    return this.runOwned(scope, input);
+  };
+  replayStandalone = async (content: string | ((signal: AbortSignal) => Promise<string>)): Promise<boolean> =>
+    this.runOwned(null, typeof content === 'function'
+      ? async signal => ({ kind: 'replay', content: await content(signal) }) : { kind: 'replay', content });
+  private runOwned = async (scope: GenomeCdsSelection | null,
+    input: GenomeCdsRequest | ((signal: AbortSignal) => Promise<GenomeCdsRequest>)): Promise<boolean> => {
+    if (!this.active || scope !== null && this.scope !== scope) return false;
+    let selection: GenomeCdsSelection | null, captured: typeof input;
     try {
       // Capture caller-owned data before any subscriber notification or await.
       selection = structuredClone(scope); captured = typeof input === 'function' ? input : structuredClone(input);
     } catch (cause) { this.publish({ error: cause instanceof Error ? cause.message : String(cause) }); return false; }
-    const old = this.operation; this.operation = null; old?.abort();
-    if (!this.active || this.scope !== scope) return false;
-    const owner = new AbortController(); this.operation = owner;
-    const current = () => this.active && this.scope === scope && this.operation === owner && !owner.signal.aborted;
+    const old = this.operation; this.operation = null; old?.controller.abort();
+    if (!this.active || scope !== null && this.scope !== scope) return false;
+    const owner = new AbortController(), operation = { controller: owner, scope }; this.operation = operation;
+    const current = () => this.active && (scope === null || this.scope === scope) && this.operation === operation && !owner.signal.aborted;
     const sourceCurrent = () => {
-      if (!sameSelection(scope, selection)) throw new Error('The selected source changed. Prepare the current local genome again.');
+      if (scope !== null && selection !== null && !sameSelection(scope, selection)) throw new Error('The selected source changed. Prepare the current local genome again.');
     };
     try {
-      if (!/^[a-f0-9]{64}$/.test(selection.contentId)) throw new Error('Choose an exact imported genome content ID.');
-      checkContent(selection.input.text);
-      this.publish({ busy: true, phase: 'Reading exact local CDS inputs', error: null, notice: null });
+      if (selection !== null) {
+        if (!/^[a-f0-9]{64}$/.test(selection.contentId)) throw new Error('Choose an exact imported genome content ID.');
+        checkContent(selection.input.text);
+      }
+      this.publish({ busy: true, phase: selection === null ? 'Reading the saved CDS experiment' : 'Reading exact local CDS inputs', error: null, notice: null });
       if (!current()) return false;
       const request = await abortable(typeof captured === 'function'
         ? captured(owner.signal).then(value => structuredClone(value)) : Promise.resolve(captured), owner.signal);
@@ -134,6 +162,7 @@ export class GenomeCdsSession {
       let saved: AnalysisRecord | null = null;
       let expectedOptions: unknown = null;
       if (request.kind === 'analyze') {
+        if (selection === null) throw new Error('A new CDS analysis requires a selected exact source.');
         if (!same(request.input, selection.input) || request.options?.record !== selection.contentId) throw new Error('CDS request differs from the selected exact source.');
         const ids = request.options.geneIds ?? null;
         if (ids !== null && (!Array.isArray(ids) || !ids.length || ids.length > GENOME_CDS_LIMITS.rows
@@ -143,7 +172,7 @@ export class GenomeCdsSession {
         checkContent(request.content);
         saved = await abortable(parseAnalysisRecord(request.content.replace(/^\uFEFF/, ''),
           { methodId: GENOME_CDS_METHOD.id, methodVersion: GENOME_CDS_METHOD.version }), owner.signal);
-        if (saved.parameters.record !== selection.contentId) throw new Error('Saved CDS export belongs to a different genome. Choose its exact imported record before replay.');
+        if (selection !== null && saved.parameters.record !== selection.contentId) throw new Error('Saved CDS export belongs to a different genome. Choose its exact imported record before replay, or reopen it as a standalone experiment.');
       } else throw new Error('Unsupported genome CDS operation.');
       if (!current()) return false;
       sourceCurrent();
@@ -177,9 +206,9 @@ export class GenomeCdsSession {
                 || !same(record.inputs[0].data, experiment.input) || !same(record.parameters, experiment.options)
                 || record.fields.cds?.kind !== 'sequence-score' || record.fields.cds.units !== 'records'
                 || !same(record.fields.cds.value, experiment.result)
-                || experiment.result.source.contentId !== selection.contentId || experiment.options.record !== selection.contentId
-                || (request.kind === 'analyze' && (!same(experiment.input, selection.input) || !same(experiment.options, expectedOptions)))
-                || (saved !== null && (record.resultId !== saved.resultId || record.cacheKey !== saved.cacheKey))) {
+                || (selection !== null && (experiment.result.source.contentId !== selection.contentId || experiment.options.record !== selection.contentId))
+                || (request.kind === 'analyze' && (selection === null || !same(experiment.input, selection.input) || !same(experiment.options, expectedOptions)))
+                || (saved !== null && (experiment.result.source.contentId !== saved.parameters.record || !same(record, saved)))) {
                 throw new Error('CDS worker reply differs from its selected source, submitted options or saved result identity.');
               }
               finish(result);
@@ -193,13 +222,14 @@ export class GenomeCdsSession {
       });
       if (!current()) return false;
       sourceCurrent(); this.acceptedSelection = selection;
-      this.publish({ accepted: value, acceptedScope: scope, notice: value.verified
-        ? 'Verified CDS replay: exact source, selection, sequences and unavailable reasons agree.'
+      this.publish({ accepted: value, acceptedScope: scope, acceptedOrigin: scope === null ? 'standalone' : 'selection', notice: value.verified
+        ? scope === null ? 'Verified standalone CDS replay: embedded source, sequences and unavailable reasons agree. Explorer inputs and selection are unchanged.'
+          : 'Verified CDS replay: exact source, selection, sequences and unavailable reasons agree.'
         : 'Annotated CDS export prepared. Review available sequences and unavailable reasons before downloading.' });
       return true;
     } catch (cause) {
       if (current()) this.publish({ error: cause instanceof Error ? cause.message : String(cause),
-        notice: this.getAccepted(scope) ? 'Previous accepted export preserved.' : 'No new export was accepted.' });
+        notice: this.getAccepted(this.scope) ? 'Previous accepted export preserved.' : 'No new export was accepted.' });
       return false;
     } finally {
       if (current()) { this.operation = null; this.publish({ busy: false, phase: '' }); }
