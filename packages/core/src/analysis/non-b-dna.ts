@@ -166,8 +166,8 @@ export function detectZDNA(sequence: string, windowSize = 12, threshold = 0.5): 
   const seq = sequence.toUpperCase();
   const structures: NonBStructure[] = [];
 
-  // Guard against invalid window size
-  if (windowSize < 1 || seq.length < windowSize) {
+  // A w-base interval contains w−1 internal dinucleotides; a single base has none.
+  if (!Number.isSafeInteger(windowSize) || windowSize < 2 || seq.length < windowSize) {
     return structures;
   }
 
@@ -180,7 +180,7 @@ export function detectZDNA(sequence: string, windowSize = 12, threshold = 0.5): 
 
   // Sliding window
   let windowSum = 0;
-  for (let i = 0; i < Math.min(windowSize, seq.length); i++) {
+  for (let i = 0; i < windowSize - 1; i++) {
     windowSum += zPropensity[i];
   }
 
@@ -189,7 +189,7 @@ export function detectZDNA(sequence: string, windowSize = 12, threshold = 0.5): 
   let maxScore = 0;
 
   for (let i = 0; i <= seq.length - windowSize; i++) {
-    const avgScore = windowSum / windowSize;
+    const avgScore = windowSum / (windowSize - 1);
     
     if (avgScore >= threshold) {
       if (!inRegion) {
@@ -216,7 +216,7 @@ export function detectZDNA(sequence: string, windowSize = 12, threshold = 0.5): 
     // Slide window
     if (i < seq.length - windowSize) {
       windowSum -= zPropensity[i];
-      windowSum += zPropensity[i + windowSize];
+      windowSum += zPropensity[i + windowSize - 1];
     }
   }
 
