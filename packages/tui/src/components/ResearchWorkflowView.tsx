@@ -8,8 +8,9 @@ import { resolveRestrictionDigestOptions } from '../../../core/src/analysis/rest
 import { DEFAULT_AFFINE_PENALTIES, type AlignmentGraphOptions } from '../../../core/src/analysis/alignment-pangenome';
 import type { PhylogenyOptions } from '../../../core/src/analysis/aligned-phylogeny';
 import { parseRNAInterval } from '../../../core/src/analysis/rna-structure-experiment';
+import { DEFAULT_NON_B_DNA_OPTIONS } from '../../../core/src/analysis/non-b-dna';
 import { ActionIds } from '../../../web/src/keyboard/actionRegistry';
-import { researchPangenomeParameters, researchPhylogenyParameters, researchRNAParameters, researchMosaicParameters, researchComparisonParameters, researchSyntenyParameters,
+import { researchPangenomeParameters, researchPhylogenyParameters, researchRNAParameters, researchMosaicParameters, researchComparisonParameters, researchSyntenyParameters, researchNonBParameters,
   type ResearchView, type ResearchPangenomeParameters, type ResearchPhylogenyParameters, type ResearchMosaicParameters } from '../../../web/src/keyboard/ResearchWorkflow';
 import { terminalGenomeLabel, terminalGenomePath, type TerminalGenomeSession } from '../local-genome-session';
 import type { TerminalResearchSession, TerminalResearchDraft, TerminalResearchDraftSource, TerminalResearchStep, TerminalResearchRNASource } from '../terminal-research-session';
@@ -32,6 +33,7 @@ const editorActions = [
   { kind: 'phylogeny', id: ActionIds.OverlayPhylodynamics, label: 'Pangenome-backed phylogeny with explicit homology provenance' },
   { kind: 'comparison', id: ActionIds.OverlayComparison, label: 'Complete ordered genome comparison with captured annotations' },
   { kind: 'synteny', id: ActionIds.OverlaySynteny, label: 'Annotation-order synteny between captured genomes' },
+  { kind: 'non-b-dna', id: ActionIds.OverlayNonBDNA, label: 'Non-B DNA motif candidates with captured sequence and settings' },
 ] as const;
 type EditorKind = (typeof editorActions)[number]['kind'];
 interface Setting { key: string; label: string; initial: string }
@@ -48,6 +50,21 @@ function stepSettings(kind: EditorKind, source: TerminalResearchDraftSource, ini
       field('maxGap', 'Maximum gap (0–100000 bases)', 1000), field('maxPairs', 'Maximum reported pairs (1–20000)', 500),
       field('topology', 'Search topology (linear or circular; explicit assumption if unknown)',
         initial.method === 'exact-pairs' ? 'linear' : source.topology === 'circular' ? 'circular' : 'linear')];
+    case 'non-b-dna': {
+      const options = initial.options as Record<string, unknown> | undefined;
+      const labels: Array<[keyof typeof DEFAULT_NON_B_DNA_OPTIONS, string]> = [
+        ['g4Window', 'G4 window (1–1000 bases)'],
+        ['g4Threshold', 'G4 minimum score (greater than 0 through 4)'],
+        ['zdnaWindow', 'Z-DNA window (2–1000 bases)'],
+        ['zdnaThreshold', 'Z-DNA minimum score (greater than 0 through 1)'],
+        ['cruciformMinStem', 'Inverted-repeat minimum stem (2–32 bases)'],
+        ['cruciformMaxStem', 'Inverted-repeat maximum stem (minimum through 32 bases)'],
+        ['cruciformMaxLoop', 'Inverted-repeat maximum loop (0–20 bases)'],
+        ['cruciformMaxMismatches', 'Inverted-repeat maximum mismatches (0–3, less than minimum stem)'],
+        ['cruciformThreshold', 'Inverted-repeat minimum score (0–100)'],
+      ];
+      return labels.map(([key, label]) => ({ key, label, initial: String(options?.[key] ?? DEFAULT_NON_B_DNA_OPTIONS[key]) }));
+    }
     case 'codons': case 'synteny': return [];
     case 'digest': return [{ key: 'enzymes', label: 'Enzymes (exact names separated by commas; none for uncut control)',
       initial: Array.isArray(initial.enzymes) ? initial.enzymes.join(',') || 'none' : 'EcoRI,BamHI' },
@@ -398,6 +415,9 @@ function ResearchStepEditor({ draft, initial, rows, describeRNA, onSave, onCance
       value = { contentId, method: 'exact-pairs', ...resolveExactRepeatOptions({ armLength: integer(entered.armLength, 'Arm length'),
         maxGap: integer(entered.maxGap, 'Maximum gap'), maxPairs: integer(entered.maxPairs, 'Maximum pairs'), topology: entered.topology }) };
     } else if (action.kind === 'codons') value = { contentId, geneId: selectedGene };
+    else if (action.kind === 'non-b-dna') value = researchNonBParameters(contentId, Object.fromEntries(
+      Object.keys(DEFAULT_NON_B_DNA_OPTIONS).map(key => [key, entered[key]?.trim() ? Number(entered[key]) : NaN]),
+    ));
     else if (action.kind === 'rna') {
       const sourceRNA = describeRNA(contentId, selectedGene);
       const interval = parseRNAInterval(entered.start, entered.end, sourceRNA.bases, selectedGene !== null);
@@ -502,6 +522,7 @@ function ResearchStepEditor({ draft, initial, rows, describeRNA, onSave, onCance
         <Text color={colors.textDim}>Above the exact limit, edit distance is sampled; operation counts are unavailable.</Text>
         <Text color={colors.textDim}>Complete bases, annotations and all comparison metrics travel with the result.</Text>
       </>}
+      {action.kind === 'non-b-dna' && <Text color={colors.textDim}>Linear sequence candidates only; scores do not establish physical structures or biological function.</Text>}
       {action.kind === 'rna' && rnaSource && <>
         <Text>RNA source: {rnaSource.bases} bases · {geneId === null ? 'forward genome coordinates' : 'extracted CDS transcript coordinates'}</Text>
         {geneId !== null && <Text color={colors.textDim}>Joined/complement CDS and codon_start are respected. Start at transcript position 1, 4, 7, ...</Text>}
@@ -519,6 +540,7 @@ function ResearchStepEditor({ draft, initial, rows, describeRNA, onSave, onCance
       <Text color={colors.textDim}>Up/Down select · Left/Right page · Enter continues · Esc discards</Text>
       {action.kind === 'codons' && <Text color={colors.textDim}>CDS counts use the captured annotation. Host-model scores remain illustrative.</Text>}
       {action.kind === 'rna' && <Text color={colors.textDim}>Unit-weight pairing scores are descriptive; no folding energy or functional prediction.</Text>}
+      {action.kind === 'non-b-dna' && <Text color={colors.textDim}>G4, Z-DNA and inverted repeats; whole captured genomes up to 1,000,000 bases.</Text>}
       {action.kind === 'synteny' && <>
         <Text color={colors.textDim}>Exact supplied annotation order and fixed matching settings are captured.</Text>
         <Text color={colors.textDim}>Requires annotated sources; no sequence homology or validated rearrangement calls.</Text>

@@ -15,12 +15,13 @@ import type { GCSkewWindow } from '../../../core/src/analysis/gc-skew';
 import { replayAlignmentPangenome } from '../../../core/src/analysis/alignment-pangenome';
 import { replayAlignedPhylogenyExperiment } from '../../../core/src/analysis/aligned-phylogeny';
 import { replayRNAStructureRecord } from '../../../core/src/analysis/rna-structure-experiment';
+import { replayNonBDNARecord } from '../../../core/src/analysis/non-b-dna';
 import { replayGenomeComparisonExperiment } from '../../../comparison/src/comparison-experiment';
 import { replaySyntenyExperiment, SYNTENY_EXPERIMENT_PARAMETERS } from '../../../comparison/src/synteny-experiment';
 import { mosaicResultFromRecord } from '../../../core/src/analysis/recombination-radar';
 import type { ReferenceSpacerHit } from '../../../core/src/analysis/spacer-reference';
 import { ActionIds } from '../../../web/src/keyboard/actionRegistry';
-import { researchReferenceCodonParameters,
+import { researchReferenceCodonParameters, researchNonBParameters,
   type ResearchView, type ResearchPangenomeParameters, type ResearchRNAParameters, type ResearchMosaicParameters,
   type ResearchReferenceCodonParameters, type ResearchSpacerParameters, type ResearchPhylogenyParameters, type ResearchComparisonParameters } from '../../../web/src/keyboard/ResearchWorkflow';
 import { recordResearchPlan, inspectResearchTape } from '../research-replay';
@@ -70,6 +71,55 @@ function terminal(session: TerminalResearchSession, genomes: TerminalGenomeSessi
     resize: (rows: number) => { stdout.rows = rows; stdout.emit('resize'); } };
 }
 describe('Ink research workflow workspace', () => {
+  it('authors and edits a non-B DNA scan from captured sequence, then records and verifies its complete evidence', async () => {
+    const imported = await importLocalGenomes({ name: 'non-b.fa', text: '>private-motif\n' + 'G'.repeat(25) + '\n' });
+    const genomes = new TerminalGenomeSession(null, imported.genomes), session = new TerminalResearchSession();
+    assert(await session.createDraft('Non-B DNA keyboard journey', genomes.exportBundle()));
+    const test = terminal(session, genomes, () => assert.fail('the editor owns its keys'), () => assert.fail('drafting cannot install inputs'));
+    const press = async (key: string, expected: string) => {
+      const start = test.output().length; test.input(key);
+      try { await waitFor(() => test.output().slice(start).includes(expected)); }
+      catch (cause) { throw new Error('Expected non-B terminal stage: ' + expected + '. Last rendering: ' + test.output().slice(-1600), { cause }); }
+    };
+    const acceptSettings = async () => {
+      for (const next of ['G4 minimum score', 'Z-DNA window', 'Z-DNA minimum score',
+        'Inverted-repeat minimum stem', 'Inverted-repeat maximum stem', 'Inverted-repeat maximum loop',
+        'Inverted-repeat maximum mismatches', 'Inverted-repeat minimum score', '[I] Add']) await press('\r', next);
+    };
+    try {
+      await waitFor(test.ready); await press('i', 'Choose a workflow action');
+      // The new action is appended, preserving existing keyboard menu indices.
+      for (let position = 0; position < 14; position++) { test.input('\u001b[B'); await new Promise(resolve => setTimeout(resolve, 20)); }
+      await press('\r', 'Choose a captured source genome'); await press('\r', 'G4 window (');
+      await acceptSettings();
+      const contentId = imported.genomes[0].phage.localGenome!.contentId;
+      assert.deepEqual(session.getSnapshot().draft!.plan.commands, [{
+        actionId: ActionIds.OverlayNonBDNA, parameters: analysisJson(researchNonBParameters(contentId)),
+      }]);
+      assert.equal(session.getSnapshot().document, null); assert.equal(session.availableResults(), null);
+      await press('e', 'Choose a workflow action'); await press('\r', 'Choose a captured source genome'); await press('\r', 'G4 window (');
+      test.input('\u007f'); await new Promise(resolve => setTimeout(resolve, 10));
+      test.input('\u007f'); await new Promise(resolve => setTimeout(resolve, 10));
+      test.input('5'); await new Promise(resolve => setTimeout(resolve, 20));
+      await acceptSettings();
+      assert.deepEqual(session.getSnapshot().draft!.plan.commands[0].parameters,
+        analysisJson(researchNonBParameters(contentId, { g4Window: 5 })));
+      test.input('c'); await waitFor(() => !session.getSnapshot().busy && !!(session.getSnapshot().document || session.getSnapshot().error));
+      assert.equal(session.getSnapshot().error, null);
+      const fresh = await replayNonBDNARecord(JSON.stringify(session.analysis(1)));
+      assert.equal(fresh.request.options.g4Window, 5);
+      assert.equal(fresh.request.sequence, 'G'.repeat(25));
+      assert.deepEqual(fresh.analysis.structures.map(row => ({ type: row.type, start: row.start, end: row.end, score: row.score })),
+        [{ type: 'G4', start: 0, end: 24, score: 4 }]);
+      const archive = session.availableResults()!.json;
+      assert.equal(session.availableResults()?.provenance, 'recorded');
+      test.input('r'); await waitFor(() => !session.getSnapshot().busy && !!(session.getSnapshot().completedRun || session.getSnapshot().error));
+      assert.equal(session.getSnapshot().error, null); assert.equal(session.availableResults()?.provenance, 'verified');
+      assert.equal(session.availableResults()!.json, archive);
+      assert.equal(genomes.getSnapshot().localCount, 1); assert.equal(genomes.getSnapshot().review, null);
+    } finally { test.ui.unmount(); session.cancel(); await genomes.close(); }
+  });
+
   it('authors and reopens ordered annotation synteny, then records and verifies the same evidence', async () => {
     const source = (name: string, labels: string[]) => `LOCUS       ${name} 60 bp DNA linear\nACCESSION   ${name}\nFEATURES             Location/Qualifiers\n`
       + labels.map((label, index) => `     CDS             ${index * 20 + 1}..${index * 20 + 10}\n                     /product="${label}"\n`).join('')

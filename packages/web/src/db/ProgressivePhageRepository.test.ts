@@ -725,7 +725,7 @@ describe('user-selectable offline datasets through the application repository', 
       assert.deepEqual((await access.saved())?.selection, chosen);
       assert.equal((await access.inspect(chosen)).ready, true);
       assert.equal((await repo.getGenes(2))[0].id, 20);
-      assert.equal((await repo.getLatentSpaceAtlas({ model: 'model' })).length, 3);
+      assert.equal((await repo.getLatentSpaceAtlas!({ model: 'model' })).length, 3);
       assert.equal((await access.prepare(chosen)).ready, true);
       assert.equal(h.f.network.length, before);
       assert.equal((await (await h.manifestCache.match(BASE))!.json()).contentVersion, h.f.manifest.contentVersion);

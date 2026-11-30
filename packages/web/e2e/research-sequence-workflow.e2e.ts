@@ -8,6 +8,7 @@ import { analysisJson, createAnalysisRecord, parseAnalysisRecord } from '../../c
 import { parseWorkflowResults, workflowAnalysisAt } from '../../core/src/workflow-results';
 import type { SpacerLibrary, ReferenceSpacerHit } from '../../core/src/analysis/spacer-reference';
 import type { RNAStructureAnalysis } from '../../core/src/analysis/rna-structure';
+import type { NonBDNAAnalysis } from '../../core/src/analysis/non-b-dna';
 import type { SyntenyExperimentResult } from '../../comparison/src/synteny-experiment';
 
 const SYNTENY_GENBANK = [
@@ -40,6 +41,7 @@ interface WorkflowFixture extends Window {
   releaseWorkflowReply(): void;
   removeWorkflowComparison(): void;
   addSyntenySources(): Promise<string[]>;
+  addNonBSources(): Promise<string[]>;
 }
 let fixtureConfig: UserConfig | undefined;
 
@@ -74,6 +76,12 @@ const test = base.extend<{ workflowFixture: void }>({
             useLocalGenomes.getState().acknowledgeSelection(parsed.genomes[0].phage.id);
             window.workflowIds = parsed.genomes.map(g => g.phage.localGenome.contentId);
             window.removeWorkflowComparison = () => useLocalGenomes.setState({ genomes: [parsed.genomes[0]] });
+            window.addNonBSources = async () => {
+              const motifs = await importLocalGenomes({ name: 'workflow-non-b.fa',
+                text: '>non-b-positive\\n' + 'G'.repeat(25) + '\\n>non-b-unresolved\\n' + 'N'.repeat(25) + '\\n' });
+              useLocalGenomes.getState().add(motifs, false, []);
+              return motifs.genomes.map(g => g.phage.localGenome.contentId);
+            };
             window.addSyntenySources = async () => {
               const annotations = await importLocalGenomes({ name: 'workflow-annotations.gb', text: ${JSON.stringify(SYNTENY_GENBANK)} });
               useLocalGenomes.getState().add(annotations, false, []);
@@ -622,4 +630,86 @@ test('reviews and computes an imported command plan, preserves completed outputs
   await page.getByRole('button', { name: 'Replay and verify loaded complete results', exact: true }).click();
   await expect(page.getByTestId('workflow-results-status')).toContainText('numerical output was verified');
   expect(await download(page, 'Export complete workflow results JSON')).toBe(archiveJson);
+});
+
+
+test('records non-B sequence candidates, preserves accepted evidence through draft edits and cancellation, then reopens and verifies the complete run', async ({ page }) => {
+  const ids = await page.evaluate(() => (window as unknown as WorkflowFixture).addNonBSources());
+  await start(page);
+  await page.getByLabel('Workflow genome', { exact: true }).selectOption(ids[0]);
+  const run = page.getByRole('button', { name: 'Run and record non-B DNA', exact: true });
+  await expect(run).toBeEnabled(); await run.click(); await recorded(page, 1);
+  const region = page.getByRole('region', { name: 'Recorded non-B DNA results', exact: true });
+  const rows = page.getByRole('table', { name: 'Recorded non-B DNA candidates', exact: true }).locator('tbody tr');
+  await expect(region).toContainText('Captured source: non-b-positive');
+  await expect(region).toContainText('1 candidates');
+  await expect(rows).toHaveCount(1);
+  await expect(rows.nth(0).locator('td').nth(0)).toHaveText('G4');
+  await expect(rows.nth(0).locator('td').nth(1)).toHaveText('[0, 25)');
+  await expect(rows.nth(0).locator('td').nth(3)).toHaveText('4.000');
+  const original = await parseAnalysisRecord(await download(page, 'Export workflow analysis'));
+  const positive = original.fields.analysis.value as unknown as NonBDNAAnalysis;
+  expect(positive.structures.map(hit => [hit.start, hit.end, hit.strand, hit.score])).toEqual([[0, 24, '+', 4]]);
+  expect(positive.windows.g4).toEqual({ total: 1, valid: 1 });
+  const tsv = await download(page, 'Export workflow non-B DNA TSV');
+  expect(tsv).toContain('start_0based_inclusive\tend_0based_inclusive');
+  expect(tsv.trim().split('\n')[1].split('\t').slice(2, 5)).toEqual(['G4', '0', '24']);
+
+  await page.getByLabel('Workflow G4 minimum score (greater than 0 through 4)', { exact: true }).fill('0');
+  await expect(run).toBeDisabled();
+  await expect(page.getByTestId('workflow-result')).toHaveAttribute('data-result-id', original.resultId);
+  await page.getByLabel('Workflow G4 minimum score (greater than 0 through 4)', { exact: true }).fill('1.5');
+  await page.getByLabel('Workflow genome', { exact: true }).selectOption(ids[1]);
+  await expect(region).toContainText('Captured source: non-b-positive');
+  await page.evaluate(() => { (window as unknown as WorkflowFixture).holdWorkflowReply = true; });
+  await run.click();
+  await expect.poll(() => page.evaluate(() => (window as unknown as WorkflowFixture).workflowReplyHeld)).toBe(true);
+  await page.getByRole('button', { name: 'Cancel workflow', exact: true }).click();
+  await page.evaluate(() => (window as unknown as WorkflowFixture).releaseWorkflowReply());
+  await recorded(page, 1);
+  await expect(page.getByTestId('workflow-result')).toHaveAttribute('data-result-id', original.resultId);
+  await run.click(); await recorded(page, 2);
+  await expect(region).toContainText('Captured source: non-b-unresolved');
+  await expect(region).toContainText('0 candidates'); await expect(rows).toHaveCount(0);
+  const missing = await parseAnalysisRecord(await download(page, 'Export workflow analysis'));
+  expect((missing.fields.analysis.value as unknown as NonBDNAAnalysis).windows.g4).toEqual({ total: 1, valid: 0 });
+  await page.getByRole('button', { name: 'Stop workflow recording', exact: true }).click();
+  const tape = parseCommandTape(await download(page, 'Export research workflow'));
+  expect(tape.commands.map(command => command.actionId)).toEqual(['overlay.nonBDNA', 'overlay.nonBDNA']);
+  expect(tape.commands[0].parameters).toEqual({ contentId: ids[0], options: original.parameters });
+  await page.getByLabel('Workflow replay repetitions', { exact: true }).fill('2');
+  await page.getByRole('button', { name: 'Replay and retain all results', exact: true }).click();
+  await expect(page.getByTestId('workflow-complete-results')).toContainText('4 executions · 2 distinct analyses');
+  const archiveText = await download(page, 'Export complete workflow results JSON');
+  expect((await parseWorkflowResults(archiveText)).records).toEqual([original, missing]);
+  await page.getByLabel('Inspect workflow execution', { exact: true }).selectOption('1');
+  await expect(rows).toHaveCount(1);
+  await expect(region).toContainText('Captured source: non-b-positive');
+
+  await page.reload();
+  await page.evaluate(() => (window as unknown as WorkflowFixture).addNonBSources());
+  await page.getByLabel('Load complete workflow results JSON (up to 32 MiB)', { exact: true }).setInputFiles({
+    name: 'non-b-results.json', mimeType: 'application/json', buffer: Buffer.from(archiveText),
+  });
+  await expect(page.getByTestId('workflow-results-review')).toContainText('2 distinct analyses and 2 repetitions');
+  await expect(page.getByTestId('workflow-result')).toHaveCount(0);
+  await page.getByRole('button', { name: 'Replay and verify loaded complete results', exact: true }).click();
+  await expect(page.getByTestId('workflow-results-status')).toContainText('Every command completed');
+  expect(await download(page, 'Export complete workflow results JSON')).toBe(archiveText);
+
+  // A valid checksum cannot make invented motif scores pass fresh replay.
+  const changed = await parseWorkflowResults(archiveText), fields = structuredClone(changed.records[0].fields);
+  (fields.analysis.value as unknown as NonBDNAAnalysis).structures[0].score = 3;
+  changed.records[0] = await createAnalysisRecord({ ...changed.records[0], fields });
+  const forgedTape = parseCommandTape(changed.tapeJson), forged = changed.records[0];
+  forgedTape.commands[0].expected = analysisJson({ method: forged.method, cacheKey: forged.cacheKey, resultId: forged.resultId });
+  changed.tapeJson = serializeCommandTape(forgedTape);
+  await page.getByLabel('Load complete workflow results JSON (up to 32 MiB)', { exact: true }).setInputFiles({
+    name: 'forged-non-b-results.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(changed)),
+  });
+  await expect(page.getByTestId('workflow-results-review')).toContainText('2 distinct analyses and 2 repetitions');
+  await page.getByRole('button', { name: 'Replay and verify loaded complete results', exact: true }).click();
+  await expect(page.getByRole('alert')).toContainText('Step 1 (overlay.nonBDNA)');
+  await expect(page.getByRole('alert')).toContainText('differs');
+  expect(await download(page, 'Export complete workflow results JSON')).toBe(archiveText);
 });

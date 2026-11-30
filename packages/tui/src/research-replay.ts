@@ -15,8 +15,8 @@ import { WorkflowResultCollector, parseWorkflowResults } from '../../core/src/wo
 const IDS = { view: ActionIds.NavGoto, repeats: ActionIds.OverlayRepeats,
   codons: ActionIds.OverlayCodonAdaptation, pangenome: ActionIds.OverlayPangenomeGraph, phylogeny: ActionIds.OverlayPhylodynamics, gcSkew: ActionIds.OverlayGCSkew,
   dotPlot: ActionIds.OverlayDotPlot, comparison: ActionIds.OverlayComparison, digest: ActionIds.OverlayGel, mosaic: ActionIds.OverlayMosaicRadar,
-  spacers: ActionIds.OverlayCRISPR, rna: ActionIds.OverlayRNAStructure, synteny: ActionIds.OverlaySynteny };
-const SUPPORTED: readonly string[] = [IDS.view, IDS.codons, IDS.pangenome, IDS.phylogeny, IDS.gcSkew, IDS.dotPlot, IDS.comparison, IDS.digest, IDS.mosaic, IDS.spacers, IDS.rna, IDS.synteny];
+  spacers: ActionIds.OverlayCRISPR, rna: ActionIds.OverlayRNAStructure, synteny: ActionIds.OverlaySynteny, nonB: ActionIds.OverlayNonBDNA };
+const SUPPORTED: readonly string[] = [IDS.view, IDS.codons, IDS.pangenome, IDS.phylogeny, IDS.gcSkew, IDS.dotPlot, IDS.comparison, IDS.digest, IDS.mosaic, IDS.spacers, IDS.rna, IDS.synteny, IDS.nonB];
 const REPEAT_LIMIT = 'Legacy repeat recordings bind a browser transport and kernel implementation. Replay this tape in the browser; terminal execution will not relabel a different backend as verified.';
 export interface ReplayProgress { phase: 'inputs' | 'commands'; completed: number; total: number; actionId: string | null }
 export interface ReplayStep {
@@ -92,6 +92,13 @@ function host(bundle: string) {
     genomes: () => genomes, bundle: () => bundle, parseBundle: parse, currentView: () => view,
     applyView: async (next, signal) => { abort(signal); view = structuredClone(next); },
     repeats: async () => { throw new Error(REPEAT_LIMIT); },
+    nonB: async (request, signal) => {
+      abort(signal);
+      const { executeNonBDNARequest } = await import('../../core/src/analysis/non-b-dna');
+      abort(signal);
+      const result = await executeNonBDNARequest(request, signal);
+      abort(signal); return result.record;
+    },
     rna: async (request, signal) => {
       abort(signal);
       const { executeRNAStructureRequest } = await import('../../core/src/analysis/rna-structure-experiment');

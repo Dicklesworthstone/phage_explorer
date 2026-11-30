@@ -1,78 +1,45 @@
 import React, { useMemo } from 'react';
 import { Box, Text, useInput } from 'ink';
 import { usePhageStore } from '@phage-explorer/state';
-import { analyzeNonBDNA, type NonBStructure } from '@phage-explorer/core';
+import { analyzeNonBDNASequence } from '@phage-explorer/core';
 
-interface NonBDNAOverlayProps {
-  sequence: string;
-}
-
+interface NonBDNAOverlayProps { sequence: string }
 export function NonBDNAOverlay({ sequence }: NonBDNAOverlayProps): React.ReactElement {
-  const theme = usePhageStore(s => s.currentTheme);
+  const colors = usePhageStore(s => s.currentTheme).colors;
   const closeOverlay = usePhageStore(s => s.closeOverlay);
-  const colors = theme.colors;
-
-  const analysis = useMemo<NonBStructure[] | null>(() => {
-    if (!sequence) return null;
-    return analyzeNonBDNA(sequence);
+  const result = useMemo(() => {
+    try {
+      if (!sequence) throw new Error('No genome sequence is loaded.');
+      return { analysis: analyzeNonBDNASequence(sequence), error: null };
+    } catch (cause) { return { analysis: null, error: cause instanceof Error ? cause.message : String(cause) }; }
   }, [sequence]);
-
-  useInput((_, key) => {
-    // Esc closes; avoid letter shortcuts to prevent collisions with other overlays
-    if (key.escape) {
-      closeOverlay('non-b-dna');
-    }
-  });
-
-  if (!analysis) return <Text>Analyzing DNA structure...</Text>;
-
-  const structures = analysis;
-  const g4Count = structures.filter(s => s.type === 'G4').length;
-  const zDnaCount = structures.filter(s => s.type === 'Z-DNA').length;
-  const topStructures = structures.slice(0, 6);
-
-  return (
-    <Box
-      flexDirection="column"
-      borderStyle="double"
-      borderColor={colors.accent}
-      paddingX={2}
-      paddingY={1}
-      width={80}
-    >
-      <Box justifyContent="space-between" marginBottom={1}>
-        <Text color={colors.accent} bold>NON-B DNA STRUCTURES</Text>
-        <Text color={colors.textDim}>Esc to close</Text>
-      </Box>
-
-      <Box marginBottom={1} gap={2}>
-        <Text color={colors.text}>G4 Motifs: <Text bold color={colors.warning}>{g4Count}</Text></Text>
-        <Text color={colors.text}>Z-DNA Regions: <Text bold color={colors.info}>{zDnaCount}</Text></Text>
-      </Box>
-
-      <Box flexDirection="column">
-        <Text color={colors.textDim} underline>Top Candidates</Text>
-        {topStructures.length === 0 ? (
-          <Text color={colors.textDim}>No significant non-B structures found.</Text>
-        ) : (
-          topStructures.map((s: NonBStructure, i: number) => (
-            <Box key={i} justifyContent="space-between">
-              <Text color={s.type === 'G4' ? colors.warning : colors.info}>
-                {s.type} ({s.strand})
-              </Text>
-              <Text color={colors.text}>
-                {s.start.toLocaleString()}-{s.end.toLocaleString()}
-              </Text>
-              <Text color={colors.textDim}>
-                Score: {s.score.toFixed(2)}
-              </Text>
-            </Box>
-          ))
-        )}
-        {structures.length > 6 && (
-          <Text color={colors.textDim}>...and {structures.length - 6} more</Text>
-        )}
-      </Box>
+  useInput((_, key) => { if (key.escape) closeOverlay('non-b-dna'); });
+  const structures = result.analysis?.structures ?? [];
+  return <Box flexDirection="column" borderStyle="double" borderColor={colors.accent} paddingX={2} paddingY={1} width={80}>
+    <Box justifyContent="space-between" marginBottom={1}>
+      <Text color={colors.accent} bold>NON-B DNA MOTIF CANDIDATES</Text>
+      <Text color={colors.textDim}>Esc to close</Text>
     </Box>
-  );
+    {result.error ? <Text color={colors.warning}>{result.error}</Text> : <>
+      <Text color={colors.textDim}>Sequence heuristics; uncalibrated scores, not demonstrated structures.</Text>
+      <Text color={colors.text}>
+        G4: {structures.filter(hit => hit.type === 'G4').length} | Z-DNA: {structures.filter(hit => hit.type === 'Z-DNA').length}
+        {' '}| Inverted repeats: {structures.filter(hit => hit.type === 'Cruciform').length}
+      </Text>
+      <Text color={colors.textDim}>
+        {result.analysis!.resolvedBases}/{result.analysis!.sequenceLength} resolved bases; ambiguous windows and repeats excluded.
+      </Text>
+      <Text color={colors.textDim} underline>First candidates in genomic order (1-based inclusive)</Text>
+      {!structures.length && <Text color={colors.textDim}>No candidates pass the default settings.</Text>}
+      {structures.slice(0, 6).map((hit, index) => <Box key={index} justifyContent="space-between">
+        <Text color={hit.type === 'G4' ? colors.warning : colors.info}>
+          {hit.type === 'Cruciform' ? 'Inverted repeat' : hit.type} ({hit.strand})
+        </Text>
+        <Text color={colors.text}>{(hit.start + 1).toLocaleString()}–{(hit.end + 1).toLocaleString()}</Text>
+        <Text color={colors.textDim}>Score: {hit.score.toFixed(2)}</Text>
+      </Box>)}
+      {structures.length > 6 && <Text color={colors.textDim}>…and {structures.length - 6} more candidates.</Text>}
+      <Text color={colors.textDim}>Scores are comparable only within a family. Use a research workflow for settings and portable JSON evidence.</Text>
+    </>}
+  </Box>;
 }

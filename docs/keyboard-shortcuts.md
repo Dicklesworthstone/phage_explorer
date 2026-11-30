@@ -87,7 +87,7 @@ command palette or a menu.
 | `Alt+J` | K-mer anomaly cartography |  | Open k-mer anomaly overlay |
 | `Alt+Shift+l` | Latent space atlas |  | Open Pan-Phage Latent Space Atlas |
 | `l` | Module coherence |  | Open module coherence overlay |
-| `Alt+n` | Non-B-DNA structures |  | Open non-B-DNA analysis |
+| `Alt+n` | Non-B DNA motif candidates | heuristic | Scan and replay genome-derived non-B DNA motif heuristics |
 | `Shift+V` | Packaging pressure | heuristic | Open the packaging pressure overlay |
 | `Alt+w` | Periodicity spectrogram |  | Open periodicity analysis |
 | `Alt+Shift+p` | Phase portrait |  | Open phase portrait overlay |

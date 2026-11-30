@@ -13,9 +13,9 @@ import { MOSAIC_LIMITS } from '../../core/src/analysis/recombination-radar';
 import { GENOME_COMPARISON_LIMITS } from '../../comparison/src/comparison-experiment';
 import { validateExactRepeatSourceTopology } from '../../core/src/analysis/exact-repeat-pairs';
 import { ActionIds } from '../../web/src/keyboard/actionRegistry';
-import { validateResearchView, researchRNASource, researchRNARequest, researchSpacerGenome, researchSyntenyInput,
+import { validateResearchView, researchRNASource, researchRNARequest, researchSpacerGenome, researchSyntenyInput, researchNonBRequest,
   type ResearchView, type ResearchPangenomeParameters, type ResearchRNAParameters, type ResearchMosaicParameters,
-  type ResearchSpacerParameters, type ResearchPhylogenyParameters } from '../../web/src/keyboard/ResearchWorkflow';
+  type ResearchSpacerParameters, type ResearchPhylogenyParameters, type ResearchNonBParameters } from '../../web/src/keyboard/ResearchWorkflow';
 import { parseWorkflowResults, workflowResultIndex, workflowAnalysisAt, WORKFLOW_RESULTS_LIMITS,
   type WorkflowResults, type WorkflowResultEntry } from '../../core/src/workflow-results';
 import { readInput, writeNewOutput, runTerminalResearchWorker } from '../../../scripts/research-workflow';
@@ -230,8 +230,8 @@ export class TerminalResearchSession {
   private validateStep(draft: TerminalResearchDraft, step: TerminalResearchStep, genomes = this.draftGenomes): void {
     const supported: readonly string[] = [ActionIds.NavGoto, ActionIds.OverlayGCSkew, ActionIds.OverlayRepeats,
       ActionIds.OverlayCodonAdaptation, ActionIds.OverlayGel, ActionIds.OverlayDotPlot, ActionIds.OverlayPangenomeGraph,
-      ActionIds.OverlayRNAStructure, ActionIds.OverlayMosaicRadar, ActionIds.OverlayCRISPR, ActionIds.OverlayPhylodynamics, ActionIds.OverlayComparison, ActionIds.OverlaySynteny];
-    if (!supported.includes(step.actionId)) throw new Error('This draft editor supports view, GC-skew, exact repeats, codons, digest, dot-plot, complete comparison, annotation synteny, pangenome, phylogeny, RNA, mosaic and sourced spacer commands.');
+      ActionIds.OverlayRNAStructure, ActionIds.OverlayMosaicRadar, ActionIds.OverlayCRISPR, ActionIds.OverlayPhylodynamics, ActionIds.OverlayComparison, ActionIds.OverlaySynteny, ActionIds.OverlayNonBDNA];
+    if (!supported.includes(step.actionId)) throw new Error('This draft editor supports view, GC-skew, exact repeats, codons, digest, dot-plot, complete comparison, annotation synteny, pangenome, phylogeny, RNA, non-B DNA, mosaic and sourced spacer commands.');
     validateResearchPlan(serializeCommandPlan({ ...draft.plan, commands: [step] }));
     if (step.actionId === ActionIds.OverlayMosaicRadar) {
       const parameters = step.parameters as unknown as ResearchMosaicParameters;
@@ -283,6 +283,9 @@ export class TerminalResearchSession {
     const parameters = step.parameters as Record<string, unknown>;
     const source = draft.sources.find(item => item.contentId === parameters.contentId);
     if (!source) throw new Error('Select a genome from this draft\'s captured input bundle.');
+    if (step.actionId === ActionIds.OverlayNonBDNA) {
+      researchNonBRequest(this.draftGenome(source.contentId, genomes), step.parameters as unknown as ResearchNonBParameters);
+    }
     if (step.actionId === ActionIds.OverlayRNAStructure) {
       // The same extraction and interval checks used by browser/native replay
       // preserve complement/join/codon_start and exceptional-code boundaries.

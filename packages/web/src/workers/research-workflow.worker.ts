@@ -13,6 +13,7 @@ import { createRestrictionDigestRecord, replayRestrictionDigestRecord, type Rest
 import { createDotPlotExperiment, createPairwiseDotPlotExperiment } from '../../../core/src/analysis/dot-plot';
 import type { MosaicDataset, MosaicRadarConfig } from '../../../core/src/analysis/recombination-radar';
 import type { RNAStructureRequest } from '../../../core/src/analysis/rna-structure-experiment';
+import { executeNonBDNARequest, type NonBDNARequest } from '../../../core/src/analysis/non-b-dna';
 import type { PangenomePhylogenySource, PhylogenyOptions } from '../../../core/src/analysis/aligned-phylogeny';
 import { searchSpacerReferences, createSpacerRecord, type SpacerGenome, type SpacerLibrary,
   type SpacerSearchOptions } from '../../../core/src/analysis/spacer-reference';
@@ -21,6 +22,7 @@ export type ResearchWorkerRequest = { type: 'parse'; input: GenomeInput } |
   { type: 'plan-review'; content: string } |
   { type: 'plan-record'; content: string } |
   { type: 'rna'; request: RNAStructureRequest } |
+  { type: 'non-b-dna'; request: NonBDNARequest } |
   { type: 'phylogeny'; source: PangenomePhylogenySource; options: PhylogenyOptions } |
   { type: 'spacers'; genome: SpacerGenome; library: SpacerLibrary; options: SpacerSearchOptions } |
   { type: 'mosaic'; dataset: MosaicDataset; options: Required<MosaicRadarConfig> } |
@@ -76,6 +78,9 @@ export async function executeResearchRequest(request: ResearchWorkerRequest): Pr
   if (request.type === 'rna') {
     const { executeRNAStructureRequest } = await import('../../../core/src/analysis/rna-structure-experiment');
     return { type: 'analysis', record: (await executeRNAStructureRequest(request.request)).record };
+  }
+  if (request.type === 'non-b-dna') {
+    return { type: 'analysis', record: (await executeNonBDNARequest(request.request)).record };
   }
   if (request.type === 'spacers') {
     const result = searchSpacerReferences(request.genome, request.library, request.options);

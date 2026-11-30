@@ -5,7 +5,7 @@ import { useLocalGenomes } from '../../db/local-genomes';
 import { ActionIds, ActionRegistry } from '../../keyboard/actionRegistry';
 import { ResearchWorkflow, researchPangenomeParameters, researchPhylogenyParameters, researchReferenceCodonParameters, validateResearchDotPlot,
   researchMosaicParameters, researchMosaicDataset, researchSpacerParameters, researchSpacerGenome,
-  researchRNAParameters, researchRNARequest, researchRNASource,
+  researchRNAParameters, researchRNARequest, researchRNASource, researchNonBParameters, researchNonBRequest,
   researchComparisonParameters, researchSyntenyParameters, researchSyntenyInput,
   readWorkflowResultsFile, type ResearchView } from '../../keyboard/ResearchWorkflow';
 import { workflowResultIndex } from '../../../../core/src/workflow-results';
@@ -15,6 +15,8 @@ import { CODON_REFERENCE_METHOD, inspectCodonReferenceInput, referenceCodonMetho
 import { EXACT_REPEAT_METHOD, CIRCULAR_EXACT_REPEAT_METHOD, resolveExactRepeatOptions, validateExactRepeatSourceTopology, exactRepeatArmSegments, exportExactRepeatPairsTsv, type ExactRepeatScan } from '../../../../core/src/analysis/exact-repeat-pairs';
 import { GC_SKEW_METHOD, resolveGCSkewOptions, exportGCSkewTsv, type GCSkewWindow } from '../../../../core/src/analysis/gc-skew';
 import { RNA_PAIRING_METHOD, type RNAStructureAnalysis } from '../../../../core/src/analysis/rna-structure';
+import { DEFAULT_NON_B_DNA_OPTIONS, NON_B_DNA_METHOD, exportNonBDNATsv,
+  type NonBDNAOptions, type NonBDNARequest, type NonBDNAAnalysis } from '../../../../core/src/analysis/non-b-dna';
 import { parseRNAInterval, mapRNAInterval, exportRNAStructureTsv, type RNAIntervalSource } from '../../../../core/src/analysis/rna-structure-experiment';
 import { exportDotPlotExperimentTsv, exportPairwiseDotPlotExperimentTsv } from '../../../../core/src/analysis/dot-plot';
 import { resolveRestrictionDigestOptions, exportRestrictionDigestTsv, type RestrictionDigestFragment } from '../../../../core/src/analysis/restriction-digest';
@@ -37,6 +39,18 @@ import { SavedResearchPanel } from './SavedResearchPanel';
 import { GENOME_COMPARISON_METHOD, GENOME_COMPARISON_LIMITS, DEFAULT_GENOME_COMPARISON_OPTIONS, type ComparisonGenomeInput } from '../../../../comparison/src/comparison-experiment';
 import type { GenomeComparisonResult } from '../../../../comparison/src/types';
 import { SYNTENY_EXPERIMENT_METHOD, exportSyntenyTsv, type SyntenyExperiment } from '../../../../comparison/src/synteny-experiment';
+
+const NON_B_SETTINGS: Array<{ key: keyof NonBDNAOptions; label: string; min: number; max: number; step: number | 'any' }> = [
+  { key: 'g4Window', label: 'G4 window (bp)', min: 1, max: 1000, step: 1 },
+  { key: 'g4Threshold', label: 'G4 minimum score (greater than 0 through 4)', min: 0, max: 4, step: 'any' },
+  { key: 'zdnaWindow', label: 'Z-DNA window (bp)', min: 2, max: 1000, step: 1 },
+  { key: 'zdnaThreshold', label: 'Z-DNA minimum score (greater than 0 through 1)', min: 0, max: 1, step: 'any' },
+  { key: 'cruciformMinStem', label: 'Inverted-repeat minimum stem (bp)', min: 2, max: 32, step: 1 },
+  { key: 'cruciformMaxStem', label: 'Inverted-repeat maximum stem (bp)', min: 2, max: 32, step: 1 },
+  { key: 'cruciformMaxLoop', label: 'Inverted-repeat maximum loop (bp)', min: 0, max: 20, step: 1 },
+  { key: 'cruciformMaxMismatches', label: 'Inverted-repeat maximum mismatches', min: 0, max: 3, step: 1 },
+  { key: 'cruciformThreshold', label: 'Inverted-repeat minimum score (0–100)', min: 0, max: 100, step: 'any' },
+];
 
 const SPACER_STATUS: Record<SpacerSearchResult['status'], string> = {
   'no-spacer-data': 'No spacer records for this host scope. Nothing was searched.',
@@ -81,7 +95,7 @@ export function createBrowserResearchWorkflow(selectPhage: (index: number) => Pr
   const workflow = new ResearchWorkflow({ view: ActionIds.NavGoto, repeats: ActionIds.OverlayRepeats, codons: ActionIds.OverlayCodonAdaptation,
     pangenome: ActionIds.OverlayPangenomeGraph, phylogeny: ActionIds.OverlayPhylodynamics, gcSkew: ActionIds.OverlayGCSkew,
     dotPlot: ActionIds.OverlayDotPlot, comparison: ActionIds.OverlayComparison, digest: ActionIds.OverlayGel, mosaic: ActionIds.OverlayMosaicRadar,
-    spacers: ActionIds.OverlayCRISPR, rna: ActionIds.OverlayRNAStructure, synteny: ActionIds.OverlaySynteny }, {
+    spacers: ActionIds.OverlayCRISPR, rna: ActionIds.OverlayRNAStructure, synteny: ActionIds.OverlaySynteny, nonB: ActionIds.OverlayNonBDNA }, {
     genomes: () => useLocalGenomes.getState().genomes,
     bundle: () => exportLocalGenomeBundle(useLocalGenomes.getState().genomes),
     parseBundle: async (content, signal) => {
@@ -170,6 +184,11 @@ export function createBrowserResearchWorkflow(selectPhage: (index: number) => Pr
       if (response.type !== 'analysis') throw new Error('Expected sourced spacer evidence.');
       return response.record;
     },
+    nonB: async (request, signal) => {
+      const response = await runResearchWorker({ type: 'non-b-dna', request }, signal);
+      if (response.type !== 'analysis') throw new Error('Expected portable non-B DNA evidence.');
+      return response.record;
+    },
     rna: async (request, signal) => {
       const response = await runResearchWorker({ type: 'rna', request }, signal);
       if (response.type !== 'analysis') throw new Error('Expected portable RNA pairing evidence.');
@@ -247,6 +266,23 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
   const [frame, setFrame] = useState<ResearchView['readingFrame']>(0);
   const [minimum, setMinimum] = useState('8'), [gap, setGap] = useState('5000');
   const [gcWindow, setGcWindow] = useState('500'), [gcStep, setGcStep] = useState('125');
+  const [nonBSettings, setNonBSettings] = useState(() => Object.fromEntries(
+    NON_B_SETTINGS.map(field => [field.key, String(DEFAULT_NON_B_DNA_OPTIONS[field.key])]),
+  ));
+  const nonBDraft = useMemo(() => {
+    try {
+      if (!genome) throw new Error('Select an available workflow genome.');
+      if (!NON_B_SETTINGS.every(field => nonBSettings[field.key]?.trim())) throw new Error('Enter every non-B DNA setting explicitly.');
+      const parameters = researchNonBParameters(selected, Object.fromEntries(
+        NON_B_SETTINGS.map(field => [field.key, Number(nonBSettings[field.key])]),
+      ));
+      researchNonBRequest(genome, parameters);
+      return { parameters, error: null };
+    } catch (cause) { return { parameters: null, error: cause instanceof Error ? cause.message : String(cause) }; }
+  }, [genome, selected, nonBSettings]);
+  const nonBResult = acceptedAnalysis?.method.id === NON_B_DNA_METHOD.id && acceptedAnalysis.method.version === NON_B_DNA_METHOD.version
+    ? { record: acceptedAnalysis, input: acceptedAnalysis.inputs[0].data as unknown as Pick<NonBDNARequest, 'sequence' | 'source'>,
+      analysis: acceptedAnalysis.fields.analysis.value as unknown as NonBDNAAnalysis } : null;
   const [rnaGene, setRnaGene] = useState('genome');
   const [rnaSettings, setRnaSettings] = useState<{
     sourceKey: string; start: string; end: string; strand: '+' | '-';
@@ -940,6 +976,20 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
         invoke(() => task);
       }}>Run and record RNA pairing</button>
     </fieldset>
+    <fieldset disabled={busy || !active || !genome} style={{ display: 'grid', gap: '.5rem' }}><legend>Record non-B DNA motif candidates</legend>
+      <p>Query: {genome?.phage.name ?? 'select a workflow genome above'}. Scan the complete captured sequence with explicit G4, Z-DNA and inverted-repeat settings.</p>
+      {NON_B_SETTINGS.map(field => <label key={field.key}>Workflow {field.label} <input type="number" min={field.min} max={field.max} step={field.step}
+        value={nonBSettings[field.key]} onChange={event => setNonBSettings(before => ({ ...before, [field.key]: event.target.value }))} /></label>)}
+      {nonBDraft.error && <p>{nonBDraft.error}</p>}
+      <button type="button" disabled={busy || !active || !nonBDraft.parameters} onClick={() => {
+        if (busy || !active || !nonBDraft.parameters) return;
+        const task = workflow.commands.dispatch(ActionIds.OverlayNonBDNA, analysisJson(nonBDraft.parameters));
+        invoke(() => task);
+      }}>Run and record non-B DNA</button>
+      <p>These are sequence-based candidates, not observed DNA structures. The scan is linear, including for circular source annotations.
+        Unresolved windows remain outside reported G4/Z-DNA coverage. Up to 1,000,000 bases and 20,000 combined candidates are supported;
+        an excessive computation fails without accepting a partial result.</p>
+    </fieldset>
     <fieldset disabled={busy || !active || !genome} style={{ display: 'grid', gap: '.5rem' }}><legend>Record portable GC skew</legend>
       <p>Query: {genome?.phage.name ?? 'select a workflow genome above'}. Complete linear windows only; topology is not inferred from a circular annotation.</p>
       <label>Workflow GC-skew window (bp) <input type="number" min={1} max={1000000} value={gcWindow} onChange={event => setGcWindow(event.target.value)} /></label>
@@ -1253,6 +1303,24 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
             return <tr key={row.start}><td>[{source.start}, {source.end})</td><td>{row.pairCount}</td>
               <td>{row.pairingScore ?? 'Unavailable'}</td><td><code>{row.structure}</code></td></tr>;
           })}</tbody>
+        </table></div>
+      </section>}
+      {nonBResult && <section aria-label="Recorded non-B DNA results">
+        <h4>Accepted non-B DNA motif candidates</h4>
+        <p>Captured source: {nonBResult.input.source.name} · {nonBResult.analysis.sequenceLength.toLocaleString()} bp;
+          {' '}{nonBResult.analysis.resolvedBases.toLocaleString()} resolved bases. Draft changes never relabel this result.</p>
+        <p>{nonBResult.analysis.structures.length.toLocaleString()} candidates. G4 window coverage:
+          {' '}{nonBResult.analysis.windows.g4.valid}/{nonBResult.analysis.windows.g4.total}; Z-DNA window coverage:
+          {' '}{nonBResult.analysis.windows.zdna.valid}/{nonBResult.analysis.windows.zdna.total}.</p>
+        <p>Scores describe sequence motifs and inverted-repeat stems; they do not establish folding, stability or regulatory function.
+          Coordinates below are zero-based and half-open. The first 50 candidates are shown; JSON and TSV preserve the full result and settings.</p>
+        <button type="button" disabled={busy} onClick={() => invoke(() => downloadString(exportNonBDNATsv(nonBResult.record), 'workflow-non-b-dna.tsv', 'text/tab-separated-values'))}>Export workflow non-B DNA TSV</button>
+        <div style={{ overflowX: 'auto' }}><table aria-label="Recorded non-B DNA candidates">
+          <thead><tr><th>Type</th><th>Interval [start, end)</th><th>Strand</th><th>Score</th><th>Sequence prefix</th></tr></thead>
+          <tbody>{nonBResult.analysis.structures.slice(0, 50).map((row, index) => <tr key={index}>
+            <td>{row.type}</td><td>[{row.start}, {row.end + 1})</td><td>{row.strand}</td><td>{row.score.toFixed(3)}</td>
+            <td><code>{row.sequence.slice(0, 80)}{row.sequence.length > 80 ? '…' : ''}</code></td>
+          </tr>)}</tbody>
         </table></div>
       </section>}
       {gcResult && <section aria-label="Recorded GC-skew results">

@@ -11,6 +11,8 @@ import { parseRestrictionDigestRecord, resolveRestrictionDigestOptions, type Res
 import { extractGeneSequence, matchHostProfile, CANDIDATE_HOST_PROFILES, CODON_ADAPTATION_METHOD,
   CODON_ADAPTATION_REFERENCES, codonAdaptationParameters } from '../../../core/src/analysis/codon-pair-adaptation';
 import { resolveRNAStructureOptions, RNA_STRUCTURE_LIMITS, type RNAStructureOptions } from '../../../core/src/analysis/rna-structure';
+import { resolveNonBDNAOptions, validateNonBDNARequest, parseNonBDNARecord,
+  type NonBDNAOptions, type NonBDNARequest } from '../../../core/src/analysis/non-b-dna';
 import { parseRNAStructureRecord, validateRNAStructureRequest, type RNAStructureRequest } from '../../../core/src/analysis/rna-structure-experiment';
 import { MOSAIC_METHOD, MOSAIC_LIMITS, resolveMosaicRadarConfig, validateMosaicDataset,
   type MosaicDataset, type MosaicRadarConfig, type MosaicSequenceInput } from '../../../core/src/analysis/recombination-radar';
@@ -30,7 +32,7 @@ import { SYNTENY_EXPERIMENT_METHOD, SYNTENY_EXPERIMENT_PARAMETERS, validateSynte
   type SyntenyExperimentInput } from '../../../comparison/src/synteny-experiment';
 
 export interface ResearchView extends LocalGenomeView { geneId: number | null }
-export interface ResearchActionIds { view: string; repeats: string; codons: string; pangenome?: string; phylogeny?: string; gcSkew?: string; dotPlot?: string; comparison?: string; synteny?: string; digest?: string; mosaic?: string; spacers?: string; rna?: string }
+export interface ResearchActionIds { view: string; repeats: string; codons: string; pangenome?: string; phylogeny?: string; gcSkew?: string; dotPlot?: string; comparison?: string; synteny?: string; digest?: string; mosaic?: string; spacers?: string; rna?: string; nonB?: string }
 export interface ResearchPangenomeParameters {
   contentIds: string[];
   options: AlignmentGraphOptions;
@@ -67,6 +69,25 @@ export interface ResearchEnvironment {
   mosaic?: (dataset: MosaicDataset, options: Required<MosaicRadarConfig>, signal: AbortSignal) => Promise<AnalysisRecord>;
   spacers?: (genome: SpacerGenome, library: SpacerLibrary, options: SpacerSearchOptions, signal: AbortSignal) => Promise<AnalysisRecord>;
   rna?: (request: RNAStructureRequest, signal: AbortSignal) => Promise<AnalysisRecord>;
+  nonB?: (request: NonBDNARequest, signal: AbortSignal) => Promise<AnalysisRecord>;
+}
+/** Whole-genome motif scans bind all effective settings and their captured source. */
+export interface ResearchNonBParameters { contentId: string; options: NonBDNAOptions }
+export function validateResearchNonB(value: CommandValue): void {
+  fields(value, ['contentId', 'options']); contentId(value.contentId);
+  const options = resolveNonBDNAOptions(value.options);
+  if (!commandValuesEqual(value.options, options)) throw new Error('Record every effective non-B DNA setting explicitly.');
+}
+export function researchNonBParameters(id: string, options: unknown = {}): ResearchNonBParameters {
+  const value = { contentId: id, options: resolveNonBDNAOptions(options) };
+  validateResearchNonB(analysisJson(value)); return value;
+}
+export function researchNonBRequest(genome: LocalGenome, parameters: ResearchNonBParameters): NonBDNARequest {
+  validateResearchNonB(analysisJson(parameters));
+  if (genome.phage.localGenome?.contentId !== parameters.contentId) throw new Error('Non-B DNA source identity differs from the recorded genome.');
+  return validateNonBDNARequest({ sequence: genome.sequence, source: {
+    name: genome.phage.name, accession: genome.phage.accession, source: 'local',
+  }, options: parameters.options });
 }
 /** Bind an interval to the exact bundled genome and annotation. Coordinates are
  * zero-based, half-open in the genome or the extracted CDS transcript. The
@@ -808,10 +829,27 @@ export class ResearchWorkflow {
         return this.result(saved.record, [genome], signal);
       },
     });
+    if ((ids.nonB === undefined) !== (environment.nonB === undefined)) throw new Error('Non-B DNA action and executor must be supplied together.');
+    if (ids.nonB !== undefined) adapters.set(ids.nonB, {
+      validate: validateResearchNonB,
+      prepare: async (parameters, signal) => {
+        const values = parameters as unknown as ResearchNonBParameters;
+        const genome = await this.genome(values.contentId, signal);
+        const request = researchNonBRequest(genome, values);
+        const result = await environment.nonB!(structuredClone(request), signal);
+        abort(signal);
+        const saved = await parseNonBDNARecord(serializeAnalysisRecord(result), signal);
+        abort(signal);
+        if (!commandValuesEqual(saved.request, request)) {
+          throw new Error('Non-B DNA evidence does not match the submitted genome, source or motif settings.');
+        }
+        return this.result(saved.record, [genome], signal);
+      },
+    });
     if (adapters.size !== 3 + Number(ids.pangenome !== undefined) + Number(ids.gcSkew !== undefined)
       + Number(ids.dotPlot !== undefined) + Number(ids.comparison !== undefined) + Number(ids.digest !== undefined) + Number(ids.mosaic !== undefined)
       + Number(ids.spacers !== undefined) + Number(ids.rna !== undefined) + Number(ids.phylogeny !== undefined)
-      + Number(ids.synteny !== undefined)) throw new Error('Research actions must use distinct canonical IDs.');
+      + Number(ids.synteny !== undefined) + Number(ids.nonB !== undefined)) throw new Error('Research actions must use distinct canonical IDs.');
     this.commands = new CommandSession(adapters, (context, signal) => this.validateContext(context, signal));
     this.commands.subscribe(() => {
       this.commandRevision++;

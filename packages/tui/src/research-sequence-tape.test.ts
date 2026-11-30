@@ -12,6 +12,7 @@ import { parseCommandTape, serializeCommandTape, parseCommandPlan, validateComma
 import { createDotPlotExperiment, createPairwiseDotPlotExperiment } from '../../core/src/analysis/dot-plot';
 import { ResearchWorkflow, validateResearchDotPlot, validateResearchDigest, researchDigestParameters,
   validateResearchRNA, researchRNAParameters, researchRNARequest,
+  validateResearchNonB, researchNonBParameters, researchNonBRequest,
   type ResearchEnvironment, type ResearchView } from '../../web/src/keyboard/ResearchWorkflow';
 import { ActionIds } from '../../web/src/keyboard/actionRegistry';
 import { executeResearchRequest, type ResearchWorkerRequest } from '../../web/src/workers/research-workflow.worker';
@@ -21,6 +22,7 @@ import { researchWorkflowMain, parseWorkflowCommand, runTerminalResearchWorker, 
 import { createHash } from 'node:crypto';
 import { executeRNAStructureRequest, exportRNAStructureTsv, replayRNAStructureRecord } from '../../core/src/analysis/rna-structure-experiment';
 import type { RNAStructureAnalysis } from '../../core/src/analysis/rna-structure';
+import { executeNonBDNARequest, parseNonBDNARecord, type NonBDNAAnalysis } from '../../core/src/analysis/non-b-dna';
 import { parseWorkflowResults } from '../../core/src/workflow-results';
 
 const ids = { view: ActionIds.NavGoto, repeats: ActionIds.OverlayRepeats, codons: ActionIds.OverlayCodonAdaptation,
@@ -746,5 +748,187 @@ describe('content-bound RNA research commands', () => {
     for (let i = 0; i < 10; i++) await Promise.resolve();
     assert.equal(cancel.workflow.getSnapshot().lastAnalysis, null);
     assert.equal(cancel.workflow.commands.getSnapshot().tape.commands.length, 0);
+  });
+});
+
+
+const nonBIds = { view: ids.view, repeats: ids.repeats, codons: ids.codons, nonB: ActionIds.OverlayNonBDNA };
+async function nonBFixture(overrides: Partial<ResearchEnvironment> = {}) {
+  const { genomes } = await importLocalGenomes({ name: 'motifs.fa', text: '>g4-forward\nGGGG\n>g4-reverse\nCCCC\n>unresolved\nNNNN\n' });
+  let loaded = structuredClone(genomes);
+  const commands = genomes.map(genome => researchNonBParameters(genome.phage.localGenome!.contentId, {
+    g4Window: 4, zdnaWindow: 4, cruciformMinStem: 2, cruciformMaxStem: 2,
+    cruciformMaxLoop: 0, cruciformMaxMismatches: 0, cruciformThreshold: 0,
+  }));
+  const environment: ResearchEnvironment = {
+    genomes: () => loaded, bundle: () => exportLocalGenomeBundle(loaded),
+    parseBundle: text => importLocalGenomes({ name: 'bundle.json', text }), currentView: () => null,
+    applyView: async () => { throw new Error('No navigation in this fixture'); },
+    repeats: async () => { throw new Error('No sampled repeats in this fixture'); },
+    codons: async () => { throw new Error('No codon analysis in this fixture'); },
+    nonB: request => analysis({ type: 'non-b-dna', request }), ...overrides,
+  };
+  return { genomes, commands, environment, workflow: new ResearchWorkflow(nonBIds, environment),
+    replace: (next: LocalGenome[]) => { loaded = next; } };
+}
+
+describe('content-bound non-B DNA workflow commands', () => {
+  it('records strand-specific sequence candidates and unavailable-window coverage, then shares browser/native plan and archive replay', async () => {
+    const f = await nonBFixture(); f.workflow.start('Private non-B DNA candidates');
+    const records: AnalysisRecord[] = [];
+    for (const parameters of f.commands) {
+      await f.workflow.commands.dispatch(nonBIds.nonB, analysisJson(parameters));
+      records.push(f.workflow.getSnapshot().lastAnalysis!);
+    }
+    f.workflow.commands.stop();
+    for (const [index, strand, sequence] of [[0, '+', 'GGGG'], [1, '-', 'CCCC']] as const) {
+      const result = records[index].fields.analysis.value as unknown as NonBDNAAnalysis;
+      // Four G/C bases have capped run score +/-4. One four-base window
+      // therefore has magnitude 4 and covers inclusive coordinates 0..3.
+      assert.deepEqual(result.structures.map(row => ({ type: row.type, start: row.start, end: row.end,
+        strand: row.strand, score: row.score, sequence: row.sequence })),
+      [{ type: 'G4', start: 0, end: 3, strand, score: 4, sequence }]);
+      assert.deepEqual(result.windows.g4, { total: 1, valid: 1 });
+      assert.equal(result.coordinateSystem, 'zero-based-inclusive');
+      assert.equal(records[index].fields.analysis.kind, 'sequence-score');
+      assert.equal((await parseNonBDNARecord(serializeAnalysisRecord(records[index]))).request.sequence, sequence);
+    }
+    const missing = records[2].fields.analysis.value as unknown as NonBDNAAnalysis;
+    assert.deepEqual(missing.structures, []); assert.equal(missing.resolvedBases, 0);
+    assert.deepEqual(missing.windows, { g4: { total: 1, valid: 0 }, zdna: { total: 1, valid: 0 } });
+    assert.notEqual(records[0].resultId, records[1].resultId);
+    const tape = f.workflow.commands.export();
+    assert.equal((await inspectResearchTape(tape)).canReplay, true);
+    const archive = await f.workflow.replayWithResults(2);
+    const native = await replayResearchTape(tape, { repetitions: 2, captureResults: true });
+    assert.equal(native.report.completed, 6); assert.equal(native.allResultsJson, archive);
+    assert.deepEqual((await parseWorkflowResults(archive)).records, records);
+    const plan = serializeCommandPlan({ ...parseCommandTape(tape), format: 'phage-explorer-command-plan',
+      commands: f.commands.map(parameters => ({ actionId: nonBIds.nonB, parameters: analysisJson(parameters) })) });
+    const authored = await recordResearchPlan(plan, { captureResults: true });
+    assert.equal(authored.tapeJson, tape);
+    const browser = await executeResearchRequest({ type: 'plan-record', content: plan });
+    assert.equal(browser.type, 'plan-recorded');
+    if (browser.type !== 'plan-recorded') throw new Error('Expected browser plan recording');
+    assert.equal(browser.result.tapeJson, tape); assert.equal(browser.result.allResultsJson, authored.allResultsJson);
+  });
+
+  it('requires explicit bounded settings and validates the entire tape before parsing or computing', async () => {
+    const f = await nonBFixture(), valid = f.commands[0];
+    const invalid = [
+      { ...valid, options: { g4Window: 4 } }, { ...valid, options: { ...valid.options, g4Threshold: 0 } },
+      { ...valid, options: { ...valid.options, zdnaWindow: 1 } },
+      { ...valid, options: { ...valid.options, cruciformMinStem: 3, cruciformMaxStem: 2 } },
+      { ...valid, options: { ...valid.options, cruciformMaxMismatches: 2 } },
+      { ...valid, options: { ...valid.options, circular: true } },
+      { ...valid, contentId: 'partial' }, { ...valid, interval: [0, 4] },
+    ];
+    for (const parameters of invalid) assert.throws(() => validateResearchNonB(analysisJson(parameters)));
+    let calls = 0;
+    const guarded = await nonBFixture({ parseBundle: async () => { calls++; throw new Error('Must not parse'); },
+      nonB: async () => { calls++; throw new Error('Must not compute'); } });
+    guarded.workflow.start('Non-B whole tape validation'); guarded.workflow.commands.stop();
+    const tape = { ...parseCommandTape(guarded.workflow.commands.export()), commands: [
+      { actionId: nonBIds.nonB, parameters: analysisJson(valid), expected: null },
+      { actionId: nonBIds.nonB, parameters: analysisJson(invalid[0]), expected: null },
+    ] };
+    assert.throws(() => guarded.workflow.load(serializeCommandTape(tape)), /Step 2/);
+    assert.equal(calls, 0);
+    assert.throws(() => researchNonBRequest(f.genomes[1], valid), /identity/);
+    const oversized = structuredClone(f.genomes[0]); oversized.sequence = 'A'.repeat(1000001);
+    assert.throws(() => researchNonBRequest(oversized, valid));
+    assert.throws(() => new ResearchWorkflow({ ...nonBIds, nonB: undefined }, f.environment), /supplied together/);
+    assert.throws(() => new ResearchWorkflow(nonBIds, { ...f.environment, nonB: undefined }), /supplied together/);
+    assert.throws(() => new ResearchWorkflow({ ...nonBIds, nonB: nonBIds.view }, f.environment), /distinct canonical/);
+  });
+
+  it('refuses substituted source, settings, method, references and output before accepting or recording', async () => {
+    const f = await nonBFixture(), execute = f.environment.nonB!;
+    f.workflow.start('Non-B provider ownership');
+    await f.workflow.commands.dispatch(nonBIds.nonB, analysisJson(f.commands[0]));
+    const accepted = f.workflow.getSnapshot().lastAnalysis;
+    for (const mode of ['sequence', 'name', 'accession', 'source', 'settings', 'method', 'reference', 'seed', 'kind', 'checksum']) {
+      f.environment.nonB = async (request, signal) => {
+        if (mode === 'sequence') request.sequence = 'CCCC';
+        if (mode === 'name') request.source.name = 'Different source';
+        if (mode === 'accession') request.source.accession = 'different';
+        if (mode === 'source') request.source.source = 'catalog';
+        if (mode === 'settings') request.options.g4Threshold = 3;
+        const record = await execute(request, signal);
+        if (mode === 'checksum') { record.resultId = '0'.repeat(64); return record; }
+        if (mode === 'method') return resign(record, value => { value.method.version = 'future'; });
+        if (mode === 'reference') return resign(record, value => { value.references[0].version = 'changed'; });
+        if (mode === 'seed') return resign(record, value => { value.seed = 17; });
+        if (mode === 'kind') return resign(record, value => {
+          value.fields.analysis = { ...value.fields.analysis, kind: 'demo', units: 'records', assumptions: ['Substituted model.'] };
+        });
+        return record;
+      };
+      await assert.rejects(f.workflow.commands.dispatch(nonBIds.nonB, analysisJson(f.commands[0])));
+      assert.strictEqual(f.workflow.getSnapshot().lastAnalysis, accepted);
+      assert.equal(f.workflow.commands.getSnapshot().tape.commands.length, 1);
+    }
+  });
+
+  it('pins the command source independently from mutable provider arguments and rejects changed loaded input', async () => {
+    const f = await nonBFixture(), execute = f.environment.nonB!;
+    f.environment.nonB = async (request, signal) => {
+      const record = await execute(request, signal);
+      request.source.name = 'Changed private argument'; request.sequence = 'CCCC'; request.options.g4Window = 2;
+      return record;
+    };
+    f.workflow.start('Pinned non-B source');
+    await f.workflow.commands.dispatch(nonBIds.nonB, analysisJson(f.commands[0]));
+    const accepted = f.workflow.getSnapshot().lastAnalysis;
+    f.environment.nonB = async (...args) => {
+      const record = await execute(...args), changed = structuredClone(f.genomes);
+      changed[0].sequence = 'CCCC'; f.replace(changed); return record;
+    };
+    await assert.rejects(f.workflow.commands.dispatch(nonBIds.nonB, analysisJson(f.commands[0])), /changed sequence/);
+    assert.strictEqual(f.workflow.getSnapshot().lastAnalysis, accepted);
+    assert.equal(f.workflow.commands.getSnapshot().tape.commands.length, 1);
+  });
+
+  it('settles cancellation promptly and rejects a forged replay expectation without exposing late results', async () => {
+    const f = await nonBFixture(); f.workflow.start('Non-B replay integrity');
+    await f.workflow.commands.dispatch(nonBIds.nonB, analysisJson(f.commands[0]));
+    f.workflow.commands.stop();
+    const tape = parseCommandTape(f.workflow.commands.export());
+    (tape.commands[0].expected as { resultId: string }).resultId = '0'.repeat(64);
+    await assert.rejects(replayResearchTape(serializeCommandTape(tape)), /Step 1.*differs/);
+    const held = latch(), started = latch(), finished = latch();
+    const cancel = await nonBFixture({ nonB: async request => {
+      started.release(); await held.promise;
+      const record = (await executeNonBDNARequest(request)).record; finished.release(); return record;
+    } });
+    cancel.workflow.start('Cancel non-B scan');
+    const task = cancel.workflow.commands.dispatch(nonBIds.nonB, analysisJson(cancel.commands[0]));
+    const rejected = assert.rejects(task, { name: 'AbortError' });
+    await started.promise; cancel.workflow.commands.cancel(); await rejected;
+    held.release(); await finished.promise; for (let i = 0; i < 10; i++) await Promise.resolve();
+    assert.equal(cancel.workflow.getSnapshot().lastAnalysis, null);
+    assert.equal(cancel.workflow.commands.getSnapshot().tape.commands.length, 0);
+  });
+
+  it('records a captured-source plan and replays its exact non-B evidence through the real terminal worker and CLI', async () => {
+    const f = await nonBFixture(), directory = await mkdtemp(join(tmpdir(), 'phage-nonb-plan-'));
+    const input = join(directory, 'plan.json'), output = join(directory, 'workflow.json'), resultPath = join(directory, 'analysis.json');
+    const plan = serializeCommandPlan({ format: 'phage-explorer-command-plan', version: 1, name: 'Non-B source plan',
+      context: { bundle: exportLocalGenomeBundle(f.genomes) },
+      commands: [{ actionId: nonBIds.nonB, parameters: analysisJson(f.commands[0]) }] });
+    await writeFile(input, plan, { flag: 'wx', mode: 0o600 });
+    let recording = '', replay = '', errors = '';
+    assert.equal(await researchWorkflowMain(['record', '--input', input, '--output', output],
+      text => { recording += text; }, text => { errors += text; }), 0, errors);
+    assert.equal(JSON.parse(recording).completed, 1);
+    const tape = await readFile(output, 'utf8');
+    assert.equal(await researchWorkflowMain(['replay', '--input', output, '--output', resultPath],
+      text => { replay += text; }, text => { errors += text; }), 0, errors);
+    const saved = await parseNonBDNARecord(await readFile(resultPath, 'utf8'));
+    assert.equal(saved.request.sequence, 'GGGG');
+    assert.deepEqual(saved.request.options, f.commands[0].options);
+    assert.equal(saved.record.resultId, JSON.parse(recording).steps[0].analysis.resultId);
+    assert.equal(JSON.parse(replay).verified, true);
+    assert.equal(await readFile(input, 'utf8'), plan); assert.equal(await readFile(output, 'utf8'), tape);
   });
 });
