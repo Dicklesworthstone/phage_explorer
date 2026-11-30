@@ -174,3 +174,64 @@ test('demo assays require an explicit choice and remain labeled through the real
     expect(pageErrors).toEqual([]);
   } finally { await finalize(); }
 });
+
+test('third-order assays expose all eight measured components, preserve lower-order effects and replay complete exports', async ({ page }, info) => {
+  test.setTimeout(180000);
+  const { pageErrors, finalize } = setupTestHarness(page, info);
+  try {
+    let panel = await start(page, info);
+    const input: EpistasisAssayDataset = { ...DATASET, name: 'EPI_PRIVATE_TRIPLE_ASSAY',
+      assay: { ...DATASET.assay, replicateDesign: 'independent' },
+      observations: Object.entries({
+        WT: [9, 10, 11], A1G: [11, 12, 13], C2T: [12, 13, 14], 'A1G:C2T': [19, 20, 21],
+        D3E: [14, 15, 16], 'A1G:D3E': [23, 24, 25], 'C2T:D3E': [29, 30, 31], 'A1G:C2T:D3E': [49, 50, 51],
+      }).flatMap(([variant, values]) => values.map((value, index) => ({ variant, replicateId: 'unit-' + index, value }))) };
+    await load(panel, JSON.stringify(input));
+    await expect(panel.getByTestId('epistasis-notice')).toContainText('Dataset loaded');
+    await panel.getByLabel('Bootstrap samples (0 or 200–2000)', { exact: true }).fill('0');
+    await panel.getByRole('button', { name: 'Analyze accepted assay', exact: true }).click();
+    await expect(panel.getByTestId('epistasis-triple-summary')).toContainText('1 estimated / 1');
+    await panel.getByRole('button', { name: 'Third-order contrasts', exact: true }).click();
+    const tripleRow = panel.getByTestId('epistasis-triple');
+    await expect(tripleRow).toContainText('A1G:C2T:D3E');
+    await expect(tripleRow.locator('td').nth(2)).toHaveText('50');
+    await expect(tripleRow.locator('td').nth(3)).toHaveText('44');
+    await expect(tripleRow.locator('td').nth(4)).toHaveText('6');
+    await panel.getByRole('button', { name: 'A1G:C2T:D3E', exact: true }).click();
+    const details = panel.getByRole('region', { name: 'Selected epistasis contrast' });
+    await expect(details).toContainText('zero-third-order null retaining measured pairwise effects');
+    await expect(details.getByRole('table').locator('tbody tr')).toHaveCount(8);
+    const evidence = await download(page, () => panel.getByRole('button', { name: 'Export epistasis evidence', exact: true }).click());
+    const record = await parseAnalysisRecord(evidence), result = record.fields.result.value as unknown as EpistasisAssayResult;
+    expect(record.method.version).toBe('2'); expect(result.triples![0].contrast).toBe(6);
+    expect(result.triples![0].standardError).toBeCloseTo(Math.sqrt(8 / 3), 12);
+    const all = await download(page, () => panel.getByRole('button', { name: 'Export all contrasts TSV', exact: true }).click());
+    const rows = all.trimEnd().split('\n').filter(row => !row.startsWith('#'));
+    expect(rows).toHaveLength(5); expect(rows.slice(1).map(row => row.split('\t')[0])).toEqual(['2', '2', '2', '3']);
+    const third = await download(page, () => panel.getByRole('button', { name: 'Export third-order contrasts TSV', exact: true }).click());
+    expect(third).toContain('zero_third_order_null'); expect(third).toContain('A1G:C2T:D3E');
+    await page.reload(); await expectExplorerIdentity(page, info); panel = await open(page);
+    await load(panel, evidence);
+    await expect(panel.getByTestId('epistasis-notice')).toContainText('Verified replay');
+    await expect(panel.getByTestId('epistasis-result')).toHaveAttribute('data-result-id', record.resultId);
+    expect(await download(page, () => panel.getByRole('button', { name: 'Export epistasis evidence', exact: true }).click())).toBe(evidence);
+    input.observations = input.observations.filter(row => row.variant !== 'C2T:D3E');
+    await load(panel, JSON.stringify(input));
+    await expect(panel.getByTestId('epistasis-notice')).toContainText('Dataset loaded');
+    await panel.getByLabel('Bootstrap samples (0 or 200–2000)', { exact: true }).fill('0');
+    await panel.getByRole('button', { name: 'Analyze accepted assay', exact: true }).click();
+    await panel.getByRole('button', { name: 'Third-order contrasts', exact: true }).click();
+    await panel.getByRole('button', { name: 'A1G:C2T:D3E', exact: true }).click();
+    await expect(panel.getByRole('region', { name: 'Selected epistasis contrast' })).toContainText('Missing genotype groups: C2T:D3E');
+    await expect(panel.getByTestId('epistasis-triple')).toContainText('unavailable');
+    // A double-only import must leave the now-unavailable triple table.
+    await load(panel, JSON.stringify(DATASET));
+    await expect(panel.getByTestId('epistasis-notice')).toContainText('Dataset loaded');
+    await panel.getByLabel('Bootstrap samples (0 or 200–2000)', { exact: true }).fill('0');
+    await panel.getByRole('button', { name: 'Analyze accepted assay', exact: true }).click();
+    await expect(panel.getByRole('button', { name: 'Third-order contrasts', exact: true })).toHaveCount(0);
+    await expect(panel.getByRole('button', { name: 'Contrasts', exact: true })).toHaveAttribute('aria-pressed', 'true');
+    await expect(panel.getByTestId('epistasis-pair')).toHaveCount(2);
+    expect(pageErrors).toEqual([]);
+  } finally { await finalize(); }
+});

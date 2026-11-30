@@ -1,7 +1,7 @@
 import { describe, it } from 'bun:test';
 import assert from 'node:assert/strict';
 import { createAnalysisRecord, serializeAnalysisRecord } from '../../../core/src/analysis-result';
-import { validateEpistasisAssayDataset, type EpistasisAssayDataset } from '../../../core/src/analysis/epistasis-evidence';
+import { createEpistasisAssayTemplate, validateEpistasisAssayDataset, type EpistasisAssayDataset } from '../../../core/src/analysis/epistasis-evidence';
 import {
   EpistasisEvidenceSession, executeEpistasisEvidenceRequest, readEpistasisEvidenceFile, EPISTASIS_FILE_LIMIT,
   type EpistasisEvidenceWorker, type EpistasisEvidenceRequest, type EpistasisEvidenceMessage,
@@ -190,6 +190,20 @@ describe('actual epistasis evidence worker', () => {
       assert.equal(await session.run({ kind: 'replay', content: serializeAnalysisRecord(record) }), true, session.getSnapshot().error ?? '');
       assert.equal(session.getSnapshot().accepted!.verified, true);
       assert.equal(session.getSnapshot().accepted!.record!.resultId, record.resultId);
+    } finally { session.deactivate(); }
+  }, 20000);
+
+  it('accepts method-two triple evidence and freshly replays it through the real worker boundary', async () => {
+    const session = new EpistasisEvidenceSession(() => new Worker(new URL('./epistasis-evidence.worker.ts', import.meta.url), { type: 'module' }));
+    session.activate();
+    try {
+      assert.equal(await session.run({ kind: 'analyze', dataset: createEpistasisAssayTemplate(3),
+        options: { bootstrapSamples: 0, seed: 0 } }), true, session.getSnapshot().error ?? '');
+      const accepted = session.getSnapshot().accepted!;
+      assert.equal(accepted.record!.method.version, '2'); assert.equal(accepted.result!.triples![0].contrast, 6);
+      assert.equal(await session.run({ kind: 'replay', content: serializeAnalysisRecord(accepted.record!) }), true, session.getSnapshot().error ?? '');
+      assert.equal(session.getSnapshot().accepted!.record!.resultId, accepted.record!.resultId);
+      assert.equal(session.getSnapshot().accepted!.verified, true);
     } finally { session.deactivate(); }
   }, 20000);
 

@@ -369,7 +369,9 @@ attachment integration, declared prophage excision, mosaic reference-similarity,
 supplied protein-alignment diversity, aligned-codon dN/dS, abundance CLR/NMF,
 plaque-count-growth, corrected-PFU growth, measured inactivation and measured
 epistasis-assay JSON. Measured epistasis TSV retains the supplied assay units,
-scale, replicate design, source declarations and unavailable contrasts. Supplied
+scale, replicate design, source declarations and unavailable contrasts. Method-2
+assays export both pairwise and third-order contrasts with an explicit order
+column; the original method-1 pairwise table remains unchanged. Supplied
 protein alignment TSV preserves every target residue, alignment column and missing
 observation; codon and abundance replay export complete JSON only. Abundance
 versions 1 and 2 retain their original complete-sample and missingness semantics.

@@ -21,8 +21,11 @@ and does not supply missing assay measurements.
 4. Set the bootstrap count and seed, then select **Analyze accepted assay**.
    A count of 0 disables bootstrap intervals; otherwise use 200–2000 samples.
 5. Inspect each double mutant's components, missing controls, uncertainty and
-   excluded paired blocks. **All assay observations** paginates every supplied
-   row, including observations excluded from an individual paired comparison.
+   excluded paired blocks. When triples are present, choose **Third-order
+   contrasts** and select a row to inspect all eight signed genotype components.
+   **All assay observations** paginates every supplied row, including observations
+   excluded from an individual paired comparison. **Load synthetic triple-mutant
+   example** provides an explicit editable eight-genotype arithmetic example.
 
 An edit in the JSON or settings draft affects the next explicit load or run.
 Displayed evidence and downloads continue to describe the accepted inputs and
@@ -76,12 +79,16 @@ attribution and license text are retained as supplied, not independently
 authenticated.
 
 The protein must contain exact uppercase canonical amino acids. A variant is
-**WT**, one substitution such as **A1G**, or two substitutions such as
-**A1G:C2T**. Positions are 1-based in that exact protein; the original residue
-must match. Double substitutions are canonicalized by position. Different
-replacement residues at the same position identify different variants.
-Indels, stop changes, unknown residues and higher-order variants are not
-supported by this method.
+**WT**, one substitution such as **A1G**, two substitutions such as **A1G:C2T**,
+or three such as **A1G:C2T:D3N**. Positions are 1-based in that exact protein;
+the original residue must match, and substitutions must affect distinct positions.
+Substitutions are canonicalized by position. Different replacement residues at
+the same position identify different variants. Indels, stop changes, unknown
+residues and variants with four or more substitutions are unsupported.
+
+The dataset schema remains version 1. A dataset containing any measured triple
+uses analysis method version 2. Double-only evidence retains method version 1,
+including its original complete-record, cache and existing TSV identities.
 
 Each observation has a finite numerical value and a replicate ID unique within
 its variant. A missing measurement is an absent row, never a zero or a blank.
@@ -97,6 +104,28 @@ single A and single B. It estimates:
 ```text
 mean(g(AB)) - mean(g(A)) - mean(g(B)) + mean(g(WT))
 ```
+
+For each supplied triple ABC, all eight exact allele-matched groups are required:
+WT, A, B, C, AB, AC, BC and ABC. Its third-order contrast is:
+
+```text
+mean(g(ABC)) - mean(g(AB)) - mean(g(AC)) - mean(g(BC))
+  + mean(g(A)) + mean(g(B)) + mean(g(C)) - mean(g(WT))
+```
+
+This is a WT-referenced mutant cycle following
+[Poelwijk, Krishna and Ranganathan (2016), equations 2–3](https://doi.org/10.1371/journal.pcbi.1004771),
+without averaging over other genetic backgrounds. The displayed zero-third-order
+null retains all measured pairwise effects. For example, WT=10, A=12, B=13,
+C=15, AB=20, AC=24 and BC=30 imply a null response of 44; an observed ABC=50
+has a third-order contrast of 6. The additive-singles null would answer a
+different question and is not substituted for that lower-order evidence.
+
+An absent subset makes that triple unavailable. An AB measured with a different
+replacement residue cannot stand in for the required AB. No missing double is
+predicted from singles. Even a nonzero third-order response can arise from a
+nonlinear measurement scale; it does not establish a physical three-residue
+interaction.
 
 - **identity** uses the reported numerical values and an additive null.
   The contrast has the original assay units.
@@ -120,12 +149,15 @@ pairing under this design. Summarize technical repeats within their actual
 independent unit beforehand. Measurements normalized to a shared uncertain
 control may violate the independent-group assumption.
 
-**paired** matches equal replicate IDs across WT, both singles and the double.
-Only complete four-genotype blocks contribute to that comparison. The point
-estimate is the mean within-block contrast. Every incomplete block is listed
-with its missing variants and remains available in the full observation table.
-Different double mutants can retain different blocks; excluded missingness can
-bias the retained comparison.
+**paired** matches equal replicate IDs across every genotype required for the
+comparison. Pairs use complete four-genotype blocks; triples use complete
+eight-genotype blocks. The point estimate is the mean within-block contrast.
+Every incomplete block is listed with its missing variants and remains available
+in the full observation table. A block usable for an individual pair may be
+excluded from its triple. Triple estimates are therefore computed from their
+own complete blocks, never by subtracting separately fitted pair rows. Different
+mutant cycles can retain different blocks; excluded missingness can bias the
+retained comparison.
 
 Standard errors use sample variances of independent genotype groups or paired
 block contrasts. At least two independent units are required in each necessary
@@ -149,9 +181,13 @@ it is preserved even when bootstrap is disabled.
 - **Export epistasis evidence** downloads a portable AnalysisRecord containing
   the complete input, method version, parameters, seed, output, provenance and
   content identities.
-- **Export all contrasts TSV** includes every double variant, component counts
-  and means, missing groups, complete and incomplete blocks, and the reason
-  uncertainty is unavailable.
+- **Export all contrasts TSV** includes every double and triple variant, component
+  counts and means, missing groups, complete and incomplete blocks, and the reason
+  uncertainty is unavailable. Triple-containing assays use a combined table with
+  an explicit interaction order and signed components. Double-only assays keep
+  their original pairwise columns.
+- **Export third-order contrasts TSV** includes the complete triple table and
+  its eight signed components, regardless of the visible page.
 - **Export all assay observations TSV** includes every raw and transformed
   observation. Neither TSV is restricted to the visible page. Unavailable
   numbers are written as NA. Formula-looking text labels are escaped for
@@ -169,11 +205,12 @@ attribution and exported measurement or contrast rows.
 ## Explicit bounds
 
 Datasets are limited to 2 MiB, 20,000 protein residues, 4,096 observations,
-1,024 variant groups and 512 measured double mutants. Saved evidence files
-have a 10 MiB limit. Analysis also bounds total observation uses across pairs
-and bootstrap draws; exceeding a limit produces an error, never a truncated
-result. Reducing bootstrap samples, disabling intervals or analyzing fewer
-double mutants can bring a large dataset within those bounds.
+1,024 variant groups and 512 measured double/triple mutants combined. Saved
+evidence files have a 10 MiB limit. Analysis also bounds total observation uses
+across all mutant cycles and bootstrap draws; exceeding a limit produces an
+error, never a truncated result. Reducing bootstrap samples, disabling intervals
+or analyzing fewer double/triple mutants can bring a large dataset within those
+bounds.
 
 The core module also exposes a strict three-column CSV/TSV observation parser
 with header **variant,replicate_id,value**. Callers must supply explicit protein,
@@ -190,6 +227,8 @@ phage-explorer epistasis inspect assay.json --output canonical-assay.json
 phage-explorer epistasis analyze assay.json --bootstrap-samples 1000 --seed 1 --output assay-evidence.json
 phage-explorer epistasis replay assay-evidence.json --output verified-evidence.json
 phage-explorer epistasis replay assay-evidence.json --format tsv --section pairs --output contrasts.tsv
+phage-explorer epistasis replay assay-evidence.json --format tsv --section triples --output third-order.tsv
+phage-explorer epistasis replay assay-evidence.json --format tsv --section interactions --output all-contrasts.tsv
 phage-explorer epistasis replay assay-evidence.json --format tsv --section observations --output observations.tsv
 ```
 
@@ -203,9 +242,17 @@ phage-explorer workflow replay-experiment --input assay-evidence.json --format t
 This route recomputes the embedded observations and original sampling settings
 before reporting verification or writing a new file. Its JSON preserves the
 complete record; its TSV retains the assay source, units, scale, replicate
-design, missing controls and uncertainty. Existing paths are never overwritten.
+design, missing controls and uncertainty. Method-2 TSV includes both orders;
+method-1 TSV keeps the original pairwise table. Existing paths are never overwritten.
 Use the dedicated `epistasis` command's `--section observations` option for the
 complete observation table.
+
+The dedicated command still defaults to `--section pairs` for compatibility;
+choose `interactions` to include both orders or `triples` for the third-order
+table. The latter requires at least one measured triple in the accepted dataset.
+JSON always retains all orders. You can also open that JSON in the interactive
+[terminal research workspace](TERMINAL_RESEARCH_REPLAY.md#inspect-a-standalone-experiment-in-the-terminal)
+to inspect, explicitly verify, and export it without a separate shell command.
 
 For a plain CSV or TSV, put all dataset fields except observations in a metadata
 JSON file. The command never derives assay scale, pairing or protein identity

@@ -21,9 +21,9 @@ export const EPISTASIS_COMMAND_HELP = `Measured epistasis assays (local input; n
   phage-explorer epistasis inspect INPUT [--metadata METADATA_JSON] [--output NEW_FILE]
   phage-explorer epistasis analyze INPUT [--metadata METADATA_JSON]
     [--bootstrap-samples 0|200..2000] [--seed UINT32]
-    [--format json|tsv] [--section pairs|observations] [--output NEW_FILE]
+    [--format json|tsv] [--section pairs|triples|interactions|observations] [--output NEW_FILE]
   phage-explorer epistasis replay SAVED_ANALYSIS
-    [--format json|tsv] [--section pairs|observations] [--output NEW_FILE]
+    [--format json|tsv] [--section pairs|triples|interactions|observations] [--output NEW_FILE]
 
 INPUT is a version-1 phage-explorer-epistasis-assay JSON dataset. With --metadata,
 INPUT is a CSV/TSV table headed variant,replicate_id,value, and METADATA_JSON
@@ -32,14 +32,19 @@ conditions, identity/natural-log scale and independent/paired design are explici
 Metadata must be a regular file, not stdin; INPUT may be '-' for stdin.
 
 inspect validates and exports a canonical dataset without computing a result.
-analyze uses the same method as the browser. It requires WT, both singles and
-the double for each contrast. Missing genotypes are unavailable, never imputed.
+analyze uses the same method as the browser. Pairwise contrasts require WT,
+both singles and the double. Third-order contrasts require all eight genotypes:
+WT, three singles, three matching doubles and the triple. They use a WT-referenced
+mutant cycle and retain measured pairwise effects in the zero-third-order null.
+Missing genotypes are unavailable, never imputed. Paired triples use only blocks
+complete across all eight groups; they do not subtract separately fitted pairs.
 Bootstrap defaults: 1000 samples, seed 1; 0 samples disables intervals.
 replay recomputes exact embedded inputs and rejects changed evidence; it does
 not permit metadata, bootstrap or seed overrides.
 
 JSON goes to stdout unless --output names a NEW file. --format tsv is available
-for analyze/replay; --section selects complete pairs (default) or observations.
+for analyze/replay; --section selects pairs (default), triples, all interactions
+(with an explicit order column), or observations. JSON always includes every order.
 TSV uses NA for unavailable numbers and is not a replayable evidence record.
 JSON preserves exact protein, measurements, source attribution and settings.
 --timeout-ms defaults to 300000 (1–3600000). Ctrl-C cancels before publication.
@@ -53,7 +58,7 @@ export interface EpistasisCommand {
   metadata?: string;
   output?: string;
   format: 'json' | 'tsv';
-  section: 'pairs' | 'observations';
+  section: 'pairs' | 'triples' | 'interactions' | 'observations';
   options: EpistasisAssayOptions | null;
   timeoutMs: number;
 }
@@ -99,14 +104,14 @@ export function parseEpistasisCommand(args: readonly string[]): EpistasisCommand
     throw new Error('--format must be json, or tsv for analyze/replay.');
   }
   const section = values.get('--section') ?? 'pairs';
-  if (section !== 'pairs' && section !== 'observations' || values.has('--section') && format !== 'tsv') {
-    throw new Error('--section pairs|observations requires --format tsv.');
+  if (!['pairs', 'triples', 'interactions', 'observations'].includes(section) || values.has('--section') && format !== 'tsv') {
+    throw new Error('--section pairs|triples|interactions|observations requires --format tsv.');
   }
   const timeoutMs = whole(values.get('--timeout-ms') ?? '300000', '--timeout-ms');
   if (timeoutMs < 1 || timeoutMs > 3600000) throw new Error('--timeout-ms must be an integer from 1 to 3600000.');
   const output = values.get('--output'); if (output !== undefined) path(output);
   return { operation: operation as EpistasisCommand['operation'], input,
-    format, section, options, timeoutMs,
+    format, section: section as EpistasisCommand['section'], options, timeoutMs,
     ...(metadata === undefined ? {} : { metadata }), ...(output === undefined || output === '-' ? {} : { output }) };
 }
 function check(signal: AbortSignal): void {

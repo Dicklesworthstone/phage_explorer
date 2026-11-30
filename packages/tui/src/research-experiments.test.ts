@@ -60,6 +60,40 @@ async function measuredAssayRecord(): Promise<AnalysisRecord> {
 }
 
 describe('native measured epistasis experiment replay', () => {
+  it('replays third-order assays and exports both measured orders, including missing subsets', async () => {
+    const source = (await measuredAssayRecord()).inputs[0].data as unknown as EpistasisAssayDataset;
+    const means: Record<string, number> = { WT: 10, A1V: 12, C2S: 13, D3N: 15,
+      'A1V:C2S': 20, 'A1V:D3N': 24, 'C2S:D3N': 30, 'A1V:C2S:D3N': 50 };
+    for (const missing of [false, true]) {
+      const dataset = structuredClone(source);
+      dataset.observations = Object.entries(means).filter(([variant]) => !missing || variant !== 'C2S:D3N')
+        .flatMap(([variant, mean]) => [-1, 0, 1].map((delta, replicate) => ({
+          variant, replicateId: 'rep-' + replicate, value: mean + delta,
+        })));
+      const experiment = await createEpistasisAssayExperiment(dataset, { bootstrapSamples: 200, seed: 17 });
+      const content = serializeAnalysisRecord(experiment.record);
+      const replay = await runTerminalResearchWorker({ type: 'replay-experiment', content, outputFormat: 'json' }, signal());
+      assert(replay.type === 'experiment-replayed');
+      assert.equal(replay.exportText, content); assert.equal(replay.report.method.version, '2');
+      const result = (await parseAnalysisRecord(replay.exportText!)).fields.result.value as unknown as EpistasisAssayResult;
+      const triple = result.triples![0];
+      assert.equal(triple.status, missing ? 'unavailable' : 'estimated');
+      // Eight independently declared group means give 50-20-24-30+12+13+15-10 = 6.
+      assert.equal(triple.contrast, missing ? null : 6); assert.equal(triple.expectedTriple, missing ? null : 44);
+      assert.deepEqual(triple.missingVariants, missing ? ['C2S:D3N'] : []);
+      if (!missing) assert(Math.abs(triple.standardError! - Math.sqrt(8 / 3)) < 1e-12);
+      const table = await runTerminalResearchWorker({ type: 'replay-experiment', content, outputFormat: 'tsv' }, signal());
+      assert(table.type === 'experiment-replayed');
+      const lines = table.exportText!.trimEnd().split('\n').filter(line => !line.startsWith('#'));
+      const header = lines[0].split('\t'), rows = lines.slice(1).map(line => line.split('\t'));
+      assert.deepEqual(rows.map(row => row[header.indexOf('order')]), missing ? ['2', '2', '3'] : ['2', '2', '2', '3']);
+      const third = rows.find(row => row[header.indexOf('order')] === '3')!;
+      assert.equal(third[header.indexOf('variant')], 'A1V:C2S:D3N');
+      assert.equal(third[header.indexOf('interaction_contrast')], missing ? 'NA' : '6');
+      assert.equal(third[header.indexOf('zero_highest_order_null')], missing ? 'NA' : '44');
+    }
+  });
+
   it('recomputes supplied assay contrasts in the owned worker with exact source and sampling identities', async () => {
     const record = await measuredAssayRecord(), content = serializeAnalysisRecord(record);
     const replay = await runTerminalResearchWorker({ type: 'replay-experiment', content, outputFormat: 'json' }, signal());

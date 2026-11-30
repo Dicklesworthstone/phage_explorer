@@ -40,6 +40,27 @@ describe('accepted measured epistasis result surface', () => {
     assert.equal(result.pairs[0].contrast, 3);
   });
 
+  it('shows signed eight-genotype components and the measured lower-order null for third-order assays', async () => {
+    const dataset = createEpistasisAssayTemplate(3);
+    const { result, record } = await createEpistasisAssayExperiment(dataset, { bootstrapSamples: 0, seed: 1 });
+    const markup = renderToStaticMarkup(<EpistasisEvidenceResults dataset={dataset} result={result} record={record}
+      view="triples" selected="A1V:C2S:D3N" />);
+    assert(markup.includes('1 estimated / 1'));
+    assert(markup.includes('measured triple-mutant contrasts'));
+    assert(markup.includes('zero-third-order null retaining measured pairwise effects'));
+    assert(markup.includes('WT-referenced eight-genotype contrast'));
+    assert(markup.includes('Contrast coefficient'));
+    assert(markup.includes('Observed triple response: 50'));
+    assert.equal((markup.match(/data-testid="epistasis-triple"/g) ?? []).length, 1);
+    const missing = structuredClone(dataset);
+    missing.observations = missing.observations.filter(row => row.variant !== 'C2S:D3N');
+    const absent = await createEpistasisAssayExperiment(missing, { bootstrapSamples: 0, seed: 1 });
+    const unavailable = renderToStaticMarkup(<EpistasisEvidenceResults {...absent} view="triples" selected="A1V:C2S:D3N" />);
+    assert(unavailable.includes('Missing genotype groups: C2S:D3N'));
+    assert(unavailable.includes('unavailable assay contrast'));
+    assert(unavailable.includes('Unavailable'));
+  });
+
   it('keeps draft analysis settings strict and does not turn an empty field into zero', () => {
     assert.deepEqual(epistasisOptionsFromDraft('0', '0'), { bootstrapSamples: 0, seed: 0 });
     assert.deepEqual(epistasisOptionsFromDraft('2000', '4294967295'), { bootstrapSamples: 2000, seed: 4294967295 });

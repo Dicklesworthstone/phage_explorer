@@ -11,7 +11,7 @@ import {
 } from './epistasis';
 import { executeEpistasisEvidenceRequest } from '../../../web/src/workers/EpistasisEvidenceSession';
 import { createAnalysisRecord, parseAnalysisRecord, serializeAnalysisRecord } from '../../../core/src/analysis-result';
-import { validateEpistasisAssayDataset, type EpistasisAssayDataset, type EpistasisAssayResult } from '../../../core/src/analysis/epistasis-evidence';
+import { createEpistasisAssayTemplate, validateEpistasisAssayDataset, type EpistasisAssayDataset, type EpistasisAssayResult } from '../../../core/src/analysis/epistasis-evidence';
 
 const fixture = (): EpistasisAssayDataset => ({
   format: 'phage-explorer-epistasis-assay', version: 1, name: 'PRIVATE_ASSAY_NATIVE',
@@ -77,6 +77,26 @@ describe('native measured epistasis command', () => {
     const analysis = await executeEpistasisEvidenceRequest({ kind: 'analyze', dataset: fixture(), options: { bootstrapSamples: 0, seed: 0 } });
     const wrong = io(serializeAnalysisRecord(analysis.record!));
     assert.equal(await runEpistasisCommand(['inspect', '-'], wrong), 1); assert.equal(wrong.output(), '');
+  });
+
+  it('computes and replays measured triple-mutant assays with complete third-order and mixed-order TSV exports', async () => {
+    const input = createEpistasisAssayTemplate(3), streams = io(JSON.stringify(input));
+    assert.equal(await runEpistasisCommand(['analyze', '-', '--bootstrap-samples', '0', '--seed', '0'], streams), 0, streams.errors());
+    const record = await parseAnalysisRecord(streams.output()), result = record.fields.result.value as unknown as EpistasisAssayResult;
+    assert.equal(record.method.version, '2'); assert.equal(result.triples![0].contrast, 6);
+    assert.equal(result.triples![0].expectedTriple, 44);
+    const replay = io(streams.output());
+    assert.equal(await runEpistasisCommand(['replay', '-'], replay), 0, replay.errors());
+    assert.equal(replay.output(), streams.output());
+    for (const [section, count] of [['triples', 2], ['interactions', 5]] as const) {
+      const exported = io(streams.output());
+      assert.equal(await runEpistasisCommand(['replay', '-', '--format', 'tsv', '--section', section], exported), 0, exported.errors());
+      const rows = exported.output().trimEnd().split('\n').filter(row => !row.startsWith('#'));
+      assert.equal(rows.length, count);
+      assert(exported.output().includes('A1V:C2S:D3N'));
+      if (section === 'interactions') assert.deepEqual(rows.slice(1).map(row => row.split('\t')[0]), ['2', '2', '2', '3']);
+      else assert.deepEqual(rows[1].split('\t').slice(7, 11), ['estimated', '50', '44', '6']);
+    }
   });
 
   it('matches browser evidence exactly and freshly replays it through native workers', async () => {

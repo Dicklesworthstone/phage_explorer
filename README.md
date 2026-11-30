@@ -768,6 +768,27 @@ identities, and zero-cohort censored analyses retain version 2. A positive initi
 infected cohort uses version 3 for exact-only fits/profiles or version 4 with
 censoring, preserving the initial-population model in exported and replayed evidence.
 
+### Measured Pairwise and Third-Order Epistasis
+
+The **Epistasis explorer** accepts a supplied protein sequence, assay conditions,
+units and replicate observations. It computes pairwise contrasts from WT, both
+singles and their double mutant, and third-order contrasts from all eight measured
+genotypes in a WT-referenced three-substitution cycle. The third-order null retains
+the measured pairwise effects; missing subsets remain unavailable.
+
+Choose identity or natural-log scale and independent or paired replication
+explicitly. Paired triples use only blocks complete across all eight genotypes.
+The browser exposes signed component means, excluded blocks, standard errors and
+conditional seeded bootstrap intervals. Complete JSON and TSV exports retain the
+accepted source and settings; the same evidence is replayable through the native
+CLI and interactive terminal workspace. Double-only records retain method version
+1 and their existing identities; triple-containing records use version 2.
+
+These are contrasts of supplied assay responses. They do not predict unmeasured
+mutants or establish molecular contact, organismal fitness or clinical effect.
+See the [measured assay guide](docs/EPISTASIS_ASSAY_WORKFLOW.md) for the input format,
+eight-genotype equation, uncertainty assumptions and commands.
+
 ### Protein Structure & Function
 
 | Feature | Description |

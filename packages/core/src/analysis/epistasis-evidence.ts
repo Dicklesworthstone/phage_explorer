@@ -1,6 +1,11 @@
 /**
- * Measured four-genotype assay contrasts, separate from the BLOSUM illustration.
- * e = mean(g(AB)) - mean(g(A)) - mean(g(B)) + mean(g(WT)).
+ * Measured double- and triple-mutant cycles, separate from the BLOSUM illustration.
+ * Pair: e = mean(g(AB)) - mean(g(A)) - mean(g(B)) + mean(g(WT)).
+ * Triple: e = mean(g(ABC)) - mean(g(AB)) - mean(g(AC)) - mean(g(BC))
+ *   + mean(g(A)) + mean(g(B)) + mean(g(C)) - mean(g(WT)).
+ * These are WT-referenced cycles, not averages over genetic backgrounds.
+ * Poelwijk, Krishna & Ranganathan (2016), equations 2–3:
+ * https://doi.org/10.1371/journal.pcbi.1004771 .
  * g is explicitly identity or natural log; no assay is silently called fitness.
  *
  * Scale choice: Sackman & Rokyta, Genetics 208 (2018), 339–348,
@@ -18,6 +23,15 @@ export const EPISTASIS_ASSAY_METHOD = {
   id: 'measured-epistasis-assay', version: '1',
   implementation: 'four-genotype sample-mean contrast on an explicit identity/natural-log scale; independent or complete-block paired replicates; optional seeded percentile bootstrap',
 } as const;
+/** Double-only assays retain their original method and complete record identity. */
+export const EPISTASIS_TRIPLE_ASSAY_METHOD = {
+  id: 'measured-epistasis-assay', version: '2',
+  implementation: 'WT-referenced four/eight-genotype inclusion-exclusion contrasts on an explicit identity/natural-log scale; independent or complete-cycle paired replicates; optional seeded percentile bootstrap',
+} as const;
+export function epistasisAssayMethod(dataset: EpistasisAssayDataset): typeof EPISTASIS_ASSAY_METHOD | typeof EPISTASIS_TRIPLE_ASSAY_METHOD {
+  return dataset.observations.some(row => row.variant.split(':').length === 3)
+    ? EPISTASIS_TRIPLE_ASSAY_METHOD : EPISTASIS_ASSAY_METHOD;
+}
 export const EPISTASIS_ASSAY_LIMITS = {
   bytes: 2 * 1024 * 1024, proteinResidues: 20_000, observations: 4096, variants: 1024,
   pairs: 512, pairObservationUses: 50_000, bootstrapSamples: 2000, bootstrapDraws: 20_000_000,
@@ -70,6 +84,14 @@ export interface EpistasisAssayPair {
   };
   warnings: string[];
 }
+export interface EpistasisAssayTriple extends Omit<EpistasisAssayPair, 'singleA' | 'singleB' | 'positions' | 'observedDouble' | 'expectedDouble' | 'components'> {
+  singles: [string, string, string];
+  positions: [number, number, number];
+  /** Response on the declared scale; null permits all measured lower-order effects. */
+  observedTriple: number | null;
+  expectedTriple: number | null;
+  components: Array<EpistasisAssayPair['components'][number] & { coefficient: -1 | 1 }>;
+}
 export interface EpistasisAssayResult {
   scale: EpistasisAssayDataset['assay']['scale'];
   replicateDesign: EpistasisAssayDataset['assay']['replicateDesign'];
@@ -80,7 +102,11 @@ export interface EpistasisAssayResult {
   observations: Array<EpistasisAssayDataset['observations'][number] & { transformedValue: number }>;
   variants: EpistasisAssayVariant[];
   pairs: EpistasisAssayPair[];
-  coverage: { observations: number; variants: number; doubleVariants: number; estimatedPairs: number; unavailablePairs: number };
+  /** Present only when a measured triple mutant is supplied; absent in original pairwise records. */
+  triples?: EpistasisAssayTriple[];
+  tripleFormula?: string;
+  coverage: { observations: number; variants: number; doubleVariants: number; estimatedPairs: number; unavailablePairs: number;
+    tripleVariants?: number; estimatedTriples?: number; unavailableTriples?: number };
   warnings: string[];
 }
 export interface EpistasisAssayExperiment {
@@ -115,7 +141,7 @@ function variant(value: unknown, sequence: string): { variant: string; mutations
   const id = text(value, 'Variant', 64);
   if (id === 'WT') return { variant: id, mutations: [] };
   const parts = id.split(':');
-  if (parts.length > 2) throw new Error('Use WT, one substitution (A1C), or two substitutions (A1C:C2D). Higher-order variants are unsupported.');
+  if (parts.length > 3) throw new Error('Use WT or one, two, or three substitutions (A1V:C2S:D3N). Four or more substitutions are unsupported.');
   const mutations = parts.map(part => {
     const match = /^([ACDEFGHIKLMNPQRSTVWY])([1-9][0-9]*)([ACDEFGHIKLMNPQRSTVWY])$/.exec(part);
     if (!match) throw new Error('Variant ' + id + ' must use uppercase amino-acid substitutions and one-based positions; indels, stops and ambiguous residues are unsupported.');
@@ -126,8 +152,8 @@ function variant(value: unknown, sequence: string): { variant: string; mutations
     if (from === to) throw new Error('A substitution must change the reference residue; use WT for the unmodified protein.');
     return { position, from, to };
   }).sort((a, b) => a.position - b.position);
-  if (mutations.length === 2 && mutations[0].position === mutations[1].position) {
-    throw new Error('A double mutant must affect two different positions.');
+  if (new Set(mutations.map(mutation => mutation.position)).size !== mutations.length) {
+    throw new Error('A multi-mutant must affect distinct positions; alternatives at one residue cannot coexist.');
   }
   return { variant: mutations.map(mutation => mutation.from + mutation.position + mutation.to).join(':'), mutations };
 }
@@ -165,7 +191,7 @@ export function validateEpistasisAssayDataset(value: unknown): EpistasisAssayDat
   if (!Array.isArray(value.observations) || !value.observations.length || value.observations.length > EPISTASIS_ASSAY_LIMITS.observations) {
     throw new Error('Supply 1–4096 measured replicate observations. Missing values cannot be represented as zero.');
   }
-  const identities = new Map<string, Set<string>>(), variants = new Set<string>(), doubles = new Set<string>();
+  const identities = new Map<string, Set<string>>(), variants = new Set<string>(), cycles = new Set<string>();
   const observations = Array.from(value.observations, (row): EpistasisAssayDataset['observations'][number] => {
     if (!object(row)) throw new Error('Assay observations must be plain objects.');
     keys(row, ['variant', 'replicateId', 'value'], 'Assay observation');
@@ -179,11 +205,11 @@ export function validateEpistasisAssayDataset(value: unknown): EpistasisAssayDat
     if (!seen) { seen = new Set(); identities.set(parsed.variant, seen); }
     if (seen.has(replicateId)) throw new Error('Duplicate variant/replicate identity: ' + parsed.variant + ' / ' + replicateId + '. Technical replicates must first be summarized within their independent unit.');
     seen.add(replicateId); variants.add(parsed.variant);
-    if (parsed.mutations.length === 2) doubles.add(parsed.variant);
+    if (parsed.mutations.length >= 2) cycles.add(parsed.variant);
     return { variant: parsed.variant, replicateId, value: measured };
   }).sort((a, b) => order(a.variant, b.variant) || order(a.replicateId, b.replicateId));
-  if (variants.size > EPISTASIS_ASSAY_LIMITS.variants || doubles.size > EPISTASIS_ASSAY_LIMITS.pairs) {
-    throw new Error('Assay input exceeds 1024 variant groups or 512 measured double mutants. No variants are silently truncated.');
+  if (variants.size > EPISTASIS_ASSAY_LIMITS.variants || cycles.size > EPISTASIS_ASSAY_LIMITS.pairs) {
+    throw new Error('Assay input exceeds 1024 variant groups or 512 measured double/triple mutants combined. No variants are silently truncated.');
   }
   const dataset: EpistasisAssayDataset = {
     format: 'phage-explorer-epistasis-assay', version: 1, name: text(value.name, 'Dataset name'), source, protein, assay, observations,
@@ -264,7 +290,13 @@ function quantile(sorted: number[], probability: number): number {
   const index = (sorted.length - 1) * probability, lower = Math.floor(index), fraction = index - lower;
   return sorted[lower] + fraction * (sorted[Math.min(lower + 1, sorted.length - 1)] - sorted[lower]);
 }
-function contrast(values: readonly number[]): number { return (values[3] - values[1]) - (values[2] - values[0]); }
+function contrast(values: readonly number[]): number {
+  // Bitmask order: WT,A,B,AB,C,AC,BC,ABC. The third-order coefficient
+  // is the change in the AB contrast when C is present. Preserve the original
+  // pairwise evaluation order so saved double-only numerical identities hold.
+  return values.length === 8 ? contrast(values.slice(4)) - contrast(values.slice(0, 4))
+    : (values[3] - values[1]) - (values[2] - values[0]);
+}
 
 export function analyzeEpistasisAssay(
   input: EpistasisAssayDataset, settings: Partial<EpistasisAssayOptions> = {}, progress: (phase: string) => void = () => {},
@@ -283,15 +315,19 @@ export function analyzeEpistasisAssay(
       rawMean: mean(rows.map(row => row.value)), transformedMean: mean(values),
       transformedStandardDeviation: variance === null ? null : Math.sqrt(variance) };
   });
-  const doubles = variants.filter(row => row.mutations.length === 2);
+  const doubles = variants.filter(row => row.mutations.length === 2), tripleVariants = variants.filter(row => row.mutations.length === 3);
   const random = randomFor(options.seed); let draws = 0, observationUses = 0;
-  const pairs: EpistasisAssayPair[] = doubles.map((double, index) => {
-    progress('Measured epistasis contrasts ' + (index + 1) + '/' + doubles.length);
-    const [singleA, singleB] = double.variant.split(':'), ids = ['WT', singleA, singleB, double.variant];
+  const evaluate = (target: EpistasisAssayVariant, index: number): EpistasisAssayPair | EpistasisAssayTriple => {
+    const triple = target.mutations.length === 3;
+    progress('Measured epistasis contrasts ' + (index + 1) + '/' + (doubles.length + tripleVariants.length));
+    const [singleA, singleB, singleC] = target.variant.split(':');
+    const ids = triple ? ['WT', singleA, singleB, singleA + ':' + singleB, singleC,
+      singleA + ':' + singleC, singleB + ':' + singleC, target.variant] : ['WT', singleA, singleB, target.variant];
+    const coefficients: Array<-1 | 1> = [-1, 1, 1, -1, 1, -1, -1, 1];
     const original = ids.map(id => groups.get(id) ?? []), missingVariants = ids.filter((_, i) => !original[i].length);
     observationUses += original.reduce((sum, rows) => sum + rows.length, 0);
     if (observationUses > EPISTASIS_ASSAY_LIMITS.pairObservationUses) {
-      throw new Error('Epistasis evidence exceeds 50,000 observation uses across its four-genotype comparisons. Analyze fewer double mutants; no incomplete-block lists are silently truncated.');
+      throw new Error('Epistasis evidence exceeds 50,000 observation uses across its measured mutant cycles. Analyze fewer double/triple mutants; no incomplete-block lists are silently truncated.');
     }
     const completeBlocks: string[] = [], incompleteBlocks: EpistasisAssayPair['incompleteBlocks'] = [];
     if (paired) {
@@ -306,21 +342,38 @@ export function analyzeEpistasisAssay(
     const selected = original.map(rows => paired ? rows.filter(row => complete.has(row.replicateId)) : rows);
     const values = selected.map(rows => rows.map(row => row.transformedValue));
     const available = !missingVariants.length && (!paired || completeBlocks.length > 0);
-    const pair: EpistasisAssayPair = {
-      variant: double.variant, singleA, singleB, positions: [double.mutations[0].position, double.mutations[1].position],
-      status: available ? 'estimated' : 'unavailable',
-      components: ids.map((id, i) => ({ variant: id, observations: selected[i].length, transformedMean: selected[i].length ? mean(values[i]) : null })),
+    const common = {
+      variant: target.variant, status: available ? 'estimated' as const : 'unavailable' as const,
       missingVariants, completeBlocks, incompleteBlocks,
-      observedDouble: null, expectedDouble: null, contrast: null, standardError: null, interval95: null,
+      contrast: null, standardError: null, interval95: null,
       uncertainty: { method: null, bootstrapSamples: 0, reason: '' }, warnings: [],
+    };
+    const components = ids.map((id, i) => ({ variant: id, observations: selected[i].length,
+      transformedMean: selected[i].length ? mean(values[i]) : null }));
+    const pair: EpistasisAssayPair | EpistasisAssayTriple = triple ? {
+      ...common, singles: [singleA, singleB, singleC],
+      positions: [target.mutations[0].position, target.mutations[1].position, target.mutations[2].position],
+      components: components.map((component, i) => ({ ...component, coefficient: coefficients[i] })),
+      observedTriple: null, expectedTriple: null,
+    } : {
+      ...common, singleA, singleB, positions: [target.mutations[0].position, target.mutations[1].position],
+      components, observedDouble: null, expectedDouble: null,
     };
     if (!available) {
       pair.uncertainty.reason = missingVariants.length ? 'Missing measured genotypes: ' + missingVariants.join(', ') + '.'
-        : 'No complete matched block contains WT, both singles and the double mutant.';
+        : triple ? 'No complete matched block contains all eight required genotypes: WT, three singles, three doubles and the triple mutant.'
+          : 'No complete matched block contains WT, both singles and the double mutant.';
       return pair;
     }
     const means = values.map(mean), blockContrasts = paired ? completeBlocks.map((_, i) => contrast(values.map(group => group[i]))) : [];
-    pair.observedDouble = means[3]; pair.expectedDouble = means[1] + (means[2] - means[0]);
+    if ('observedTriple' in pair) {
+      pair.observedTriple = means[7];
+      // The zero-third-order null uses all seven measured lower-order groups,
+      // retaining their pairwise effects. It is not the additive-singles null.
+      pair.expectedTriple = -contrast([...means.slice(0, 7), 0]);
+    } else {
+      pair.observedDouble = means[3]; pair.expectedDouble = means[1] + (means[2] - means[0]);
+    }
     pair.contrast = paired ? mean(blockContrasts) : contrast(means);
     if (incompleteBlocks.length) pair.warnings.push('Only complete matched blocks enter this contrast; every excluded incomplete block remains listed. Missingness may bias the retained comparison.');
     const samples = paired ? [blockContrasts] : values;
@@ -345,7 +398,7 @@ export function analyzeEpistasisAssay(
       return pair;
     }
     draws += options.bootstrapSamples * samples.reduce((sum, rows) => sum + rows.length, 0);
-    if (draws > EPISTASIS_ASSAY_LIMITS.bootstrapDraws) throw new Error('Epistasis bootstrap exceeds 20,000,000 draws. Reduce bootstrap samples, analyze fewer double mutants, or disable intervals. No partial result is accepted.');
+    if (draws > EPISTASIS_ASSAY_LIMITS.bootstrapDraws) throw new Error('Epistasis bootstrap exceeds 20,000,000 draws. Reduce bootstrap samples, analyze fewer double/triple mutants, or disable intervals. No partial result is accepted.');
     const distribution: number[] = [];
     for (let iteration = 0; iteration < options.bootstrapSamples; iteration++) {
       const averages = samples.map(rows => resampledMean(rows, random));
@@ -362,15 +415,22 @@ export function analyzeEpistasisAssay(
     pair.uncertainty.reason = 'Central 95% percentile interval from empirical ' + (paired ? 'complete-block' : 'within-genotype')
       + ' resampling. Conditional on the declared independent units; small samples, bias and unobserved assay error can invalidate nominal coverage. Not a simultaneous or multiple-testing-adjusted interval.';
     return pair;
-  });
+  };
+  // Evaluate original pair rows first, with the same RNG draw ordering. Adding
+  // third-order analysis cannot silently change a legacy pairwise bootstrap.
+  const pairs = doubles.map((target, index) => evaluate(target, index) as EpistasisAssayPair);
+  const triples = tripleVariants.map((target, index) => evaluate(target, doubles.length + index) as EpistasisAssayTriple);
   const estimatedPairs = pairs.filter(pair => pair.status === 'estimated').length;
+  const estimatedTriples = triples.filter(triple => triple.status === 'estimated').length;
   return {
     scale: assay.scale, replicateDesign: assay.replicateDesign,
     contrastUnits: assay.scale === 'identity' ? assay.units : 'dimensionless natural-log contrast',
     formula: 'mean(g(AB)) - mean(g(A)) - mean(g(B)) + mean(g(WT)); g = ' + (assay.scale === 'identity' ? 'identity' : 'natural log of each observed value'),
     options, observations, variants, pairs,
+    ...(triples.length ? { triples, tripleFormula: 'mean(g(ABC)) - mean(g(AB)) - mean(g(AC)) - mean(g(BC)) + mean(g(A)) + mean(g(B)) + mean(g(C)) - mean(g(WT))' } : {}),
     coverage: { observations: observations.length, variants: variants.length, doubleVariants: doubles.length,
-      estimatedPairs, unavailablePairs: pairs.length - estimatedPairs },
+      estimatedPairs, unavailablePairs: pairs.length - estimatedPairs,
+      ...(triples.length ? { tripleVariants: triples.length, estimatedTriples, unavailableTriples: triples.length - estimatedTriples } : {}) },
     warnings: [
       'Contrasts describe the supplied assay, protein background and conditions. They do not predict unmeasured mutants, binding energy, escape probability, host range or organismal fitness.',
       'The sign means a larger or smaller assay response than the chosen null. It does not by itself mean beneficial, antagonistic, synergistic or biologically significant.',
@@ -381,6 +441,11 @@ export function analyzeEpistasisAssay(
       'Input attribution and licenses are preserved as supplied; hashes identify content and do not authenticate biological observations.',
       ...(dataset.source.kind === 'demo' ? ['Explicit synthetic arithmetic demonstration; none of these observations is biological evidence.'] : []),
       ...(!doubles.length ? ['No measured double mutant was supplied, so no four-genotype contrast can be estimated.'] : []),
+      ...(triples.length ? [
+        'Third-order contrasts use all eight exact genotypes in a WT-referenced mutant cycle. The null permits the observed pairwise effects; it sets only the third-order term to zero. These are not background-averaged coefficients or direct molecular contact measurements.',
+        'Each triple needs every measured subset, including all three matching double mutants. In paired analysis a block contributes only if all eight genotypes are present; pair rows may use more complete blocks and must not be subtracted to derive the paired triple.',
+        'Pairwise and third-order rows share observations and controls; their uncertainty estimates are correlated and pointwise. A nonzero higher-order contrast can reflect a nonlinear measurement scale without a physical three-residue interaction.',
+      ] : []),
     ],
   };
 }
@@ -389,18 +454,19 @@ export async function createEpistasisAssayExperiment(
   input: EpistasisAssayDataset, settings: Partial<EpistasisAssayOptions> = {}, progress: (phase: string) => void = () => {},
 ): Promise<EpistasisAssayExperiment> {
   const dataset = validateEpistasisAssayDataset(input), result = analyzeEpistasisAssay(dataset, settings, progress);
-  const inputId = 'assay', demo = dataset.source.kind === 'demo';
+  const inputId = 'assay', demo = dataset.source.kind === 'demo', method = epistasisAssayMethod(dataset);
   const tableField = (label: string, value: unknown, available: number, total: number, estimate = false): AnalysisField => {
     const base = { label, value: analysisJson(value), units: 'records' as const,
       coverage: { available, total, unit: 'records' as const }, limitations: result.warnings };
     if (demo) return { ...base, kind: 'demo', assumptions: ['Explicit synthetic observations; same arithmetic and replication rules as supplied assays.'] };
     if (estimate) return { ...base, kind: 'fitted-estimate', fit: { dataInput: inputId,
-      objective: 'Four sample-mean contrast on the explicitly declared assay scale. Per-row standard errors and conditional intervals are retained in the table; no joint interval is estimated.',
+      objective: result.triples ? 'WT-referenced four/eight-genotype sample-mean contrasts on the explicitly declared assay scale; third-order null retains measured pairwise effects. Per-row standard errors and conditional intervals are retained; no joint interval is estimated.'
+        : 'Four sample-mean contrast on the explicitly declared assay scale. Per-row standard errors and conditional intervals are retained in the table; no joint interval is estimated.',
       uncertainty: { kind: 'not-estimated' } } };
     return { ...base, kind: 'observation', sourceInput: inputId };
   };
   const record = await createAnalysisRecord({
-    method: EPISTASIS_ASSAY_METHOD,
+    method,
     inputs: [{ id: inputId, accession: dataset.protein.accession, source: dataset.source.kind,
       description: dataset.name + ': exact reference protein, assay context and measured replicate table', data: analysisJson(dataset) }],
     parameters: analysisJson(result.options) as AnalysisRecord['parameters'], seed: result.options.seed,
@@ -408,11 +474,13 @@ export async function createEpistasisAssayExperiment(
       { id: 'assay-source', version: 'author-supplied', description: dataset.source.description + '; reference ' + (dataset.source.reference ?? 'not supplied') + '; license ' + dataset.source.license },
       { id: 'epistasis-scale', version: 'Sackman-Rokyta-2018', description: 'https://doi.org/10.1534/genetics.117.300451; context for scale-dependent additive contrasts, not a reproduction of this study.' },
       { id: 'bootstrap-sampling', version: 'percentile-within-group-or-complete-block-v1', description: 'https://docs.scipy.org/doc/scipy/reference/generated/scipy.stats.bootstrap.html; independent samples resampled separately, or paired blocks together; linear 2.5/97.5 percentile interpolation.' },
+      ...(result.triples ? [{ id: 'third-order-mutant-cycle', version: 'Poelwijk-Krishna-Ranganathan-2016-equations-2-3',
+        description: 'https://doi.org/10.1371/journal.pcbi.1004771; WT-referenced eight-genotype inclusion-exclusion coefficient, without background averaging or a physical interaction claim.' }] : []),
     ],
     fields: {
       observations: tableField('Complete supplied observations and explicitly transformed assay values', result.observations, result.observations.length, result.observations.length),
       result: tableField('Measured assay-contrast rows; units, replication and uncertainty are specified per result', result,
-        result.coverage.estimatedPairs, result.coverage.doubleVariants, true),
+        result.coverage.estimatedPairs + (result.coverage.estimatedTriples ?? 0), result.coverage.doubleVariants + (result.coverage.tripleVariants ?? 0), true),
     },
   });
   return { dataset, result, record };
@@ -421,9 +489,10 @@ export async function createEpistasisAssayExperiment(
 export async function replayEpistasisAssayExperiment(
   content: string, progress: (phase: string) => void = () => {},
 ): Promise<EpistasisAssayExperiment> {
-  const saved = await parseAnalysisRecord(content, { methodId: EPISTASIS_ASSAY_METHOD.id, methodVersion: EPISTASIS_ASSAY_METHOD.version });
+  const saved = await parseAnalysisRecord(content, { methodId: EPISTASIS_ASSAY_METHOD.id });
   if (saved.inputs.length !== 1 || saved.inputs[0].id !== 'assay') throw new Error('Epistasis assay replay requires one exact assay dataset.');
   const dataset = validateEpistasisAssayDataset(saved.inputs[0].data), options = resolveEpistasisAssayOptions(saved.parameters);
+  if (saved.method.version !== epistasisAssayMethod(dataset).version) throw new Error('Saved epistasis method revision does not match its measured mutant-cycle orders.');
   const fresh = await createEpistasisAssayExperiment(dataset, options, progress);
   if (serializeAnalysisRecord(fresh.record) !== serializeAnalysisRecord(saved)) {
     throw new Error('Recomputed epistasis assay evidence differs from the saved experiment.');
@@ -440,23 +509,56 @@ const tsvCell = (value: unknown): string => {
   return /[\t\r\n"]/.test(raw) ? '"' + raw.replace(/"/g, '""') + '"' : raw;
 };
 /** Export an accepted experiment. Consumers replay imported records before export. */
-export function exportEpistasisAssayTsv(record: AnalysisRecord, section: 'pairs' | 'observations' = 'pairs'): string {
-  if (record.method.id !== EPISTASIS_ASSAY_METHOD.id || record.method.version !== EPISTASIS_ASSAY_METHOD.version
+export function exportEpistasisAssayTsv(record: AnalysisRecord, section: 'pairs' | 'triples' | 'interactions' | 'observations' = 'pairs'): string {
+  if (record.method.id !== EPISTASIS_ASSAY_METHOD.id || ![EPISTASIS_ASSAY_METHOD.version, EPISTASIS_TRIPLE_ASSAY_METHOD.version].includes(record.method.version as '1' | '2')
       || record.inputs.length !== 1 || record.inputs[0].id !== 'assay' || !record.fields.result) throw new Error('Expected an accepted measured epistasis assay experiment.');
-  if (section !== 'pairs' && section !== 'observations') throw new Error('Epistasis TSV section must be pairs or observations.');
+  if (section !== 'pairs' && section !== 'triples' && section !== 'interactions' && section !== 'observations') throw new Error('Epistasis TSV section must be pairs, triples, interactions or observations.');
   const dataset = validateEpistasisAssayDataset(record.inputs[0].data), result = record.fields.result.value as unknown as EpistasisAssayResult;
+  if (record.method.version !== epistasisAssayMethod(dataset).version) throw new Error('Epistasis method revision does not match its captured mutant orders.');
   const metadata = [
     '# method=' + record.method.id + '; version=' + record.method.version + '; result=' + record.resultId,
     '# dataset=' + JSON.stringify(dataset.name) + '; protein=' + JSON.stringify(dataset.protein.id) + '; source_kind=' + dataset.source.kind,
     '# assay=' + JSON.stringify(dataset.assay.name) + '; conditions=' + JSON.stringify(dataset.assay.conditions),
     '# source=' + JSON.stringify(dataset.source.description) + '; reference=' + JSON.stringify(dataset.source.reference) + '; license=' + JSON.stringify(dataset.source.license),
     '# scale=' + result.scale + '; replicate_design=' + result.replicateDesign + '; contrast_units=' + JSON.stringify(result.contrastUnits),
-    '# formula=' + result.formula + '; bootstrap_samples=' + result.options.bootstrapSamples + '; seed=' + result.options.seed,
-    '# No inferred fitness, binding, escape probability or significance; pairwise intervals are conditional on the recorded sampling assumptions.',
+    '# formula=' + (section === 'triples' ? result.tripleFormula ?? 'No measured triple-mutant cycle supplied'
+      : section === 'interactions' && result.tripleFormula ? result.formula + '; third_order=' + result.tripleFormula : result.formula) + '; bootstrap_samples=' + result.options.bootstrapSamples + '; seed=' + result.options.seed,
+    result.triples ? '# No inferred fitness, binding, escape probability or significance; per-contrast intervals are conditional on the recorded sampling assumptions.'
+      : '# No inferred fitness, binding, escape probability or significance; pairwise intervals are conditional on the recorded sampling assumptions.',
   ];
   if (section === 'observations') {
     return [...metadata, 'variant\treplicate_id\tobserved_value\tassay_units\ttransformed_value',
       ...result.observations.map(row => [row.variant, row.replicateId, row.value, dataset.assay.units, row.transformedValue].map(tsvCell).join('\t'))].join('\n') + '\n';
+  }
+  if (section === 'interactions') {
+    const columns = ['order', 'variant', 'substitutions', 'positions', 'status', 'observed_response', 'zero_highest_order_null',
+      'interaction_contrast', 'standard_error', 'interval_lower', 'interval_upper', 'signed_components', 'missing_variants',
+      'complete_blocks', 'incomplete_blocks', 'uncertainty_method', 'bootstrap_samples', 'uncertainty_reason', 'warnings'];
+    const interactions: Array<EpistasisAssayPair | EpistasisAssayTriple> = [...result.pairs, ...(result.triples ?? [])];
+    return [...metadata, '# Each null retains every measured lower-order effect on the declared scale; WT-referenced, without background averaging.',
+      columns.join('\t'), ...interactions.map(row => {
+        const triple = 'observedTriple' in row;
+        return [triple ? 3 : 2, row.variant, triple ? row.singles : [row.singleA, row.singleB], row.positions, row.status,
+          triple ? row.observedTriple : row.observedDouble, triple ? row.expectedTriple : row.expectedDouble,
+          row.contrast, row.standardError, row.interval95?.[0] ?? null, row.interval95?.[1] ?? null,
+          triple ? row.components : row.components.map((component, index) => ({ ...component, coefficient: [1, -1, -1, 1][index] })),
+          row.missingVariants, row.completeBlocks, row.incompleteBlocks, row.uncertainty.method, row.uncertainty.bootstrapSamples,
+          row.uncertainty.reason, row.warnings].map(tsvCell).join('\t');
+      })].join('\n') + '\n';
+  }
+  if (section === 'triples') {
+    if (!result.triples || !result.tripleFormula) throw new Error('This accepted assay contains no measured triple-mutant cycles.');
+    const columns = ['triple_variant', 'single_a', 'single_b', 'single_c', 'position_a', 'position_b', 'position_c', 'status',
+      'observed_triple', 'zero_third_order_null', 'third_order_contrast', 'standard_error', 'interval_lower', 'interval_upper',
+      'signed_components', 'missing_variants', 'complete_blocks', 'incomplete_blocks', 'uncertainty_method', 'bootstrap_samples', 'uncertainty_reason', 'warnings'];
+    return [...metadata,
+      '# WT-referenced eight-genotype contrast; all measured pairwise effects are retained in the zero-third-order null. No background averaging.',
+      columns.join('\t'), ...result.triples.map(triple => [
+        triple.variant, ...triple.singles, ...triple.positions, triple.status,
+        triple.observedTriple, triple.expectedTriple, triple.contrast, triple.standardError, triple.interval95?.[0] ?? null, triple.interval95?.[1] ?? null,
+        triple.components, triple.missingVariants, triple.completeBlocks, triple.incompleteBlocks,
+        triple.uncertainty.method, triple.uncertainty.bootstrapSamples, triple.uncertainty.reason, triple.warnings,
+      ].map(tsvCell).join('\t'))].join('\n') + '\n';
   }
   const columns = ['double_variant', 'single_a', 'single_b', 'position_a', 'position_b', 'status',
     'observed_double', 'expected_double', 'interaction_contrast', 'standard_error', 'interval_lower', 'interval_upper',
@@ -470,7 +572,20 @@ export function exportEpistasisAssayTsv(record: AnalysisRecord, section: 'pairs'
 }
 
 /** A local editable arithmetic example, deliberately unrelated to any catalog genome. */
-export function createEpistasisAssayTemplate(): EpistasisAssayDataset {
+export function createEpistasisAssayTemplate(order: 2 | 3 = 2): EpistasisAssayDataset {
+  if (order !== 2 && order !== 3) throw new Error('Choose a two- or three-substitution assay example.');
+  if (order === 3) {
+    const dataset = createEpistasisAssayTemplate();
+    dataset.name = 'Synthetic eight-genotype assay example';
+    dataset.source.description = 'Hand-specified eight-genotype cycle with third-order contrast 6 response units; not experimental observations.';
+    // WT,A,B,AB,C,AC,BC,ABC: the measured lower-order null is
+    // 20 + 24 + 30 - 12 - 13 - 15 + 10 = 44; observed ABC is 50.
+    dataset.observations = ['WT', 'A1V', 'C2S', 'A1V:C2S', 'D3N', 'A1V:D3N', 'C2S:D3N', 'A1V:C2S:D3N']
+      .flatMap((id, i) => [-2, -1, 0, 0, 1, 2].map((noise, j) => ({
+        variant: id, replicateId: 'rep-' + (j + 1), value: [10, 12, 13, 20, 15, 24, 30, 50][i] + noise,
+      })));
+    return dataset;
+  }
   return {
     format: 'phage-explorer-epistasis-assay', version: 1, name: 'Synthetic four-genotype assay example',
     source: { kind: 'demo', description: 'Hand-specified arithmetic fixture; not experimental observations.', reference: null, license: 'CC0-1.0' },

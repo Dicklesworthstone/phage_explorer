@@ -6,6 +6,20 @@ All notable changes to [Phage Explorer](https://github.com/Dicklesworthstone/pha
 
 ## Unreleased
 
+### Measured third-order epistasis
+
+- Accept triple substitutions and calculate WT-referenced eight-genotype
+  inclusion–exclusion contrasts. Retain all measured pairwise effects in the
+  zero-third-order null, require exact allele-matched subsets, and leave absent
+  measurements unavailable.
+- Use independent-group or complete-eight-block uncertainty according to the
+  declared design. Preserve signed component means, excluded blocks, sampling
+  settings and conditional seeded bootstrap intervals.
+- Add browser tables, a synthetic example, complete mixed-order and third-order
+  TSV exports, native CLI sections and generic replay support. Keep double-only
+  method-1 record/cache/TSV identities unchanged; triple assays use method 2.
+  [Equation, input format and replay](docs/EPISTASIS_ASSAY_WORKFLOW.md).
+
 ### Standalone experiments in the interactive terminal workspace
 
 - Open browser or CLI analysis records in the research workspace and inspect

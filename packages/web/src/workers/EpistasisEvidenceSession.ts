@@ -1,7 +1,7 @@
 /** Local mutational assays and accepted results belong to one disposable worker job. */
 import { analysisJson, parseAnalysisRecord, type AnalysisRecord } from '../../../core/src/analysis-result';
 import {
-  EPISTASIS_ASSAY_METHOD, validateEpistasisAssayDataset, parseEpistasisAssayDataset, resolveEpistasisAssayOptions,
+  EPISTASIS_ASSAY_METHOD, epistasisAssayMethod, validateEpistasisAssayDataset, parseEpistasisAssayDataset, resolveEpistasisAssayOptions,
   createEpistasisAssayExperiment, replayEpistasisAssayExperiment,
   type EpistasisAssayDataset, type EpistasisAssayOptions,
 } from '../../../core/src/analysis/epistasis-evidence';
@@ -46,7 +46,7 @@ export async function executeEpistasisEvidenceRequest(request: EpistasisEvidence
   if (request.kind === 'analyze') {
     const dataset = validateEpistasisAssayDataset(request.dataset);
     const options = resolveEpistasisAssayOptions(request.options);
-    progress('Computing supplied wild-type, single and double mutant contrasts');
+    progress('Computing supplied WT-referenced double/triple mutant cycles');
     const experiment = await createEpistasisAssayExperiment(dataset, options, progress);
     return { ...experiment, options, verified: false };
   }
@@ -92,7 +92,7 @@ function abortable<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> {
 /** Validate the transport's source/result binding without duplicating the worker's calculation. */
 async function validateReply(result: EpistasisEvidenceResult, request: EpistasisEvidenceRequest): Promise<void> {
   if (!result || typeof result !== 'object' || typeof result.verified !== 'boolean') throw new Error('Invalid epistasis worker reply.');
-  const dataset = validateEpistasisAssayDataset(result.dataset);
+  const dataset = validateEpistasisAssayDataset(result.dataset), method = epistasisAssayMethod(dataset);
   const options = resolveEpistasisAssayOptions(result.options);
   if (!same(dataset, result.dataset) || !same(options, result.options)) throw new Error('Epistasis worker reply is not canonical.');
   if (request.kind === 'analyze' && (!same(dataset, validateEpistasisAssayDataset(request.dataset))
@@ -103,7 +103,7 @@ async function validateReply(result: EpistasisEvidenceResult, request: Epistasis
   if (request.kind === 'import' || request.kind === 'replay') {
     const content = epistasisInputText(request.content), value = JSON.parse(content);
     if (value?.format === 'phage-explorer-analysis') {
-      saved = await parseAnalysisRecord(content, { methodId: EPISTASIS_ASSAY_METHOD.id, methodVersion: EPISTASIS_ASSAY_METHOD.version });
+      saved = await parseAnalysisRecord(content, { methodId: EPISTASIS_ASSAY_METHOD.id, methodVersion: method.version });
       if (!same(saved.inputs[0]?.data, dataset) || !same(saved.parameters, options)) throw new Error('Epistasis reply changed the saved input or settings.');
     } else if (request.kind === 'replay' || !same(parseEpistasisAssayDataset(content), dataset)) {
       throw new Error('Epistasis reply does not match the imported assay.');
@@ -117,8 +117,8 @@ async function validateReply(result: EpistasisEvidenceResult, request: Epistasis
     throw new Error('Unexpected epistasis analysis state.');
   }
   if (result.record) {
-    const record = await parseAnalysisRecord(JSON.stringify(result.record), { methodId: EPISTASIS_ASSAY_METHOD.id, methodVersion: EPISTASIS_ASSAY_METHOD.version });
-    if (!same(record.method, EPISTASIS_ASSAY_METHOD) || !same(record.parameters, options) || record.seed !== options.seed
+    const record = await parseAnalysisRecord(JSON.stringify(result.record), { methodId: EPISTASIS_ASSAY_METHOD.id, methodVersion: method.version });
+    if (!same(record.method, method) || !same(record.parameters, options) || record.seed !== options.seed
       || record.inputs.length !== 1 || record.inputs[0].id !== 'assay'
       || record.inputs[0].source !== dataset.source.kind || record.inputs[0].accession !== dataset.protein.accession
       || !same(record.inputs[0].data, dataset) || !same(record.fields.result?.value, result.result)

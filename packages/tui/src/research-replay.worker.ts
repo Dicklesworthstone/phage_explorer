@@ -701,7 +701,7 @@ export async function executeTerminalResearchRequest(request: TerminalResearchRe
     } else if (saved.method.id === 'measured-epistasis-assay') {
       const { replayEpistasisAssayExperiment, exportEpistasisAssayTsv } = await import('../../core/src/analysis/epistasis-evidence');
       fresh = (await replayEpistasisAssayExperiment(request.content)).record;
-      table = exportEpistasisAssayTsv;
+      table = record => exportEpistasisAssayTsv(record, record.method.version === '2' ? 'interactions' : 'pairs');
     } else if (saved.method.id === 'restriction-digest') {
       const { replayRestrictionDigestRecord, exportRestrictionDigestTsv } = await import('../../core/src/analysis/restriction-digest');
       fresh = await replayRestrictionDigestRecord(request.content);
