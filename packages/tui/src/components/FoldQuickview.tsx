@@ -93,10 +93,15 @@ export function FoldQuickview({
   }, [genesWithEmbeddings.length]);
 
   const selected = genesWithEmbeddings[selectedGeneIdx];
-  const result = useMemo(() => {
-    if (!selected) return null;
-    return computeNovelty(selected.embedding!, embeddings, 8);
+  const comparison = useMemo(() => {
+    if (!selected) return { result: null, error: null };
+    try { return { result: computeNovelty(selected.embedding, embeddings, 8), error: null }; }
+    catch (cause) {
+      return { result: null, error: cause instanceof Error ? cause.message : 'Embeddings are not comparable.' };
+    }
   }, [selected, embeddings]);
+  const result = comparison.result;
+  const novelty = result?.novelty ?? null;
 
   const selectedCds = useMemo(() => {
     if (!selected || !genomeSequence) return null;
@@ -181,14 +186,19 @@ export function FoldQuickview({
           </Box>
 
           {/* Result */}
-          {selected && result && (
+          {selected && (
             <Box flexDirection="column">
-              <Text color={colors.text}>Novelty: {(result.novelty * 100).toFixed(1)}%</Text>
-              <Text color={colors.textDim}>{bar(result.novelty)}</Text>
-              <Box marginTop={1}>
-                <Text color={colors.accent} bold>Nearest folds</Text>
-              </Box>
-              {result.neighbors.map(n => (
+              <Text color={colors.text}>Novelty: {novelty === null ? 'Unavailable' : `${(novelty * 100).toFixed(1)}%`}</Text>
+              {novelty === null ? (
+                <Text color={colors.textDim}>{comparison.error
+                  ?? 'No comparable neighbors. A distance score requires another usable embedding from the same model.'}</Text>
+              ) : <Text color={colors.textDim}>{bar(novelty)}</Text>}
+              {result && result.neighbors.length > 0 && (
+                <Box marginTop={1}>
+                  <Text color={colors.accent} bold>Nearest neighbors</Text>
+                </Box>
+              )}
+              {result?.neighbors.map(n => (
                 <Text key={n.geneId} color={colors.text}>
                   • {(1 - n.distance).toFixed(2)} sim — {n.name || n.product || 'neighbor'}
                 </Text>

@@ -1,6 +1,6 @@
 import { describe, test } from 'bun:test';
 import { strict as assert } from 'node:assert';
-import type { GeneInfo } from '@phage-explorer/core';
+import { computeNovelty, type GeneInfo } from '@phage-explorer/core';
 import { computeEmbeddingsForPhage as browserFallback } from './FoldQuickviewOverlay';
 
 const gene = (length: number, overrides: Partial<GeneInfo> = {}): GeneInfo => ({
@@ -55,6 +55,28 @@ for (const [name, prepare] of [['browser', browserFallback]] as const) {
         assert.deepEqual(actual, await compute(equivalent, gene(12)));
         assert.equal(actual[0].length, 3);
       }
+    });
+
+    test('distinguishes absent neighbors from identical translated proteins and rejects invalid comparison vectors', async () => {
+      const [target] = await compute('ATGAAAGCTTAA', gene(12));
+      const isolated = computeNovelty(target, [target], 8);
+      assert.equal(isolated.novelty, null);
+      assert.deepEqual(isolated.neighbors, []);
+
+      // A different annotated CDS with the same exact MKA translation is a
+      // valid identical-protein control, rather than absent comparison data.
+      const [sameProtein] = await compute('ATGAAAGCTTAA', gene(12, { id: 2 }));
+      const supported = computeNovelty(target, [target, sameProtein], 8);
+      assert.equal(supported.novelty, 0);
+      assert.deepEqual(supported.neighbors.map(item => [item.geneId, item.distance]), [[2, 0]]);
+
+      // Stored vectors are external inputs to the view: a broken vector must
+      // raise a recoverable error, never become a numeric novelty score.
+      assert.throws(() => computeNovelty(target, [{ ...sameProtein, vector: sameProtein.vector.map(() => 0) }], 8));
+      assert.throws(() => computeNovelty(target, [{ ...sameProtein, vector: [...sameProtein.vector, 0] }], 8));
+      const nonfinite = sameProtein.vector.slice();
+      nonfinite[0] = NaN;
+      assert.throws(() => computeNovelty(target, [{ ...sameProtein, vector: nonfinite }], 8));
     });
 
     test('rejects unsupported and inconsistent CDS inputs and proteins with no complete 3-mer', async () => {

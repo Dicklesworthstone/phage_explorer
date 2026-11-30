@@ -2,6 +2,12 @@ import { describe, test } from 'bun:test';
 import { strict as assert } from 'node:assert';
 import type { GeneInfo } from '@phage-explorer/core';
 import { computeEmbeddingsForPhage as terminalFallback } from './App';
+import React from 'react';
+import { renderToString } from 'ink';
+import { stripVTControlCharacters } from 'node:util';
+import { usePhageStore } from '@phage-explorer/state';
+import { FoldQuickview } from './FoldQuickview';
+import { importLocalGenomes } from '@phage-explorer/core';
 
 const gene = (length: number, overrides: Partial<GeneInfo> = {}): GeneInfo => ({
   id: 1, name: 'fixture', locusTag: 'cds_1', startPos: 0, endPos: length,
@@ -73,3 +79,42 @@ for (const [name, prepare] of [['terminal', terminalFallback]] as const) {
     });
   });
 }
+
+
+describe('terminal protein comparison availability', () => {
+  test('renders missing, zero-distance and invalid-vector outcomes distinctly', async () => {
+    const prior = usePhageStore.getState();
+    const imported = await importLocalGenomes({ name: 'protein.gb', text: [
+      'LOCUS       protein                   12 bp    DNA     linear',
+      'ACCESSION   PROTEIN.1',
+      'FEATURES             Location/Qualifiers',
+      '     CDS             1..12',
+      '                     /product="test protein"',
+      'ORIGIN',
+      '        1 atgaaagcttaa',
+      '//', '',
+    ].join('\n') });
+    const phage = { ...imported.genomes[0].phage, localGenome: undefined };
+    const target = { geneId: phage.genes[0].id, vector: [1, 0], length: 3, name: 'test protein', product: null };
+    const neighbor = { ...target, geneId: target.geneId + 1, name: 'comparison protein' };
+    const render = (embeddings: Parameters<typeof FoldQuickview>[0]['embeddings']) =>
+      stripVTControlCharacters(renderToString(React.createElement(FoldQuickview, { embeddings }), { columns: 100 }));
+    try {
+      usePhageStore.setState({ currentPhage: phage });
+      const unavailable = render([target]);
+      assert.match(unavailable, /Novelty: Unavailable/);
+      assert.match(unavailable, /No comparable neighbors/);
+      assert.doesNotMatch(unavailable, /100\.0%|Nearest neighbors/);
+
+      const identical = render([target, neighbor]);
+      assert.match(identical, /Novelty: 0\.0%/);
+      assert.match(identical, /1\.00 sim/);
+
+      for (const vector of [[0, 0], [1], [NaN, 0]]) {
+        const invalid = render([target, { ...neighbor, vector }]);
+        assert.match(invalid, /Novelty: Unavailable/);
+        assert.doesNotMatch(invalid, /NaN%|Nearest neighbors|100\.0%/);
+      }
+    } finally { usePhageStore.setState(prior); }
+  });
+});

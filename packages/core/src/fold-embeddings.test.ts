@@ -69,16 +69,23 @@ describe('fold-embeddings', () => {
       expect(result.neighbors[0].geneId).toBe(1);
     });
 
-    test('returns novelty 1 and note when no neighbors found', () => {
+    test('withholds novelty when no neighbors are available', () => {
       const corpus: FoldEmbedding[] = [];
       const target: FoldEmbedding = {
         geneId: 1, vector: [1, 0], length: 10, name: 'Test', product: null
       };
 
       const result = computeNovelty(target, corpus);
-      expect(result.novelty).toBe(1);
+      expect(result.novelty).toBeNull();
       expect(result.neighbors).toHaveLength(0);
       expect(result.note).toBe('No neighbors found');
+    });
+
+    test('does not call a sole protein or missing reference vectors maximally novel', () => {
+      const target: FoldEmbedding = { geneId: 1, vector: [1, 0], length: 10, name: null, product: null };
+      for (const corpus of [[target], [{ ...target, geneId: 2, vector: [] }]]) {
+        expect(computeNovelty(target, corpus)).toEqual({ novelty: null, neighbors: [], note: 'No neighbors found' });
+      }
     });
 
     test('returns high novelty for orthogonal vectors', () => {
@@ -151,6 +158,47 @@ describe('fold-embeddings', () => {
       const neighbors = nearestNeighbors(target, corpus, 5);
       expect(neighbors).toHaveLength(1);
       expect(neighbors[0].geneId).toBe(2);
+    });
+
+    test('rejects invalid compared vectors instead of truncating a model space', () => {
+      const target: FoldEmbedding = { geneId: 99, vector: [1, 0], length: 10, name: null, product: null };
+      for (const vector of [[1], [1, 0, 1], [0, 0], [NaN, 1], [1, Infinity]]) {
+        expect(() => nearestNeighbors(target, [{ ...target, geneId: 1, vector }])).toThrow();
+        expect(() => computeNovelty(target, [{ ...target, geneId: 1, vector }])).toThrow();
+      }
+      for (const vector of [[], [0, 0], [NaN, 1], [1, Infinity]]) {
+        expect(() => nearestNeighbors({ ...target, vector }, [])).toThrow();
+        expect(() => computeNovelty({ ...target, vector }, [])).toThrow();
+      }
+    });
+
+    test('orders equal-distance neighbors by gene ID across heap cutoff and corpus permutations', () => {
+      const target: FoldEmbedding = { geneId: 99, vector: [1, 0], length: 10, name: null, product: null };
+      const corpus = [9, 2, 4, 1, 3].map(geneId => ({ ...target, geneId, vector: [0, 1] }));
+      for (const order of [corpus, [...corpus].reverse(), [...corpus.slice(2), ...corpus.slice(0, 2)]]) {
+        expect(nearestNeighbors(target, order, 3).map(row => row.geneId)).toEqual([1, 2, 3]);
+      }
+    });
+
+    test('agrees with exact triangle geometry despite squared-norm overflow or underflow', () => {
+      const target: FoldEmbedding = { geneId: 99, vector: [3e300, 4e300], length: 10, name: null, product: null };
+      const corpus = [
+        { ...target, geneId: 1, vector: [4e-300, 3e-300] }, // similarity 24/25
+        { ...target, geneId: 2, vector: [-4e300, 3e300] }, // perpendicular
+        { ...target, geneId: 3, vector: [-3e-300, -4e-300] }, // opposite
+      ];
+      const neighbors = nearestNeighbors(target, corpus);
+      expect(neighbors.map(row => row.geneId)).toEqual([1, 2, 3]);
+      expect(neighbors[0].distance).toBeCloseTo(1 / 25, 14);
+      expect(neighbors[1].distance).toBeCloseTo(1, 14);
+      expect(neighbors[2].distance).toBe(2);
+      expect(computeNovelty(target, corpus, 2).novelty).toBeCloseTo(13 / 25, 14);
+    });
+
+    test('rejects fractional or nonfinite neighbor counts', () => {
+      const target: FoldEmbedding = { geneId: 1, vector: [1, 0], length: 10, name: null, product: null };
+      for (const k of [NaN, Infinity, 0.5]) expect(() => nearestNeighbors(target, [], k)).toThrow(/integer/i);
+      expect(nearestNeighbors(target, [], 0)).toEqual([]);
     });
   });
 

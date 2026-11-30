@@ -18,50 +18,93 @@ export interface NearestNeighborHit<T = Record<string, unknown>> {
   metadata?: T;
 }
 
+/** Own a normalized copy without squaring the input's potentially extreme scale. */
+function normalizedVector(vector: Float32Array | number[], dimensions?: number): Float64Array {
+  if ((!Array.isArray(vector) && !(vector instanceof Float32Array)) || vector.length === 0) {
+    throw new Error('Cosine comparison requires a nonempty embedding vector.');
+  }
+  if (dimensions !== undefined && vector.length !== dimensions) {
+    throw new Error(`Embedding dimension mismatch: expected ${dimensions}, received ${vector.length}.`);
+  }
+  let scale = 0;
+  for (let i = 0; i < vector.length; i++) {
+    if (!Number.isFinite(vector[i])) throw new Error('Embedding vector components must be finite numbers.');
+    scale = Math.max(scale, Math.abs(vector[i]));
+  }
+  if (scale === 0) throw new Error('Cosine comparison is undefined for a zero embedding vector.');
+
+  const result = new Float64Array(vector.length);
+  let squaredNorm = 0;
+  for (let i = 0; i < vector.length; i++) {
+    result[i] = vector[i] / scale;
+    squaredNorm += result[i] * result[i];
+  }
+  const norm = Math.sqrt(squaredNorm);
+  for (let i = 0; i < result.length; i++) result[i] /= norm;
+  return result;
+}
+
+function unitCosine(a: Float64Array, b: Float64Array): number {
+  let sum = 0, correction = 0, identical = true, opposite = true;
+  for (let i = 0; i < a.length; i++) {
+    identical = identical && a[i] === b[i];
+    opposite = opposite && a[i] === -b[i];
+    const product = a[i] * b[i], next = sum + product;
+    correction += Math.abs(sum) >= Math.abs(product) ? (sum - next) + product : (product - next) + sum;
+    sum = next;
+  }
+  // Preserve exact equality at a zero-distance cutoff despite norm rounding.
+  if (identical) return 1;
+  if (opposite) return -1;
+  return Math.max(-1, Math.min(1, sum + correction));
+}
+
+function compareIds(a: string | number, b: string | number): number {
+  if (typeof a === 'number') return typeof b === 'number' ? a - b : -1;
+  if (typeof b === 'number') return 1;
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 export class EmbeddingIndex<T = Record<string, unknown>> {
   private items: Array<{
     id: string | number;
-    vector: Float32Array;
-    norm: number;
+    vector: Float64Array;
     metadata?: T;
   }> = [];
 
   private idMap = new Map<string | number, number>();
+  private dimensions: number | undefined;
 
   /**
-   * Add a single embedding vector to the index.
+   * Add an owned vector snapshot. Invalid input never replaces an existing item.
+   * One index represents one dimension/model space; model identity is the caller's responsibility.
    */
   public add(id: string | number, vector: Float32Array | number[], metadata?: T): void {
-    const floatVec = vector instanceof Float32Array ? vector : new Float32Array(vector);
-    let normSq = 0;
-    for (let i = 0; i < floatVec.length; i++) {
-      normSq += floatVec[i] * floatVec[i];
-    }
-    const norm = Math.sqrt(normSq) || 1e-12;
-
-    const entry = {
-      id,
-      vector: floatVec,
-      norm,
-      metadata,
-    };
-
-    const existingIdx = this.idMap.get(id);
-    if (existingIdx !== undefined) {
-      this.items[existingIdx] = entry;
-    } else {
-      this.idMap.set(id, this.items.length);
-      this.items.push(entry);
-    }
+    this.addMany([{ id, vector, metadata }]);
   }
 
   /**
-   * Add multiple embeddings to the index in batch.
+   * Validate the complete batch before publishing any additions or replacements.
    */
   public addMany(items: Array<IndexedEmbedding<T>>): void {
-    for (const item of items) {
-      this.add(item.id, item.vector, item.metadata);
+    let dimensions = this.dimensions;
+    const prepared = items.map(item => {
+      if (typeof item.id !== 'string' && (typeof item.id !== 'number' || !Number.isFinite(item.id))) {
+        throw new Error('Embedding IDs must be strings or finite numbers.');
+      }
+      const vector = normalizedVector(item.vector, dimensions);
+      dimensions = vector.length;
+      return { id: item.id, vector, metadata: item.metadata };
+    });
+    for (const entry of prepared) {
+      const existingIdx = this.idMap.get(entry.id);
+      if (existingIdx !== undefined) this.items[existingIdx] = entry;
+      else {
+        this.idMap.set(entry.id, this.items.length);
+        this.items.push(entry);
+      }
     }
+    this.dimensions = dimensions;
   }
 
   /**
@@ -76,30 +119,21 @@ export class EmbeddingIndex<T = Record<string, unknown>> {
     k = 5,
     maxDistance = Infinity
   ): Array<NearestNeighborHit<T>> {
+    if (!Number.isSafeInteger(k)) throw new Error('Neighbor count must be a safe integer.');
+    if (typeof maxDistance !== 'number' || Number.isNaN(maxDistance) || maxDistance < 0) {
+      throw new Error('Maximum cosine distance must be nonnegative (or Infinity).');
+    }
+    const qVec = normalizedVector(query, this.dimensions);
     if (this.items.length === 0 || k <= 0) {
       return [];
     }
-
-    const qVec = query instanceof Float32Array ? query : new Float32Array(query);
-    let qNormSq = 0;
-    for (let i = 0; i < qVec.length; i++) {
-      qNormSq += qVec[i] * qVec[i];
-    }
-    const qNorm = Math.sqrt(qNormSq) || 1e-12;
 
     const hits: Array<NearestNeighborHit<T>> = [];
 
     for (let i = 0; i < this.items.length; i++) {
       const item = this.items[i];
-      const len = Math.min(qVec.length, item.vector.length);
-
-      let dot = 0;
-      for (let j = 0; j < len; j++) {
-        dot += qVec[j] * item.vector[j];
-      }
-
-      const similarity = dot / (qNorm * item.norm);
-      const distance = Math.max(0, 1 - similarity);
+      const similarity = unitCosine(qVec, item.vector);
+      const distance = 1 - similarity;
 
       if (distance <= maxDistance) {
         hits.push({
@@ -111,7 +145,8 @@ export class EmbeddingIndex<T = Record<string, unknown>> {
       }
     }
 
-    hits.sort((a, b) => a.distance - b.distance);
+    // IDs break exact-distance ties independently of insertion order.
+    hits.sort((a, b) => a.distance - b.distance || compareIds(a.id, b.id));
     return hits.slice(0, k);
   }
 
@@ -128,6 +163,7 @@ export class EmbeddingIndex<T = Record<string, unknown>> {
   public clear(): void {
     this.items = [];
     this.idMap.clear();
+    this.dimensions = undefined;
   }
 
   /**
@@ -138,19 +174,11 @@ export class EmbeddingIndex<T = Record<string, unknown>> {
   }
 
   /**
-   * Static helper to compute cosine distance between two vectors.
+   * Cosine distance for equally sized, finite, nonzero vectors. Invalid inputs
+   * throw rather than becoming perfect matches through truncation or arbitrary norms.
    */
   public static cosineDistance(a: Float32Array | number[], b: Float32Array | number[]): number {
-    const len = Math.min(a.length, b.length);
-    let dot = 0;
-    let na = 0;
-    let nb = 0;
-    for (let i = 0; i < len; i++) {
-      dot += a[i] * b[i];
-      na += a[i] * a[i];
-      nb += b[i] * b[i];
-    }
-    const denom = Math.sqrt(na) * Math.sqrt(nb) || 1e-12;
-    return Math.max(0, 1 - dot / denom);
+    const left = normalizedVector(a), right = normalizedVector(b, left.length);
+    return 1 - unitCosine(left, right);
   }
 }

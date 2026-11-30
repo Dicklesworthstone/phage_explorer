@@ -1,4 +1,5 @@
 import type { GeneInfo } from './types';
+import { EmbeddingIndex } from './embedding-index';
 
 export interface FoldEmbedding {
   geneId: number;
@@ -36,7 +37,7 @@ export interface Neighbor {
 }
 
 export interface QuickviewResult {
-  novelty: number; // 0..1, higher = more novel
+  novelty: number | null; // Clipped mean cosine distance, 0..1; null without comparisons.
   neighbors: Neighbor[];
   note?: string;
 }
@@ -46,42 +47,31 @@ export interface SelfSimilarityMatrixResult {
   matrix: Float32Array; // row-major, length = bins * bins, values 0..1
 }
 
-// Lightweight cosine distance for small vectors
-function cosineDistance(a: number[], b: number[]): number {
-  const len = Math.min(a.length, b.length);
-  let dot = 0;
-  let na = 0;
-  let nb = 0;
-  for (let i = 0; i < len; i++) {
-    const x = a[i];
-    const y = b[i];
-    dot += x * y;
-    na += x * x;
-    nb += y * y;
-  }
-  const denom = Math.sqrt(na) * Math.sqrt(nb) || 1;
-  return 1 - dot / denom;
-}
-
 /**
- * Find k nearest neighbors using a max-heap for O(n log k) instead of O(n log n) sort.
- * For typical corpus sizes (10k genes) and k=5-10, this is ~3x faster.
+ * Find k nearest neighbors with a bounded max-heap. Exact distance ties use gene
+ * ID, independently of corpus ordering. All compared vectors must share a model
+ * space (the caller's responsibility) and dimensions. Empty corpus vectors are
+ * missing records; malformed nonempty vectors or an invalid target throw.
  */
 export function nearestNeighbors(
   target: FoldEmbedding,
   corpus: FoldEmbedding[],
   k = 5
 ): Neighbor[] {
-  if (!target.vector.length || k <= 0) return [];
+  if (!Number.isSafeInteger(k)) throw new Error('Neighbor count must be a safe integer.');
+  // Validate the query even when the corpus has no candidates.
+  EmbeddingIndex.cosineDistance(target.vector, target.vector);
+  if (k <= 0) return [];
 
   // Max-heap of size k: stores k smallest distances seen so far.
   // Heap invariant: heap[0] has the largest distance among the k smallest.
   const heap: Neighbor[] = [];
+  const compare = (a: Neighbor, b: Neighbor) => a.distance - b.distance || a.geneId - b.geneId;
 
   const siftUp = (i: number) => {
     while (i > 0) {
       const parent = (i - 1) >> 1;
-      if (heap[parent].distance >= heap[i].distance) break;
+      if (compare(heap[parent], heap[i]) >= 0) break;
       [heap[parent], heap[i]] = [heap[i], heap[parent]];
       i = parent;
     }
@@ -94,8 +84,8 @@ export function nearestNeighbors(
       const left = 2 * i + 1;
       const right = 2 * i + 2;
       let largest = i;
-      if (left < n && heap[left].distance > heap[largest].distance) largest = left;
-      if (right < n && heap[right].distance > heap[largest].distance) largest = right;
+      if (left < n && compare(heap[left], heap[largest]) > 0) largest = left;
+      if (right < n && compare(heap[right], heap[largest]) > 0) largest = right;
       if (largest === i) break;
       [heap[i], heap[largest]] = [heap[largest], heap[i]];
       i = largest;
@@ -105,13 +95,13 @@ export function nearestNeighbors(
   for (const e of corpus) {
     if (e.geneId === target.geneId || !e.vector.length) continue;
 
-    const distance = cosineDistance(target.vector, e.vector);
+    const distance = EmbeddingIndex.cosineDistance(target.vector, e.vector);
     const neighbor: Neighbor = { geneId: e.geneId, distance, name: e.name, product: e.product };
 
     if (heap.length < k) {
       heap.push(neighbor);
       siftUp(heap.length - 1);
-    } else if (distance < heap[0].distance) {
+    } else if (compare(neighbor, heap[0]) < 0) {
       heap[0] = neighbor;
       siftDown();
     }
@@ -136,7 +126,7 @@ export function computeNovelty(
 ): QuickviewResult {
   const neighbors = nearestNeighbors(target, corpus, k);
   if (neighbors.length === 0) {
-    return { novelty: 1, neighbors, note: 'No neighbors found' };
+    return { novelty: null, neighbors, note: 'No neighbors found' };
   }
 
   // Novelty heuristic: mean distance of top-k neighbors

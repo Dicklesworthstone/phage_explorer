@@ -291,10 +291,14 @@ export function FoldQuickviewOverlay({
   }, [currentPhage?.genes, currentPhage?.localGenome, corpus]);
 
   const selected = genesWithEmbeddings[clampIndex(selectedGeneIdx, genesWithEmbeddings.length)];
-  const novelty = useMemo(() => {
-    if (!selected) return null;
-    return computeNovelty(selected.embedding, corpus, 8);
+  const comparison = useMemo(() => {
+    if (!selected) return { result: null, error: null };
+    try { return { result: computeNovelty(selected.embedding, corpus, 8), error: null }; }
+    catch (cause) {
+      return { result: null, error: cause instanceof Error ? cause.message : 'Embeddings are not comparable.' };
+    }
   }, [selected, corpus]);
+  const novelty = comparison.result;
 
   const selectedCds = useMemo(() => {
     if (!selected || !genome) return null;
@@ -346,8 +350,9 @@ export function FoldQuickviewOverlay({
 
   const title = currentPhage ? `Fold Quickview — ${currentPhage.name}` : 'Fold Quickview';
 
-  const noveltyPct = novelty ? Math.round(novelty.novelty * 1000) / 10 : 0;
-  const noveltyWidth = novelty ? `${Math.round(novelty.novelty * 100)}%` : '0%';
+  const noveltyValue = novelty?.novelty ?? null;
+  const noveltyPct = noveltyValue === null ? null : Math.round(noveltyValue * 1000) / 10;
+  const noveltyWidth = noveltyValue === null ? '0%' : `${Math.round(noveltyValue * 100)}%`;
 
   return (
     <Overlay id="foldQuickview" title={title} hotkey="Alt+Shift+F" size="lg">
@@ -418,15 +423,19 @@ export function FoldQuickviewOverlay({
               <div style={{ display: 'flex', justifyContent: 'space-between', gap: '0.75rem', alignItems: 'baseline' }}>
                 <div style={{ fontWeight: 800 }}>{selected ? getLabelForGene(selected.gene) : '—'}</div>
                 <div style={{ color: colors.textMuted, fontFamily: 'monospace' }}>
-                  Novelty: {novelty ? `${noveltyPct}%` : '—'}
+                  Novelty: {noveltyPct === null ? 'Unavailable' : `${noveltyPct}%`}
                 </div>
               </div>
 
-              <div style={{ height: 10, background: colors.borderLight, borderRadius: 999, overflow: 'hidden', marginTop: 8 }}>
+              {noveltyValue !== null && <div style={{ height: 10, background: colors.borderLight, borderRadius: 999, overflow: 'hidden', marginTop: 8 }}>
                 <div style={{ height: '100%', width: noveltyWidth, background: colors.accent }} />
-              </div>
+              </div>}
 
-              {novelty && (
+              {noveltyValue === null && <div role="status" style={{ marginTop: 10, color: colors.textMuted, fontSize: '0.85rem' }}>
+                {comparison.error ?? 'No comparable neighbors. A distance score requires another usable embedding from the same model.'}
+              </div>}
+
+              {novelty && novelty.neighbors.length > 0 && (
                 <>
                   <div style={{ marginTop: 12, fontWeight: 700, color: colors.text }}>
                     Nearest neighbors
