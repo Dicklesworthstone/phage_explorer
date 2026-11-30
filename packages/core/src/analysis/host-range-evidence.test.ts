@@ -4,7 +4,11 @@ import {
   hostRangeContexts, buildHostRangeMatrix, evaluateHostRangeCoverage, selectHostRangeCoverage,
   parseHostRangeExperiment, serializeHostRangeExperiment,
   type HostRangeObservation, type HostRangeQuery, type HostRangeExperiment,
+  PLAQUE_EOP_METHOD, PLAQUE_EOP_LIMITS, parsePlaqueEopCSV, validatePlaqueEopInput, parsePlaqueEopInput,
+  createPlaqueEopExperiment, replayPlaqueEopExperiment, plaqueEopResultFromRecord,
+  exportPlaqueEopTsv, validatePlaqueEopTsvProjection, createPlaqueEopTemplate, type PlaqueEopInput, type PlaqueEopComparison,
 } from './host-range-evidence';
+import { analysisJson, createAnalysisRecord, serializeAnalysisRecord, type AnalysisRecord } from '../analysis-result';
 const observation = (overrides: Partial<HostRangeObservation> = {}): HostRangeObservation => ({
   phageId: 'P1', hostId: 'H1', assay: 'plaque', condition: 'batch A', replicate: 'r1', outcome: 'positive', source: 'fixture', ...overrides,
 });
@@ -165,5 +169,326 @@ describe('self-contained experiment replay', () => {
       expect(() => parseHostRangeExperiment(JSON.stringify({ ...experiment, ...change }))).toThrow();
     }
     expect(() => serializeHostRangeExperiment({ ...experiment, query: { ...query, minReplicates: Infinity } })).toThrow();
+  });
+});
+
+
+const eopHeader = 'plate_id,phage_id,batch_id,condition,host_id,plaque_count,dilution_fraction,volume_ml';
+const eopComparison = (overrides: Partial<PlaqueEopComparison> = {}): PlaqueEopComparison =>
+  ({ phageId: 'P', batchId: 'B', condition: 'C', hostId: 'target', referenceHostId: 'reference', ...overrides });
+const eopInput = (lines: string[], comparisons = [eopComparison()], confidenceLevel = 0.95): PlaqueEopInput => ({
+  format: 'phage-explorer-plaque-eop-input', version: 1, title: 'Independent arithmetic test',
+  provenance: { kind: 'user-supplied', source: 'Explicit unit-test values, not laboratory observations', reference: null, license: 'CC0-1.0' },
+  csv: eopHeader + '\n' + lines.join('\n') + '\n', comparisons, options: { confidenceLevel },
+});
+const eopPair = (x: number, y: number, targetExposure = 1, referenceExposure = 1) => eopInput([
+  't,P,B,C,target,' + x + ',1,' + targetExposure,
+  'r,P,B,C,reference,' + y + ',1,' + referenceExposure,
+]);
+async function rehashEop(record: AnalysisRecord): Promise<AnalysisRecord> {
+  return createAnalysisRecord({ ...record, inputs: record.inputs.map(({ sha256: _sha, ...input }) => input) });
+}
+function cloneEopRecord(record: AnalysisRecord): AnalysisRecord {
+  return JSON.parse(serializeAnalysisRecord(record)) as AnalysisRecord;
+}
+
+describe('strict quantitative plaque EOP input', () => {
+  test('retains exact CSV bytes while canonicalizing explicit comparisons and parsed plates', () => {
+    const input = createPlaqueEopTemplate();
+    input.csv = '\uFEFF' + input.csv.replace(/\n/g, '\r\n');
+    const parsed = parsePlaqueEopInput('\uFEFF' + JSON.stringify(input));
+    expect(parsed.csv).toBe(input.csv);
+    expect(parsePlaqueEopCSV(parsed.csv).map(p => p.plateId)).toEqual(['r1', 't1', 't2', 'z1']);
+    expect(parsed.comparisons.map(c => c.hostId)).toEqual(['target', 'unobserved-target', 'zero-target']);
+  });
+
+  test('accepts TSV, quoted delimiters and zero exact counts', () => {
+    const tsv = eopHeader.replaceAll(',', '\t') + '\n"plate,1"\tP\tB\t"condition with ""quotes"""\ttarget\t0\t1e-4\t0.1\n';
+    const rows = parsePlaqueEopCSV(tsv);
+    expect(rows).toEqual([{ plateId: 'plate,1', phageId: 'P', batchId: 'B', condition: 'condition with "quotes"',
+      hostId: 'target', count: 0, dilution: 0.0001, volumeMl: 0.1 }]);
+  });
+
+  test.each(['', 'TNTC', '<10', '>300', '1.2', '-1', 'NaN', 'Infinity', '0x10', '1e-9999', '1.0000000000000001', '1e3'])('rejects missing, censored or invalid count %s', value => {
+    expect(() => parsePlaqueEopCSV(eopHeader + '\nt,P,B,C,target,' + value + ',1,0.1')).toThrow();
+  });
+
+  test('rejects duplicate physical plates, malformed columns and unsupported bounds', () => {
+    const line = 't,P,B,C,target,1,1,0.1';
+    expect(() => parsePlaqueEopCSV(eopHeader + '\n' + line + '\n' + line)).toThrow(/Duplicate plate/);
+    expect(() => parsePlaqueEopCSV(eopHeader + '\n,,,,,,,')).toThrow();
+    expect(() => parsePlaqueEopCSV(eopHeader + '\nt,P,B,C,target,1,1')).toThrow(/eight columns/);
+    expect(() => parsePlaqueEopCSV(eopHeader + '\n"t"x,P,B,C,target,1,1,0.1')).toThrow(/quoting/);
+    expect(() => parsePlaqueEopCSV(eopHeader + '\nt,P,B,C,target,1,0,0.1')).toThrow(/Dilution/);
+    expect(() => parsePlaqueEopCSV(eopHeader + '\nt,P,B,C,target,1,1,0')).toThrow(/volume/);
+    expect(() => parsePlaqueEopCSV(eopHeader + '\nt,P,B,C,target,1000001,1,0.1')).toThrow(/Plaque count/);
+    expect(() => parsePlaqueEopCSV(eopHeader + '\na,P,B,C,target,1000000,1,0.1\nb,P,B,C,target,1000000,1,0.1\nc,P,B,C,target,1,1,0.1')).toThrow(/total-count/);
+  });
+
+  test('requires explicit different hosts, unique comparison identity and canonical bounded confidence', () => {
+    const input = eopPair(2, 10);
+    expect(() => validatePlaqueEopInput({ ...input, comparisons: [eopComparison({ referenceHostId: 'target' })] })).toThrow(/must differ/);
+    expect(() => validatePlaqueEopInput({ ...input, comparisons: [eopComparison(), eopComparison()] })).toThrow(/Duplicate/);
+    expect(() => validatePlaqueEopInput({ ...input, comparisons: [] })).toThrow(/explicit/);
+    for (const confidenceLevel of [0, 0.4999, 1, NaN, '0.95']) {
+      expect(() => validatePlaqueEopInput({ ...input, options: { confidenceLevel } })).toThrow(/Confidence/);
+    }
+    expect(() => validatePlaqueEopInput({ ...input, options: { confidenceLevel: 0.95, poolBatches: true } })).toThrow(/unsupported/);
+    expect(() => validatePlaqueEopInput({ ...input, trusted: true })).toThrow(/unsupported/);
+    expect(() => validatePlaqueEopInput({ ...input, provenance: { ...input.provenance, kind: 'verified' } })).toThrow(/provenance/);
+  });
+
+  test('allows explicit missing comparisons with a header-only table, never inventing observations', async () => {
+    const experiment = await createPlaqueEopExperiment(eopInput([]));
+    expect(experiment.result.plates).toEqual([]);
+    expect(experiment.result.comparisons[0]).toMatchObject({
+      status: 'missing-both', eop: null, interval: null,
+      target: { plates: 0, count: null, exposureMl: null, titerPFUPerMl: null },
+      reference: { plates: 0, count: null, exposureMl: null, titerPFUPerMl: null },
+    });
+    expect(experiment.record.fields.eop.coverage).toEqual({ available: 0, total: 1, unit: 'records' });
+  });
+
+  test('bounds plate rows and comparisons without truncation', () => {
+    const lines = Array.from({ length: PLAQUE_EOP_LIMITS.plates + 1 }, (_, i) => i + ',P,B,C,target,0,1,0.1');
+    expect(() => parsePlaqueEopCSV(eopHeader + '\n' + lines.join('\n'))).toThrow(/2048/);
+    const input = eopPair(2, 10);
+    expect(() => validatePlaqueEopInput({ ...input, comparisons: Array.from({ length: 257 }, (_, i) => eopComparison({ hostId: 'H' + i })) })).toThrow(/256/);
+  });
+});
+
+describe('exact conditional plaque-count EOP', () => {
+  // Independent oracle: SciPy 1.17 beta.ppf CP endpoints, checked against
+  // scipy.stats.binomtest(...).proportion_ci(method='exact'), then odds*Er/Et.
+  // R poisson.test documents the same conditioning:
+  // https://stat.ethz.ch/R-manual/R-devel/library/stats/html/poisson.test.html
+  test.each([
+    [2, 10, 0.017877, 0.02, 0.22375118867818983, 0.023837382348776665, 1.0499546775959363],
+    [30, 100, 0.03, 0.01, 0.1, 0.0641723403172286, 0.151699583598955],
+    [1, 1, 1, 1, 1, 0.012739367083666617, 78.49683531626285],
+  ])('matches independent literal rate-ratio oracle x=%s y=%s', async (x, y, et, er, estimate, lower, upper) => {
+    const row = (await createPlaqueEopExperiment(eopPair(x, y, et, er))).result.comparisons[0];
+    expect(row.status).toBe('estimated');
+    expect(row.eop).toBeCloseTo(estimate, 13);
+    expect(row.interval!.lower).toBeCloseTo(lower, 12);
+    expect(row.interval!.upper).toBeCloseTo(upper, 10);
+    expect(row.interval!.method).toBe('conditional-exact-poisson-ratio');
+    expect(row.target.titerPFUPerMl).toBeCloseTo(x / et, 10);
+    expect(row.reference.titerPFUPerMl).toBeCloseTo(y / er, 10);
+  });
+
+  test('pools technical counts and dilution-volume exposures, not averages of plate titers or EOP values', async () => {
+    const input = eopInput(['t1,P,B,C,target,10,0.1,0.1', 't2,P,B,C,target,20,0.2,0.1', 'r,P,B,C,reference,100,0.1,0.1']);
+    const row = (await createPlaqueEopExperiment(input)).result.comparisons[0];
+    expect(row.target).toMatchObject({ plateIds: ['t1', 't2'], plates: 2, count: 30 });
+    expect(row.target.exposureMl).toBeCloseTo(0.03, 14);
+    expect(row.target.titerPFUPerMl).toBeCloseTo(1000, 10);
+    expect(row.reference.titerPFUPerMl).toBeCloseTo(10000, 10);
+    expect(row.eop).toBeCloseTo(0.1, 14);
+    expect(row.interval!.lower).toBeCloseTo(0.0641723403172286, 12);
+    expect(row.interval!.upper).toBeCloseTo(0.151699583598955, 12);
+  });
+
+  test('observed target zero retains an analytic positive upper bound and differs from no observations', async () => {
+    const row = (await createPlaqueEopExperiment(eopPair(0, 10, 0.02, 0.01))).result.comparisons[0];
+    expect(row.status).toBe('zero-target');
+    expect(row.eop).toBe(0);
+    expect(row.target.count).toBe(0);
+    expect(row.target.titerPFUPerMl).toBe(0);
+    expect(row.interval!.lower).toBe(0);
+    // Closed-form oracle: P(no target plaques | total=10)=(1-p)^10=.025.
+    expect(row.interval!.upper).toBeCloseTo(0.5 * (40 ** 0.1 - 1), 13);
+    expect(row.interval!.upper).toBeGreaterThan(0);
+  });
+
+  test('reference zero never fabricates a finite normalization or silently substitutes a pseudocount', async () => {
+    for (const x of [0, 4]) {
+      const row = (await createPlaqueEopExperiment(eopPair(x, 0))).result.comparisons[0];
+      expect(row.status).toBe('zero-reference');
+      expect(row.reference.count).toBe(0);
+      expect(row.reference.titerPFUPerMl).toBe(0);
+      expect(row.eop).toBeNull();
+      expect(row.interval).toBeNull();
+    }
+  });
+
+  test('keeps phage, biological batch, condition and host identity separate; reports unused plates', async () => {
+    const input = eopInput([
+      't,P,B,C,target,30,1,0.03', 'r,P,B,C,reference,100,1,0.01',
+      'other-phage,Q,B,C,reference,900,1,0.01',
+      'other-batch,P,B2,C,reference,900,1,0.01',
+      'other-condition,P,B,C2,reference,900,1,0.01',
+      'other-host,P,B,C,other,900,1,0.01',
+    ], [eopComparison(), eopComparison({ batchId: 'B2' }), eopComparison({ condition: 'C2' }), eopComparison({ phageId: 'Q' }),
+      eopComparison({ referenceHostId: 'absent' }), eopComparison({ batchId: 'absent' })]);
+    const result = (await createPlaqueEopExperiment(input)).result;
+    const exact = result.comparisons.find(c => c.batchId === 'B' && c.condition === 'C' && c.phageId === 'P' && c.referenceHostId === 'reference')!;
+    expect(exact.eop).toBeCloseTo(0.1, 14);
+    expect(exact.reference.count).toBe(100);
+    expect(result.comparisons.find(c => c.batchId === 'B2')!.status).toBe('missing-target');
+    expect(result.comparisons.find(c => c.condition === 'C2')!.status).toBe('missing-target');
+    expect(result.comparisons.find(c => c.phageId === 'Q')!.status).toBe('missing-target');
+    expect(result.comparisons.find(c => c.referenceHostId === 'absent')!.status).toBe('missing-reference');
+    expect(result.comparisons.find(c => c.batchId === 'absent')!.status).toBe('missing-both');
+    expect(result.unusedPlateIds).toEqual(['other-host']);
+    expect(new Set(result.usedPlateIds).size).toBe(result.usedPlateIds.length);
+  });
+
+  test('separate complete batches remain separate estimates and never gain a pooled biological interval', async () => {
+    const input = eopInput([
+      't1,P,B,C,target,30,1,0.03', 'r1,P,B,C,reference,100,1,0.01',
+      't2,P,B2,C,target,300,1,0.03', 'r2,P,B2,C,reference,100,1,0.01',
+    ], [eopComparison(), eopComparison({ batchId: 'B2' })]);
+    const result = (await createPlaqueEopExperiment(input)).result;
+    expect(result.comparisons).toHaveLength(2);
+    expect(result.comparisons[0].eop).toBeCloseTo(0.1, 14);
+    expect(result.comparisons[1].eop).toBeCloseTo(1, 14);
+    expect(result.assumptions.some(a => a.includes('never pooled'))).toBe(true);
+    expect(result.assumptions.some(a => a.includes('not simultaneous'))).toBe(true);
+  });
+
+  test('reciprocal contrasts invert the same exact interval and scaling both exposures preserves the ratio', async () => {
+    const input = eopPair(30, 100, 0.03, 0.01);
+    input.comparisons.push(eopComparison({ hostId: 'reference', referenceHostId: 'target' }));
+    const result = (await createPlaqueEopExperiment(input)).result;
+    const forward = result.comparisons.find(c => c.hostId === 'target')!, reverse = result.comparisons.find(c => c.hostId === 'reference')!;
+    expect(reverse.eop).toBeCloseTo(1 / forward.eop!, 12);
+    expect(reverse.interval!.lower).toBeCloseTo(1 / forward.interval!.upper, 11);
+    expect(reverse.interval!.upper).toBeCloseTo(1 / forward.interval!.lower, 11);
+    const scaled = (await createPlaqueEopExperiment(eopPair(30, 100, 0.3, 0.1))).result.comparisons[0];
+    expect(scaled.eop).toBeCloseTo(forward.eop!, 14);
+    expect(scaled.interval!.lower).toBeCloseTo(forward.interval!.lower, 12);
+    expect(scaled.interval!.upper).toBeCloseTo(forward.interval!.upper, 12);
+  });
+
+  test('larger requested confidence widens exact intervals, with finite extreme unequal-exposure zero bounds', async () => {
+    const input = eopPair(2, 10), low = (await createPlaqueEopExperiment({ ...input, options: { confidenceLevel: 0.5 } })).result.comparisons[0];
+    const high = (await createPlaqueEopExperiment({ ...input, options: { confidenceLevel: 0.999 } })).result.comparisons[0];
+    expect(high.interval!.lower).toBeLessThan(low.interval!.lower);
+    expect(high.interval!.upper).toBeGreaterThan(low.interval!.upper);
+    const edge = eopInput(['t,P,B,C,target,0,1e-12,0.000001', 'r,P,B,C,reference,1000000,1,10'], [eopComparison()], 0.999);
+    const row = (await createPlaqueEopExperiment(edge)).result.comparisons[0];
+    expect(Number.isFinite(row.interval!.upper)).toBe(true);
+    expect(row.interval!.upper).toBeGreaterThan(0);
+  });
+
+  test('common hundreds-of-plaques panels reuse exact quantiles while retaining every requested row', async () => {
+    const lines = ['r,P,B,C,reference,300,1,0.1'];
+    for (let i = 0; i < 128; i++) lines.push('t' + i + ',P,B,C,H' + i + ',150,1,0.1');
+    const input = eopInput(lines, Array.from({ length: 128 }, (_, i) => eopComparison({ hostId: 'H' + i })));
+    const result = (await createPlaqueEopExperiment(input)).result;
+    expect(result.comparisons).toHaveLength(128);
+    expect(result.comparisons.every(c => c.eop === 0.5 && c.interval!.lower < 0.5 && c.interval!.upper > 0.5)).toBe(true);
+    expect(result.usedPlateIds).toHaveLength(129);
+  });
+});
+
+describe('portable source-bound plaque EOP evidence', () => {
+  test('saves and replays the complete original input, observations, options, interpretations and literal fit', async () => {
+    const input = eopPair(2, 10, 0.017877, 0.02);
+    const experiment = await createPlaqueEopExperiment(input);
+    expect(experiment.record.method).toEqual(PLAQUE_EOP_METHOD);
+    expect(experiment.record.inputs).toHaveLength(1);
+    expect(experiment.record.inputs[0]).toMatchObject({ id: 'plaqueAssay', accession: null, source: 'local', data: input });
+    expect(experiment.record.fields.eop.kind).toBe('fitted-estimate');
+    expect(experiment.record.fields.plates.kind).toBe('observation');
+    expect(experiment.record.parameters).toEqual({ confidenceLevel: 0.95 });
+    expect(experiment.record.seed).toBeNull();
+    expect(plaqueEopResultFromRecord(experiment.record)).toEqual(experiment.result);
+    expect(await replayPlaqueEopExperiment(serializeAnalysisRecord(experiment.record))).toEqual(experiment);
+  });
+
+  test('synthetic template remains demo evidence and observed zero differs from the missing target', async () => {
+    const experiment = await createPlaqueEopExperiment(createPlaqueEopTemplate());
+    expect(experiment.record.inputs[0].source).toBe('demo');
+    expect(experiment.record.fields.eop.kind).toBe('demo');
+    expect(experiment.record.fields.plates.kind).toBe('demo');
+    expect(experiment.result.comparisons.find(c => c.hostId === 'zero-target')!.eop).toBe(0);
+    expect(experiment.result.comparisons.find(c => c.hostId === 'unobserved-target')!.eop).toBeNull();
+    expect(experiment.result.comparisons.find(c => c.hostId === 'target')!.eop).toBeCloseTo(0.1, 14);
+    expect((await replayPlaqueEopExperiment(serializeAnalysisRecord(experiment.record))).record).toEqual(experiment.record);
+  });
+
+  test('snapshots caller-owned source and options before the first asynchronous digest', async () => {
+    const input = eopPair(2, 10), originalCsv = input.csv;
+    const running = createPlaqueEopExperiment(input);
+    input.csv = 'changed'; input.options.confidenceLevel = 0.5; input.comparisons[0].hostId = 'changed';
+    const result = await running;
+    expect(result.input.csv).toBe(originalCsv);
+    expect(result.input.options.confidenceLevel).toBe(0.95);
+    expect(result.input.comparisons[0].hostId).toBe('target');
+    expect((await replayPlaqueEopExperiment(serializeAnalysisRecord(result.record))).result).toEqual(result.result);
+  });
+
+  test('rejects checksum-valid false results and interpretations, not only corrupt checksums', async () => {
+    const original = (await createPlaqueEopExperiment(eopPair(2, 10))).record;
+    const interval = cloneEopRecord(original);
+    const values = interval.fields.eop.value as unknown as { comparisons: Array<{ interval: { upper: number } }> };
+    values.comparisons[0].interval.upper *= 2;
+    const forgedInterval = await rehashEop(interval);
+    await expect(replayPlaqueEopExperiment(serializeAnalysisRecord(forgedInterval))).rejects.toThrow(/Recomputed/);
+    expect(() => exportPlaqueEopTsv(forgedInterval)).toThrow(/recomputed/);
+
+    const source = cloneEopRecord(original); source.inputs[0].source = 'external';
+    await expect(replayPlaqueEopExperiment(serializeAnalysisRecord(await rehashEop(source)))).rejects.toThrow(/Recomputed/);
+
+    const parameters = cloneEopRecord(original); parameters.parameters.confidenceLevel = 0.9;
+    await expect(replayPlaqueEopExperiment(serializeAnalysisRecord(await rehashEop(parameters)))).rejects.toThrow(/Recomputed/);
+
+    const interpretation = cloneEopRecord(original); interpretation.fields.eop.limitations = ['Proves all hosts susceptible.'];
+    await expect(replayPlaqueEopExperiment(serializeAnalysisRecord(await rehashEop(interpretation)))).rejects.toThrow(/Recomputed/);
+
+    const changedInput = cloneEopRecord(original);
+    (changedInput.inputs[0].data as unknown as PlaqueEopInput).csv = eopPair(20, 10).csv;
+    await expect(replayPlaqueEopExperiment(serializeAnalysisRecord(await rehashEop(changedInput)))).rejects.toThrow(/Recomputed/);
+  });
+
+  test('rejects wrong methods and honours cancellation before computation or replay', async () => {
+    const record = (await createPlaqueEopExperiment(eopPair(2, 10))).record;
+    const wrong = cloneEopRecord(record); wrong.method.version = 'future';
+    await expect(replayPlaqueEopExperiment(serializeAnalysisRecord(await rehashEop(wrong)))).rejects.toThrow(/incompatible/);
+    const controller = new AbortController(); controller.abort();
+    await expect(createPlaqueEopExperiment(eopPair(2, 10), controller.signal)).rejects.toThrow(/cancelled/);
+    await expect(replayPlaqueEopExperiment(serializeAnalysisRecord(record), controller.signal)).rejects.toThrow(/cancelled/);
+  });
+
+  test('exports all comparisons and original plates, unavailable values and source attribution', async () => {
+    const experiment = await createPlaqueEopExperiment(createPlaqueEopTemplate());
+    const comparisons = exportPlaqueEopTsv(experiment.record), plates = exportPlaqueEopTsv(experiment.record, 'plates');
+    const comparisonRows = comparisons.split('\n').filter(line => line && !line.startsWith('#'));
+    const plateRows = plates.split('\n').filter(line => line && !line.startsWith('#'));
+    expect(comparisonRows).toHaveLength(4);
+    expect(plateRows).toHaveLength(5);
+    expect(comparisons).toContain('conditional-exact-poisson-ratio');
+    expect(comparisons).toContain('zero-target');
+    expect(comparisons).toContain('missing-target');
+    expect(comparisons).toContain('\tNA\t');
+    expect(comparisons).toContain(experiment.record.resultId);
+    expect(plates).toContain('dilution_fraction\tvolume_ml\texposure_ml');
+    expect(plates).toContain('not laboratory data');
+  });
+
+  test('neutralizes spreadsheet formulas in textual IDs without altering the retained observation', async () => {
+    const input = eopInput(['=plate,P,B,C,=target,2,1,0.1', 'r,P,B,C,reference,10,1,0.1'], [eopComparison({ hostId: '=target' })]);
+    const experiment = await createPlaqueEopExperiment(input);
+    expect(experiment.result.plates.some(p => p.plateId === '=plate')).toBe(true);
+    expect(exportPlaqueEopTsv(experiment.record)).toContain("\t'=target\t");
+    expect(exportPlaqueEopTsv(experiment.record, 'plates')).toContain("\n'=plate\t");
+    expect(analysisJson(experiment.input)).toEqual(analysisJson(input));
+  });
+
+  test('cheap worker TSV binding checks all output rows and metadata without pretending to certify interval numerics', async () => {
+    const experiment = await createPlaqueEopExperiment(createPlaqueEopTemplate());
+    const comparisons = exportPlaqueEopTsv(experiment.record), plates = exportPlaqueEopTsv(experiment.record, 'plates');
+    expect(() => validatePlaqueEopTsvProjection(experiment.record, 'comparisons', comparisons)).not.toThrow();
+    expect(() => validatePlaqueEopTsvProjection(experiment.record, 'plates', plates)).not.toThrow();
+    expect(() => validatePlaqueEopTsvProjection(experiment.record, 'comparisons', comparisons + 'forged row')).toThrow(/TSV/);
+    expect(() => validatePlaqueEopTsvProjection(experiment.record, 'comparisons', plates)).toThrow(/TSV/);
+    const changed = cloneEopRecord(experiment.record);
+    const value = changed.fields.eop.value as unknown as { comparisons: Array<{ target: { count: number } }> };
+    value.comparisons[0].target.count++;
+    expect(() => validatePlaqueEopTsvProjection(changed, 'comparisons', comparisons)).toThrow(/recomputed/);
+    const metadata = cloneEopRecord(experiment.record); metadata.inputs[0].accession = 'different-source';
+    expect(() => validatePlaqueEopTsvProjection(metadata, 'plates', plates)).toThrow(/recomputed/);
   });
 });

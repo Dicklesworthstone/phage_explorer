@@ -933,7 +933,8 @@ describe('local mmCIF geometry, exact exports and replay', () => {
       record => { (record.fields.geometry.value as any).contacts[1].distanceAngstrom = 2; },
       record => { (record.fields.geometry.value as any).partners[0].coordinateResidues = 4; },
       record => { (record.inputs[0].data as any).partners[0].protein.sequence = 'MGAA'; },
-      record => { (record.inputs[0].data as any).structure.content += '# changed source bytes\n'; },
+      record => { (record.inputs[0].data as any).structure.content = (record.inputs[0].data as any).structure.content.replace(
+        'ATOM C CA . GLY B 1 Y -8 A 0 0 4 1 1', 'ATOM C CA . GLY B 1 Y -8 A 0 0 2 1 1'); },
       record => { record.inputs[0].description = 'A different source identity'; },
       record => { record.method = ALIGNED_PROTEIN_COORDINATE_METHOD; },
     ];
@@ -950,6 +951,22 @@ describe('local mmCIF geometry, exact exports and replay', () => {
     expect(serializeAnalysisRecord((await replayProteinCoordinateExperiment(serializeAnalysisRecord(combined.record))).record))
       .toBe(serializeAnalysisRecord(combined.record));
     expect(exportProteinCoordinateTsv(combined.record)).toContain('alignment_column_1based');
+  });
+
+  it('binds exact source bytes while allowing a rehashed comment-only source with a new identity', async () => {
+    const original = await createProteinCoordinateExperiment(partnerInput(), { contactCutoffAngstrom: 5, minSequenceSeparation: 1 });
+    const changed = structuredClone(original.record);
+    (changed.inputs[0].data as any).structure.content += '# changed source bytes\n';
+    // The original hashes cannot vouch for even a numerically irrelevant edit.
+    await expect(replayProteinCoordinateExperiment(serializeAnalysisRecord(changed))).rejects.toThrow();
+    const identified = await createAnalysisRecord(changed);
+    const replay = await replayProteinCoordinateExperiment(serializeAnalysisRecord(identified));
+    expect(replay.record.inputs[0].sha256).not.toBe(original.record.inputs[0].sha256);
+    expect(replay.record.cacheKey).not.toBe(original.record.cacheKey);
+    expect(replay.record.resultId).not.toBe(original.record.resultId);
+    expect(replay.result).toEqual(original.result);
+    expect(replay.input.structure.content).toBe((changed.inputs[0].data as any).structure.content);
+    expect(serializeAnalysisRecord(replay.record)).toBe(serializeAnalysisRecord(identified));
   });
 
   it('keeps numerical geometry independent of atom row ordering without discarding raw input identity', async () => {

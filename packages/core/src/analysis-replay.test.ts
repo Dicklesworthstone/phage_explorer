@@ -1,5 +1,6 @@
 import { describe, it } from 'bun:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { analysisJson, createAnalysisRecord, parseAnalysisRecord, serializeAnalysisRecord, type AnalysisRecord } from './analysis-result';
 import { replayAnalysisRecord } from './analysis-replay';
 import { createAlignedPhylogenyExperiment } from './analysis/aligned-phylogeny';
@@ -272,4 +273,60 @@ describe('standalone phylogenetic experiment replay', () => {
       await assert.rejects(replayAnalysisRecord(serializeAnalysisRecord(await rehash(changed))), /method\/version is incompatible/);
     }
   });
+});
+
+describe('standalone plaque-count host-range replay', () => {
+  const input = () => ({
+    format: 'phage-explorer-plaque-eop-input' as const, version: 1 as const,
+    title: 'Complete matched plate panel',
+    provenance: { kind: 'synthetic' as const, source: 'Literal count and exposure controls', reference: null, license: 'CC0' },
+    csv: [
+      'plate_id,phage_id,batch_id,condition,host_id,plaque_count,dilution_fraction,volume_ml',
+      'control,p,prep,condition,reference,40,0.000001,0.1',
+      ...Array.from({ length: 65 }, (_, i) => 'plate-' + i + ',p,prep,condition,test-' + i + ',' + i + ',0.000001,0.1'),
+    ].join('\n') + '\n',
+    comparisons: Array.from({ length: 65 }, (_, i) => ({
+      phageId: 'p', batchId: 'prep', condition: 'condition', hostId: 'test-' + i, referenceHostId: 'reference',
+    })),
+    options: { confidenceLevel: .95 },
+  });
+
+  it('recomputes every comparison and retains original submitted bytes through shared export', async () => {
+    const { createPlaqueEopExperiment } = await import('./analysis/host-range-evidence');
+    const produced = await createPlaqueEopExperiment(input());
+    const saved = serializeAnalysisRecord(produced.record);
+    const submitted = '\uFEFF \n' + saved + '\n ';
+    const replay = await replayAnalysisRecord(submitted, 'json');
+    assert.deepEqual(replay.record, produced.record);
+    assert.equal(replay.record.method.id, 'plaque-count-eop');
+    assert.equal(replay.record.method.version, '1');
+    assert.equal(replay.exportText, saved);
+    assert.equal(replay.inputSha256, createHash('sha256').update(submitted, 'utf8').digest('hex'));
+    assert.deepEqual(replay.formats, ['json', 'tsv']);
+    assert.ok(replay.exportText!.includes('test-64'));
+    const table = (await replayAnalysisRecord(saved, 'tsv')).exportText!;
+    const rows = table.split('\n').filter(line => line && !line.startsWith('#'));
+    assert.equal(rows.length, 66, 'All 65 comparisons, including rows after a UI preview, must be exported.');
+    assert.ok(rows[0].includes('phage_id'));
+    assert.ok(rows.some(row => row.split('\t').includes('test-64')));
+    await assert.rejects(replayAnalysisRecord(saved, 'fasta'), /FASTA/);
+  }, 30000);
+
+  it('rejects rehashed count, provenance and confidence substitutions at the shared boundary', async () => {
+    const { createPlaqueEopExperiment } = await import('./analysis/host-range-evidence');
+    const produced = await createPlaqueEopExperiment(input());
+    const mutations: Array<(record: AnalysisRecord) => void> = [
+      record => {
+        const source = record.inputs[0].data as unknown as { csv: string };
+        source.csv = source.csv.replace('test-0,0,0.000001,0.1', 'test-0,20,0.000001,0.1');
+      },
+      record => { record.inputs[0].description = 'Unsupported source description'; },
+      record => { record.parameters = { ...record.parameters, confidenceLevel: .9 }; },
+    ];
+    for (const mutate of mutations) {
+      const changed = structuredClone(produced.record); mutate(changed);
+      const forged = await rehash(changed);
+      await assert.rejects(replayAnalysisRecord(serializeAnalysisRecord(forged)));
+    }
+  }, 30000);
 });

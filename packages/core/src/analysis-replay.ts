@@ -76,6 +76,10 @@ export async function replayAnalysisRecord(
   } else if (saved.method.id === 'plaque-count-growth') {
     const { replayPlaqueGrowthRecord, exportPlaqueGrowthTsv } = await import('./analysis/plaque-growth');
     fresh = await replayPlaqueGrowthRecord(content); table = exportPlaqueGrowthTsv;
+  } else if (saved.method.id === 'plaque-count-eop') {
+    const { replayPlaqueEopExperiment, exportPlaqueEopTsv } = await import('./analysis/host-range-evidence');
+    fresh = (await replayPlaqueEopExperiment(content)).record;
+    table = exportPlaqueEopTsv;
   } else if (saved.method.id === 'plaque-count-inactivation') {
     const { replayInactivationRecord, exportInactivationTsv } = await import('./analysis/virion-stability');
     fresh = await replayInactivationRecord(content); table = exportInactivationTsv;

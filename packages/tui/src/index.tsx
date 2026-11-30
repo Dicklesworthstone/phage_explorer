@@ -164,6 +164,11 @@ export async function main(args: readonly string[] = process.argv.slice(2)): Pro
     return;
   }
   if (args[0] === 'host-range') {
+    if (args[1] === 'eop') {
+      const { runHostRangePlaqueProcess } = await import('./commands/host-range-plaque');
+      await runHostRangePlaqueProcess(args.slice(2));
+      return;
+    }
     const { hostRangeMain } = await import('../../../scripts/host-range');
     process.exitCode = await hostRangeMain(args.slice(1), text => { process.stdout.write(text); }, text => { process.stderr.write(text); }, 'phage-explorer host-range');
     return;
@@ -299,6 +304,7 @@ export async function main(args: readonly string[] = process.argv.slice(2)): Pro
       '  phage-explorer pangenome inspect|inspect-annotations|build|annotate|verify|export ...\n' +
       '  phage-explorer codon-reference inspect|analyze|verify ...\n' +
       '  phage-explorer host-range inspect|analyze|replay ...\n' +
+      '  phage-explorer host-range eop inspect|analyze|replay INPUT ...\n' +
       '  phage-explorer protein-alignment inspect|analyze|replay ...\n' +
       '  phage-explorer protein-structure prepare|inspect|analyze|replay ...\n' +      '  phage-explorer protein-interaction inspect|analyze|replay ...\n' +      '  phage-explorer ancestral prepare|inspect|analyze|replay ...\n' +      '  phage-explorer mosaic prepare|inspect|analyze|replay ...\n' +      '  phage-explorer codon-selection prepare|inspect|analyze|replay ...\n' +      '  phage-explorer cds-consequences prepare|inspect|analyze|replay ...\n' +
       '  phage-explorer growth inspect|fit|profile|replay ...\n' +      '  phage-explorer pfu-growth inspect|fit|replay ...\n' +      '  phage-explorer plaque-growth inspect|fit|replay ...\n' +      '  phage-explorer resistance-sim run|replay ...\n' +      '  phage-explorer spacer inspect|analyze|replay ...\n' +

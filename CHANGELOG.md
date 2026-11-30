@@ -6,6 +6,24 @@ All notable changes to [Phage Explorer](https://github.com/Dicklesworthstone/pha
 
 ## Unreleased
 
+### Quantitative plaque-count host-range efficiency
+
+- Calculate titers and efficiency of plating from original plate counts,
+  dilution fractions and plated volumes with explicit matched reference hosts.
+  Pool technical plates only within an identical phage, batch, condition and host;
+  retain every source plate and the exact attributed input table.
+- Report central exact conditional Poisson rate-ratio intervals, including a
+  positive upper bound for observed target zeroes. Keep missing plates and
+  zero-count references explicitly unavailable, and preserve EOP values above
+  one. Counting intervals do not estimate biological or pipetting variation.
+- Add `host-range eop inspect|analyze|replay`, complete comparison and plate TSVs,
+  owned cancellable workers, and the shared standalone replay route. Reject
+  changed observations, attribution, settings or results even after rehashing.
+  [Input format, commands and statistical assumptions](docs/HOST_RANGE_EVIDENCE.md#quantitative-efficiency-of-plating-from-exact-counts).
+- Correct the supplied-coordinate replay regression: a fully rehashed comment
+  edit is a new valid source identity with unchanged geometry; changed selected
+  coordinates and edits retaining the old source hash remain rejected.
+
 ### Explicit partner-chain geometry from supplied mmCIF
 
 - Map up to eight partner protein chains from the same supplied mmCIF file,

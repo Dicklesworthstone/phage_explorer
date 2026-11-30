@@ -1,3 +1,8 @@
+import {
+  analysisJson, createAnalysisRecord, parseAnalysisRecord, serializeAnalysisRecord,
+  type AnalysisField, type AnalysisRecord,
+} from '../analysis-result';
+
 /**
  * Imported categorical host-range observations, never annotation-derived scores.
  * Assays and conditions are kept separate. A positive spot-clearing observation
@@ -276,4 +281,446 @@ export function serializeHostRangeExperiment(input: HostRangeExperiment): string
   }, null, 2);
   boundedText(output);
   return output;
+}
+
+
+// Quantitative plaque counts are a separate method from categorical assay outcomes.
+export const PLAQUE_EOP_METHOD = Object.freeze({
+  id: 'plaque-count-eop',
+  version: '1',
+  implementation: 'Independent Poisson plaque-count rates with known plated exposures; central exact conditional binomial intervals transformed to the rate ratio.',
+});
+export const PLAQUE_EOP_LIMITS = Object.freeze({
+  bytes: 2_000_000, plates: 2048, comparisons: 256, countPerPlate: 1_000_000,
+  totalPlaques: 2_000_000, tailSteps: 20_000_000, confidenceMin: 0.5, confidenceMax: 0.999,
+});
+export interface PlaqueEopPlate {
+  plateId: string; phageId: string; batchId: string; condition: string; hostId: string;
+  count: number; dilution: number; volumeMl: number;
+}
+export interface PlaqueEopComparison {
+  phageId: string; batchId: string; condition: string; hostId: string; referenceHostId: string;
+}
+export interface PlaqueEopInput {
+  format: 'phage-explorer-plaque-eop-input'; version: 1; title: string;
+  provenance: { kind: 'user-supplied' | 'synthetic'; source: string; reference: string | null; license: string };
+  csv: string;
+  comparisons: PlaqueEopComparison[];
+  options: { confidenceLevel: number };
+}
+export interface PlaqueEopSample {
+  plateIds: string[]; plates: number;
+  /** Null is unobserved; zero is an observed exact count. */
+  count: number | null; exposureMl: number | null; titerPFUPerMl: number | null;
+}
+export type PlaqueEopStatus = 'estimated' | 'zero-target' | 'missing-target' | 'missing-reference' | 'missing-both' | 'zero-reference';
+export interface PlaqueEopResultRow extends PlaqueEopComparison {
+  status: PlaqueEopStatus; target: PlaqueEopSample; reference: PlaqueEopSample;
+  eop: number | null;
+  interval: { confidenceLevel: number; lower: number; upper: number; method: 'conditional-exact-poisson-ratio' } | null;
+  reason: string;
+}
+export interface PlaqueEopResult {
+  plates: PlaqueEopPlate[]; comparisons: PlaqueEopResultRow[]; totalPlates: number;
+  usedPlateIds: string[]; unusedPlateIds: string[]; assumptions: string[];
+}
+export interface PlaqueEopExperiment { input: PlaqueEopInput; result: PlaqueEopResult; record: AnalysisRecord }
+
+const EOP_COLUMNS = ['plate_id', 'phage_id', 'batch_id', 'condition', 'host_id', 'plaque_count', 'dilution_fraction', 'volume_ml'];
+const EOP_ASSUMPTIONS = [
+  'Exact uncensored plaque counts are supplied by the user; attribution and labels do not independently verify the observations.',
+  'Technical plates are pooled only within the same phage, batch, condition and host. Each group assumes independent Poisson counts from a common titer with fixed dilution and plated volume.',
+  'Each target uses the reference host from the exact same phage, batch and condition. Distinct batches and conditions are never pooled into a biological replicate estimate.',
+  'The central exact conditional interval covers counting variation under this model. It excludes biological variation, pipetting or dilution uncertainty, overdispersion, and censoring or selection of countable plates.',
+  'Intervals are marginal for each comparison; shared reference plates make comparisons correlated. They are not simultaneous confidence bounds or a significance screen.',
+  'EOP is a measured target-to-reference plaque-titer ratio under the recorded conditions. Zero observed target plaques is not proof of absolute resistance, and no result predicts untested hosts, mixture compatibility, in-vivo efficacy or safety.',
+];
+function eopObject(value: unknown, name: string, keys: readonly string[]): Record<string, unknown> {
+  const v = record(value, name);
+  if (![Object.prototype, null].includes(Object.getPrototypeOf(v)) || Object.keys(v).some(k => !keys.includes(k))) {
+    throw new Error(name + ' contains unsupported fields or is not a plain object.');
+  }
+  return v;
+}
+function eopAbort(signal?: AbortSignal): void {
+  if (signal?.aborted) throw new Error('Plaque EOP analysis was cancelled.');
+}
+function eopBytes(content: unknown): string {
+  if (typeof content !== 'string' || content.length > PLAQUE_EOP_LIMITS.bytes ||
+    new TextEncoder().encode(content).length > PLAQUE_EOP_LIMITS.bytes) throw new Error('Plaque EOP input exceeds the 2 MB UTF-8 limit.');
+  return content;
+}
+function eopNumber(value: unknown, name: string, low: number, high: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < low || value > high) {
+    throw new Error(name + ' must be a finite number from ' + low + ' to ' + high + '.');
+  }
+  return value;
+}
+
+/** Strict, bounded CSV/TSV; blank, censored and fractional counts are never interpreted as zero. */
+export function parsePlaqueEopCSV(content: string): PlaqueEopPlate[] {
+  const source = eopBytes(content).replace(/^\uFEFF/, '');
+  const delimiter = source.split(/\r?\n/, 1)[0].includes('\t') ? '\t' : ',';
+  const records: string[][] = [];
+  let cells: string[] = [], field = '', state: 'plain' | 'quoted' | 'closed' = 'plain';
+  const finish = () => {
+    cells.push(field); field = '';
+    if (cells.length !== 1 || cells[0] !== '') records.push(cells);
+    cells = [];
+    if (records.length > PLAQUE_EOP_LIMITS.plates + 1) throw new Error('Provide at most 2048 plaque plates.');
+  };
+  for (let i = 0; i < source.length; i++) {
+    const ch = source[i];
+    if (state === 'quoted') {
+      if (ch === '"') {
+        if (source[i + 1] === '"') { field += '"'; i++; } else state = 'closed';
+      } else field += ch;
+      continue;
+    }
+    if (ch === delimiter) { cells.push(field); field = ''; state = 'plain'; }
+    else if (ch === '\n' || ch === '\r') {
+      if (ch === '\r' && source[i + 1] === '\n') i++;
+      finish(); state = 'plain';
+    } else if (ch === '"' && !field && state === 'plain') state = 'quoted';
+    else {
+      if (state === 'closed' || ch === '"') throw new Error('Malformed plaque CSV quoting.');
+      field += ch;
+    }
+    if (cells.length >= EOP_COLUMNS.length) throw new Error('Plaque CSV contains too many columns.');
+  }
+  if (state === 'quoted') throw new Error('Malformed plaque CSV: unterminated quoted field.');
+  if (field || cells.length || state === 'closed') finish();
+  const header = records.shift()?.map(v => v.trim());
+  if (!header || header.length !== EOP_COLUMNS.length || header.some((v, i) => v !== EOP_COLUMNS[i])) {
+    throw new Error('Expected plaque CSV/TSV header: ' + EOP_COLUMNS.join(','));
+  }
+  const ids = new Set<string>();
+  let totalPlaques = 0;
+  const rows = records.map((values, i): PlaqueEopPlate => {
+    if (values.length !== EOP_COLUMNS.length) throw new Error('Plaque record ' + (i + 2) + ' requires eight columns.');
+    const rawCount = values[5].trim();
+    // Validate the integer text before conversion: underflow or decimal rounding
+    // must never turn an expressed nonzero/fractional count into an observation.
+    if (!/^\d+$/.test(rawCount)) throw new Error('Plaque count must contain decimal digits for an exact nonnegative integer; missing or censored counts are unsupported.');
+    const numberCell = (index: number, name: string, low: number, high: number) => {
+      const raw = values[index].trim();
+      if (!/^(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(raw)) {
+        throw new Error('Plaque record ' + (i + 2) + ': ' + name + ' must be an explicit nonnegative number; censored or missing counts are unsupported.');
+      }
+      return eopNumber(Number(raw), name, low, high);
+    };
+    const row: PlaqueEopPlate = {
+      plateId: text(values[0], 'Plate ID'), phageId: text(values[1], 'Phage ID'),
+      batchId: text(values[2], 'Batch ID'), condition: text(values[3], 'Assay condition', 500),
+      hostId: text(values[4], 'Host strain ID'),
+      count: eopNumber(Number(rawCount), 'Plaque count', 0, PLAQUE_EOP_LIMITS.countPerPlate),
+      dilution: numberCell(6, 'Dilution fraction', 1e-12, 1),
+      volumeMl: numberCell(7, 'Plated volume (mL)', 1e-6, 10),
+    };
+    if (!Number.isSafeInteger(row.count)) throw new Error('Plaque count must be an exact integer.');
+    if (ids.has(row.plateId)) throw new Error('Duplicate plate ID: a physical plate cannot be counted twice.');
+    ids.add(row.plateId); totalPlaques += row.count;
+    if (totalPlaques > PLAQUE_EOP_LIMITS.totalPlaques) throw new Error('Plaque EOP input exceeds the 2000000 total-count numerical bound.');
+    return row;
+  });
+  return rows.sort((a, b) => compare(a.plateId, b.plateId));
+}
+export function validatePlaqueEopInput(value: unknown): PlaqueEopInput {
+  const v = eopObject(value, 'Plaque EOP input', ['format', 'version', 'title', 'provenance', 'csv', 'comparisons', 'options']);
+  if (v.format !== 'phage-explorer-plaque-eop-input' || v.version !== 1) throw new Error('Unsupported plaque EOP input format/version.');
+  const p = eopObject(v.provenance, 'Plaque EOP provenance', ['kind', 'source', 'reference', 'license']);
+  if (p.kind !== 'user-supplied' && p.kind !== 'synthetic') throw new Error('Declare user-supplied or synthetic plaque provenance.');
+  const options = eopObject(v.options, 'Plaque EOP options', ['confidenceLevel']);
+  const confidenceLevel = eopNumber(options.confidenceLevel, 'Confidence level', PLAQUE_EOP_LIMITS.confidenceMin, PLAQUE_EOP_LIMITS.confidenceMax);
+  if (!Array.isArray(v.comparisons) || !v.comparisons.length || v.comparisons.length > PLAQUE_EOP_LIMITS.comparisons) {
+    throw new Error('Provide 1–256 explicit target/reference comparisons.');
+  }
+  const identities = new Set<string>();
+  const comparisons = Array.from(v.comparisons, raw => {
+    const c = eopObject(raw, 'Plaque EOP comparison', ['phageId', 'batchId', 'condition', 'hostId', 'referenceHostId']);
+    const comparison: PlaqueEopComparison = {
+      phageId: text(c.phageId, 'Phage ID'), batchId: text(c.batchId, 'Batch ID'),
+      condition: text(c.condition, 'Assay condition', 500), hostId: text(c.hostId, 'Target host ID'),
+      referenceHostId: text(c.referenceHostId, 'Reference host ID'),
+    };
+    if (comparison.hostId === comparison.referenceHostId) throw new Error('Target and reference hosts must differ; the same plates are not independent Poisson samples.');
+    const identity = key(comparison.phageId, comparison.batchId, comparison.condition, comparison.hostId, comparison.referenceHostId);
+    if (identities.has(identity)) throw new Error('Duplicate plaque EOP comparison.');
+    identities.add(identity); return comparison;
+  }).sort((a, b) => compare(key(a.phageId, a.batchId, a.condition, a.hostId, a.referenceHostId),
+    key(b.phageId, b.batchId, b.condition, b.hostId, b.referenceHostId)));
+  const input: PlaqueEopInput = {
+    format: 'phage-explorer-plaque-eop-input', version: 1, title: text(v.title, 'Plaque EOP title', 500),
+    provenance: { kind: p.kind, source: text(p.source, 'Plaque observation source', 2000),
+      reference: p.reference === null ? null : text(p.reference, 'Plaque reference', 2000), license: text(p.license, 'Plaque data license', 1000) },
+    csv: eopBytes(v.csv), comparisons, options: { confidenceLevel },
+  };
+  eopBytes(JSON.stringify(input));
+  parsePlaqueEopCSV(input.csv);
+  return input;
+}
+export function parsePlaqueEopInput(content: string): PlaqueEopInput {
+  return validatePlaqueEopInput(JSON.parse(eopBytes(content).replace(/^\uFEFF/, '')));
+}
+
+function eopSum(values: readonly number[]): number {
+  let sum = 0, correction = 0;
+  for (const value of values) {
+    const next = sum + value;
+    correction += Math.abs(sum) >= Math.abs(value) ? (sum - next) + value : (value - next) + sum;
+    sum = next;
+  }
+  return sum + correction;
+}
+/** Remainder in log(n!) = (n+1/2)log(n)-n+log(2*pi)/2 + remainder. */
+function eopStirlingRemainder(n: number): number {
+  if (n < 16) {
+    let factorialLog = 0;
+    for (let i = 2; i <= n; i++) factorialLog += Math.log(i);
+    return factorialLog - (n + 0.5) * Math.log(n) + n - 0.5 * Math.log(2 * Math.PI);
+  }
+  const inverse = 1 / n, squared = inverse * inverse;
+  return inverse * (1 / 12 + squared * (-1 / 360 + squared * (1 / 1260 + squared * (-1 / 1680 + squared / 1188))));
+}
+/** Stable a*log(a/b)+b-a, avoiding cancellation close to a=b. */
+function eopDevianceHalf(a: number, b: number): number {
+  if (Math.abs(a - b) < 0.1 * (a + b)) {
+    const v = (a - b) / (a + b), squared = v * v;
+    let sum = (a - b) * v, term = 2 * a * v;
+    for (let j = 1; j < 32; j++) {
+      term *= squared;
+      const next = sum + term / (2 * j + 1);
+      if (next === sum) break;
+      sum = next;
+    }
+    return sum;
+  }
+  return a * Math.log(a / b) + b - a;
+}
+function eopLogBinomialMass(n: number, x: number, p: number): number {
+  if (x === 0) return n * Math.log1p(-p);
+  if (x === n) return n * Math.log(p);
+  return eopStirlingRemainder(n) - eopStirlingRemainder(x) - eopStirlingRemainder(n - x)
+    - eopDevianceHalf(x, n * p) - eopDevianceHalf(n - x, n * (1 - p))
+    - 0.5 * Math.log(2 * Math.PI * x * (1 - x / n));
+}
+/**
+ * Central Clopper–Pearson lower probability: P_p(X >= count)=alpha/2.
+ * Only the decreasing upper tail is summed (p<=count/n). A geometric bound on
+ * the omitted terms limits relative tail error; no Gaussian approximation.
+ * Conditioning two independent Poisson samples on their total gives this binomial.
+ */
+function eopLowerProbability(n: number, count: number, tail: number, charge: () => void): number {
+  if (count === 0) return 0;
+  if (count === 1) return -Math.expm1(Math.log1p(-tail) / n);
+  if (count === n) return Math.exp(Math.log(tail) / n);
+  const target = Math.log(tail);
+  let lo = 0, hi = count / n;
+  for (let iteration = 0; iteration < 80; iteration++) {
+    charge();
+    const p = (lo + hi) / 2;
+    if (p === lo || p === hi) break;
+    let sum = 1, term = 1, remainder = 0;
+    for (let j = count; j < n; j++) {
+      charge();
+      const ratio = (n - j) / (j + 1) * p / (1 - p);
+      // Subsequent ratios only decrease, so this bounds all omitted terms.
+      if (ratio < 1 && term * ratio / (1 - ratio) <= sum * 1e-14) {
+        remainder = term * ratio / (1 - ratio); break;
+      }
+      term *= ratio; sum += term;
+    }
+    // Use the tail's upper bound so the returned lower endpoint stays outward.
+    const probability = eopLogBinomialMass(n, count, p) + Math.log(sum + remainder);
+    if (probability < target) lo = p; else hi = p;
+    if (hi - lo <= 2 * Number.EPSILON * hi) break;
+  }
+  // Choose the outward endpoint of the numerical bracket.
+  return lo;
+}
+function eopAssemble(input: PlaqueEopInput, intervalFor: (x: number, y: number, scale: number, index: number) => NonNullable<PlaqueEopResultRow['interval']>, signal?: AbortSignal): PlaqueEopResult {
+  eopAbort(signal);
+  const plates = parsePlaqueEopCSV(input.csv);
+  const groups = new Map<string, PlaqueEopPlate[]>();
+  for (const plate of plates) {
+    const id = key(plate.phageId, plate.batchId, plate.condition, plate.hostId);
+    const group = groups.get(id) ?? []; group.push(plate); groups.set(id, group);
+  }
+  const used = new Set<string>();
+  const sample = (comparison: PlaqueEopComparison, hostId: string): PlaqueEopSample => {
+    const group = groups.get(key(comparison.phageId, comparison.batchId, comparison.condition, hostId)) ?? [];
+    group.forEach(p => used.add(p.plateId));
+    if (!group.length) return { plateIds: [], plates: 0, count: null, exposureMl: null, titerPFUPerMl: null };
+    const count = group.reduce((sum, p) => sum + p.count, 0), exposureMl = eopSum(group.map(p => p.dilution * p.volumeMl));
+    return { plateIds: group.map(p => p.plateId), plates: group.length, count, exposureMl, titerPFUPerMl: count / exposureMl };
+  };
+  const comparisons = input.comparisons.map((comparison, index): PlaqueEopResultRow => {
+    eopAbort(signal);
+    const target = sample(comparison, comparison.hostId), reference = sample(comparison, comparison.referenceHostId);
+    const unavailable = (status: PlaqueEopStatus, reason: string): PlaqueEopResultRow =>
+      ({ ...comparison, target, reference, status, eop: null, interval: null, reason });
+    if (!target.plates && !reference.plates) return unavailable('missing-both', 'No target or reference plates match this phage, batch and condition.');
+    if (!target.plates) return unavailable('missing-target', 'No target plates match this phage, batch and condition; an unobserved target is not a zero count.');
+    if (!reference.plates) return unavailable('missing-reference', 'No reference-host plates match this phage, batch and condition.');
+    if (reference.count === 0) return unavailable('zero-reference', 'Matched reference plates contain zero plaques, so a finite reference-normalized estimate is unavailable.');
+    const x = target.count!, y = reference.count!, scale = reference.exposureMl! / target.exposureMl!;
+    const eop = (x / y) * scale, interval = intervalFor(x, y, scale, index);
+    if (![eop, interval.lower, interval.upper].every(Number.isFinite) || interval.lower < 0 ||
+      interval.lower > eop || interval.upper < eop) throw new Error('Plaque EOP interval has invalid finite numerical bounds.');
+    return { ...comparison, target, reference, status: x === 0 ? 'zero-target' : 'estimated', eop, interval,
+      reason: x === 0 ? 'Zero plaques were observed on the target; the upper confidence bound remains positive.' :
+        'Target and matched reference titers are estimated from their total exact counts divided by total plated exposure.' };
+  });
+  return { plates, comparisons, totalPlates: plates.length, usedPlateIds: [...used].sort(compare),
+    unusedPlateIds: plates.filter(p => !used.has(p.plateId)).map(p => p.plateId), assumptions: [...EOP_ASSUMPTIONS] };
+}
+function eopCompute(input: PlaqueEopInput, signal?: AbortSignal): PlaqueEopResult {
+  const probabilities = new Map<string, number>();
+  let steps = 0;
+  const charge = () => {
+    if (++steps > PLAQUE_EOP_LIMITS.tailSteps) throw new Error('Plaque EOP exact-interval work limit exceeded; analyze fewer distinct comparisons at once.');
+    if (steps % 512 === 0) eopAbort(signal);
+  };
+  const lowerProbability = (n: number, count: number) => {
+    const cache = n + ':' + count;
+    if (!probabilities.has(cache)) probabilities.set(cache, eopLowerProbability(n, count, (1 - input.options.confidenceLevel) / 2, charge));
+    return probabilities.get(cache)!;
+  };
+  return eopAssemble(input, (x, y, scale) => {
+    const n = x + y, lowerP = lowerProbability(n, x), lowerQ = lowerProbability(n, y);
+    const lower = scale * lowerP / (1 - lowerP);
+    // Analytic zero-target form avoids subtracting two probabilities close to one.
+    const upper = x === 0 ? scale * Math.expm1(-Math.log((1 - input.options.confidenceLevel) / 2) / y) : scale * (1 - lowerQ) / lowerQ;
+    return { confidenceLevel: input.options.confidenceLevel, lower, upper, method: 'conditional-exact-poisson-ratio' };
+  }, signal);
+}
+function eopRecordOptions(input: PlaqueEopInput, result: PlaqueEopResult) {
+  const demo = input.provenance.kind === 'synthetic', limitations = [...EOP_ASSUMPTIONS];
+  const comparisonCoverage = { available: result.comparisons.filter(c => c.eop !== null).length, total: result.comparisons.length, unit: 'records' as const };
+  const plateCoverage = { available: result.plates.length, total: result.plates.length, unit: 'records' as const };
+  const assumptions = ['Author-declared synthetic plaque counts; these demonstrate arithmetic and do not constitute experimental evidence.'];
+  const eop: AnalysisField = demo
+    ? { kind: 'demo', label: 'Synthetic plaque EOP comparisons and exact conditional intervals', value: analysisJson(result), units: 'records',
+      coverage: comparisonCoverage, limitations, assumptions }
+    : { kind: 'fitted-estimate', label: 'Measured plaque EOP comparisons and exact conditional intervals', value: analysisJson(result), units: 'records',
+      coverage: comparisonCoverage, limitations, fit: { dataInput: 'plaqueAssay',
+        objective: 'Independent Poisson count maximum likelihood per matched group; each available comparison contains its own central exact conditional confidence interval. There is no single interval for this whole table.',
+        uncertainty: { kind: 'not-estimated' } } };
+  const plateField: AnalysisField = demo
+    ? { kind: 'demo', label: 'Complete supplied synthetic plaque plates', value: analysisJson(result.plates), units: 'records',
+      coverage: plateCoverage, limitations, assumptions }
+    : { kind: 'observation', label: 'Complete supplied exact-count plaque plates', value: analysisJson(result.plates), units: 'records',
+      coverage: plateCoverage, limitations, sourceInput: 'plaqueAssay' };
+  return { method: PLAQUE_EOP_METHOD,
+    inputs: [{ id: 'plaqueAssay', accession: null, source: demo ? 'demo' as const : 'local' as const,
+      description: 'Original supplied plaque-count table, explicit matched comparisons, attribution and confidence level.', data: analysisJson(input) }],
+    parameters: { confidenceLevel: input.options.confidenceLevel }, seed: null,
+    references: [
+      { id: 'assay-source', version: 'author-supplied', description: input.provenance.source + '; reference ' + (input.provenance.reference ?? 'not supplied') + '; license ' + input.provenance.license },
+      { id: 'plaque-efficiency-definition', version: 'Mirzaei-Nilsson-2015', description: 'https://doi.org/10.1371/journal.pone.0118557; EOP compares plaque titers on target and reference hosts; spot clearing alone does not provide this measurement.' },
+      { id: 'exact-conditional-rate-ratio', version: 'central-Clopper-Pearson-1934', description: 'https://stat.ethz.ch/R-manual/R-devel/library/stats/html/poisson.test.html and https://doi.org/10.1093/biomet/26.4.404; conditional binomial central interval, transformed by reference/target plated exposure.' },
+    ], fields: { eop, plates: plateField } };
+}
+export async function createPlaqueEopExperiment(value: unknown, signal?: AbortSignal): Promise<PlaqueEopExperiment> {
+  eopAbort(signal);
+  const input = validatePlaqueEopInput(value), result = eopCompute(input, signal);
+  const record = await createAnalysisRecord(eopRecordOptions(input, result));
+  eopAbort(signal);
+  return { input, result, record };
+}
+export async function replayPlaqueEopExperiment(content: string, signal?: AbortSignal): Promise<PlaqueEopExperiment> {
+  eopAbort(signal);
+  const saved = await parseAnalysisRecord(content, { methodId: PLAQUE_EOP_METHOD.id, methodVersion: PLAQUE_EOP_METHOD.version });
+  if (saved.inputs.length !== 1 || saved.inputs[0].id !== 'plaqueAssay') throw new Error('Plaque EOP replay requires one embedded original assay input.');
+  const fresh = await createPlaqueEopExperiment(saved.inputs[0].data, signal);
+  if (serializeAnalysisRecord(fresh.record) !== serializeAnalysisRecord(saved)) {
+    throw new Error('Recomputed plaque EOP counts, exposures, intervals, attribution or interpretation differ from the saved evidence.');
+  }
+  return fresh;
+}
+/** Only accepted records belong here; imported records must first pass asynchronous replay. */
+export function plaqueEopResultFromRecord(record: AnalysisRecord): PlaqueEopResult {
+  const input = eopRecordInput(record), result = eopCompute(input);
+  eopAssertRecordProjection(record, input, result);
+  return result;
+}
+function eopRecordInput(record: AnalysisRecord): PlaqueEopInput {
+  if (record.method.id !== PLAQUE_EOP_METHOD.id || record.method.version !== PLAQUE_EOP_METHOD.version ||
+    record.inputs.length !== 1 || record.inputs[0].id !== 'plaqueAssay') throw new Error('Expected accepted plaque EOP evidence.');
+  return validatePlaqueEopInput(record.inputs[0].data);
+}
+function eopAssertRecordProjection(record: AnalysisRecord, input: PlaqueEopInput, result: PlaqueEopResult): void {
+  const expected = eopRecordOptions(input, result);
+  const semantic = { method: record.method, inputs: record.inputs.map(({ sha256: _sha, ...v }) => v),
+    parameters: record.parameters, seed: record.seed, references: record.references, fields: record.fields };
+  if (JSON.stringify(analysisJson(semantic)) !== JSON.stringify(analysisJson(expected))) {
+    throw new Error('Plaque EOP record differs from its recomputed observations, comparisons or interpretation.');
+  }
+}
+export function exportPlaqueEopTsv(record: AnalysisRecord, section: 'comparisons' | 'plates' = 'comparisons'): string {
+  const result = plaqueEopResultFromRecord(record), input = validatePlaqueEopInput(record.inputs[0].data);
+  return eopFormatTsv(record, input, result, section);
+}
+/**
+ * Cheap transport binding for TSV produced in an owned analysis worker.
+ * Requires an accepted/replayed record whose checksums and request identity were
+ * already verified. Reprojects every observation/estimate/status and metadata,
+ * but deliberately does not certify or recompute the saved interval quantiles.
+ * Use exportPlaqueEopTsv or replay for independent numerical verification.
+ */
+export function validatePlaqueEopTsvProjection(record: AnalysisRecord, section: 'comparisons' | 'plates', content: string): void {
+  const input = eopRecordInput(record);
+  const value = eopObject(record.fields.eop?.value, 'Plaque EOP result',
+    ['plates', 'comparisons', 'totalPlates', 'usedPlateIds', 'unusedPlateIds', 'assumptions']);
+  if (!Array.isArray(value.comparisons) || value.comparisons.length !== input.comparisons.length) {
+    throw new Error('Plaque EOP projection requires every requested comparison.');
+  }
+  const suppliedRows = value.comparisons;
+  const result = eopAssemble(input, (_x, _y, _scale, index) => {
+    const row = eopObject(suppliedRows[index], 'Plaque EOP comparison result',
+      ['phageId', 'batchId', 'condition', 'hostId', 'referenceHostId', 'status', 'target', 'reference', 'eop', 'interval', 'reason']);
+    const interval = eopObject(row.interval, 'Plaque EOP interval', ['confidenceLevel', 'lower', 'upper', 'method']);
+    if (interval.confidenceLevel !== input.options.confidenceLevel || interval.method !== 'conditional-exact-poisson-ratio' ||
+      typeof interval.lower !== 'number' || typeof interval.upper !== 'number') throw new Error('Plaque EOP interval projection differs.');
+    return { confidenceLevel: input.options.confidenceLevel, lower: interval.lower, upper: interval.upper, method: 'conditional-exact-poisson-ratio' };
+  });
+  eopAssertRecordProjection(record, input, result);
+  if (typeof content !== 'string' || content !== eopFormatTsv(record, input, result, section)) {
+    throw new Error('Plaque EOP TSV differs from the complete accepted record projection.');
+  }
+}
+function eopFormatTsv(record: AnalysisRecord, input: PlaqueEopInput, result: PlaqueEopResult, section: 'comparisons' | 'plates'): string {
+  if (section !== 'comparisons' && section !== 'plates') throw new Error('Plaque EOP TSV section must be comparisons or plates.');
+  const cell = (value: unknown): string => {
+    const raw = value === null ? 'NA' : typeof value === 'string' && /^[=+\-@]/.test(value) ? "'" + value : String(value);
+    return /[\t\r\n"]/.test(raw) ? '"' + raw.replace(/"/g, '""') + '"' : raw;
+  };
+  const metadata = [
+    '# method=' + record.method.id + '; version=' + record.method.version + '; result=' + record.resultId,
+    '# title=' + JSON.stringify(input.title) + '; provenance=' + JSON.stringify(input.provenance),
+    '# exposure_ml=sum(dilution_fraction*volume_ml); titer_pfu_per_ml=sum(plaque_count)/exposure_ml; eop=target_titer/reference_titer',
+    '# interval=central exact conditional Poisson rate ratio (Clopper-Pearson); confidence_level=' + input.options.confidenceLevel + '; NA=unavailable, not zero',
+    '# unused_plate_ids=' + JSON.stringify(result.unusedPlateIds),
+    ...result.assumptions.map(a => '# limitation=' + JSON.stringify(a)),
+  ];
+  if (section === 'plates') {
+    return [...metadata, EOP_COLUMNS.join('\t') + '\texposure_ml\tused_in_comparison',
+      ...result.plates.map(p => [p.plateId, p.phageId, p.batchId, p.condition, p.hostId, p.count, p.dilution, p.volumeMl,
+        p.dilution * p.volumeMl, result.usedPlateIds.includes(p.plateId)].map(cell).join('\t'))].join('\n') + '\n';
+  }
+  const header = ['phage_id', 'batch_id', 'condition', 'host_id', 'reference_host_id', 'status',
+    'target_plates', 'target_plate_ids', 'target_count', 'target_exposure_ml', 'target_titer_pfu_per_ml',
+    'reference_plates', 'reference_plate_ids', 'reference_count', 'reference_exposure_ml', 'reference_titer_pfu_per_ml',
+    'eop', 'confidence_level', 'eop_lower', 'eop_upper', 'interval_method', 'reason'];
+  return [...metadata, header.join('\t'), ...result.comparisons.map(c => [c.phageId, c.batchId, c.condition, c.hostId, c.referenceHostId, c.status,
+    c.target.plates, JSON.stringify(c.target.plateIds), c.target.count, c.target.exposureMl, c.target.titerPFUPerMl,
+    c.reference.plates, JSON.stringify(c.reference.plateIds), c.reference.count, c.reference.exposureMl, c.reference.titerPFUPerMl,
+    c.eop, input.options.confidenceLevel, c.interval?.lower ?? null, c.interval?.upper ?? null, c.interval?.method ?? null, c.reason].map(cell).join('\t'))].join('\n') + '\n';
+}
+export function createPlaqueEopTemplate(): PlaqueEopInput {
+  return { format: 'phage-explorer-plaque-eop-input', version: 1, title: 'Synthetic matched plaque EOP example',
+    provenance: { kind: 'synthetic', source: 'Hand-specified synthetic technical plates, including an observed zero and an unobserved target; not laboratory data.', reference: null, license: 'CC0-1.0' },
+    csv: EOP_COLUMNS.join(',') + '\nt1,P1,B1,example-condition,target,10,0.1,0.1\nt2,P1,B1,example-condition,target,20,0.2,0.1\nr1,P1,B1,example-condition,reference,100,0.1,0.1\nz1,P1,B1,example-condition,zero-target,0,0.1,0.1\n',
+    comparisons: ['target', 'zero-target', 'unobserved-target'].map(hostId => ({ phageId: 'P1', batchId: 'B1', condition: 'example-condition', hostId, referenceHostId: 'reference' })),
+    options: { confidenceLevel: 0.95 } };
 }

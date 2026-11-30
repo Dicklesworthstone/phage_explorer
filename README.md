@@ -724,6 +724,22 @@ unknown topology, ambiguous DNA or an incompatible crossover is rejected.
 
 Tropism candidates are annotation or similarity cues; they do not establish host range or binding affinity. Structural affinity and mutation illustrations, host interaction models, and synthetic pangenome or growth examples require explicit demonstration mode, with their inputs and assumptions shown beside the output. Phylodynamics preserves its NCBI sequence path but requires an identified coding alignment before reporting selection statistics; failed retrieval shows unavailable data and offers an explicit synthetic illustration.
 
+### Measured Host-Range Efficiency
+
+Analyze exact plaque counts with `phage-explorer host-range eop`. Supply each
+plate's dilution fraction and volume, source attribution, and explicit
+phage/batch/condition/test-host/reference-host comparisons. Technical plates
+within each matched group produce an exposure-adjusted titer and EOP, with a
+central exact conditional Poisson rate-ratio interval.
+
+Missing plates and a zero-count reference remain unavailable. An observed
+zero-count target retains a positive upper confidence bound; ratios above one
+remain valid. Batches and conditions stay separate, and the method assigns no
+automatic host-range or cocktail categories. Complete experiments and plate or
+comparison TSV exports retain every input, status and assumption. Shared
+standalone replay also accepts these experiments. See the
+[quantitative input and native workflow](docs/HOST_RANGE_EVIDENCE.md#quantitative-efficiency-of-plating-from-exact-counts).
+
 ### Measured Growth Inference
 
 The growth-inference panel accepts private PFU/mL, CFU/mL and OD600 observations
