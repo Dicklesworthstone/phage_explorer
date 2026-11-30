@@ -2,9 +2,10 @@
  * Opening a document only inspects it. Numerical verification is explicit, and
  * neither operation changes the explorer's accepted genomes or selected view.
  */
+import { createHash } from 'node:crypto';
 import { parseCommandTape, serializeCommandPlan, commandValuesEqual, COMMAND_LIMITS,
   type CommandPlan, type RecordedCommand } from '../../core/src/command-session';
-import { analysisJson, serializeAnalysisRecord, type AnalysisRecord } from '../../core/src/analysis-result';
+import { analysisJson, parseAnalysisRecord, serializeAnalysisRecord, type AnalysisRecord } from '../../core/src/analysis-result';
 import type { GeneInfo, PhageFull } from '../../core/src/types';
 import type { LocalGenome } from '../../core/src/genome-import';
 import { ALIGNMENT_GRAPH_LIMITS } from '../../core/src/analysis/alignment-pangenome';
@@ -21,6 +22,7 @@ import { parseWorkflowResults, workflowResultIndex, workflowAnalysisAt, WORKFLOW
 import { readInput, writeNewOutput, runTerminalResearchWorker } from '../../../scripts/research-workflow';
 import { validateResearchPlan, type ResearchReplayResult, type ResearchTapeInspection, type ReplayProgress } from './research-replay';
 import { loadTerminalGenomeBundle, terminalGenomeLabel, type TerminalGenomeSession } from './local-genome-session';
+import type { TerminalExperimentReport, TerminalResearchResult } from './research-replay.worker';
 
 export interface TerminalResearchDocument {
   name: string;
@@ -35,6 +37,13 @@ export interface TerminalResearchRun {
   json: string;
   report: ResearchReplayResult['report'];
 }
+/** Original bytes remain available independently of fresh numerical verification. */
+export interface TerminalResearchExperiment {
+  record: AnalysisRecord;
+  json: string;
+  verified: { record: AnalysisRecord; json: string; report: TerminalExperimentReport } | null;
+}
+export type TerminalResearchExperimentFormat = 'original' | 'json' | 'tsv' | 'fasta';
 export type TerminalResearchStep = Pick<RecordedCommand, 'actionId' | 'parameters'>;
 export interface TerminalResearchDraftSource {
   contentId: string; name: string; accession: string; bases: number;
@@ -55,6 +64,7 @@ export interface TerminalResearchSnapshot {
   pendingDraft: TerminalResearchDraftReview | null;
   document: TerminalResearchDocument | null;
   completedRun: TerminalResearchRun | null;
+  experiment: TerminalResearchExperiment | null;
   busy: 'reading' | 'drafting' | 'recording' | 'replaying' | 'saving' | 'restoring' | null;
   progress: ReplayProgress | null;
   error: string | null;
@@ -97,7 +107,7 @@ export class TerminalResearchSession {
   private readonly timeoutMs: number;
   private listeners = new Set<() => void>();
   private state: TerminalResearchSnapshot = { draft: null, pendingDraft: null, document: null, completedRun: null,
-    busy: null, progress: null, error: null, notice: null };
+    experiment: null, busy: null, progress: null, error: null, notice: null };
   constructor(runtime: TerminalResearchRuntime = {}) {
     this.run = runtime.run ?? runTerminalResearchWorker;
     this.parseBundle = runtime.parseBundle ?? loadTerminalGenomeBundle;
@@ -399,6 +409,15 @@ export class TerminalResearchSession {
       const content = await readInput(filePath, signal, WORKFLOW_RESULTS_LIMITS.bytes);
       const envelope: unknown = JSON.parse(content);
       if (envelope && typeof envelope === 'object' && 'format' in envelope
+        && envelope.format === 'phage-explorer-analysis') {
+        const record = await cancellable(parseAnalysisRecord(content), signal);
+        check(signal);
+        if (!this.current(operation)) return false;
+        this.publish({ experiment: { record, json: content, verified: null },
+          notice: 'Opened standalone experiment: integrity checked, numerical replay not run. Captured inputs remain private; workflow drafts, recordings and results are unchanged.' });
+        return true;
+      }
+      if (envelope && typeof envelope === 'object' && 'format' in envelope
         && envelope.format === 'phage-explorer-command-plan') {
         const prepared = await this.prepareDraft(content, signal);
         check(signal);
@@ -421,6 +440,82 @@ export class TerminalResearchSession {
         savedResults: archive ? { archive, json: content } : null }, completedRun: null,
         notice: archive ? 'Opened archive: record integrity checked. No numerical methods have run and no genomes were installed.'
           : 'Opened workflow for inspection only. No commands ran and no genomes were installed.' });
+      return true;
+    } catch (cause) { this.failed(operation, cause); return false; }
+    finally { this.finish(operation); }
+  };
+  /** Use the same isolated native replay engine as the headless command.
+   * Do not maintain a second method/export registry in the interactive host.
+   */
+  private async experimentOutput(experiment: TerminalResearchExperiment, outputFormat: 'json' | 'tsv' | 'fasta',
+    signal: AbortSignal): Promise<Extract<TerminalResearchResult, { type: 'experiment-replayed' }>> {
+    const response = await cancellable(this.run({ type: 'replay-experiment',
+      content: experiment.json, outputFormat }, signal), signal);
+    check(signal);
+    if (response.type !== 'experiment-replayed' || typeof response.exportText !== 'string'
+      || new TextEncoder().encode(response.exportText).length > COMMAND_LIMITS.bytes) {
+      throw new Error('Experiment replay did not return a complete bounded output.');
+    }
+    const report = response.report, record = experiment.record;
+    if (report.format !== 'phage-explorer-experiment-replay' || report.version !== 1
+      || report.verified !== true || report.headless !== true
+      || report.inputRecordSha256 !== createHash('sha256').update(experiment.json, 'utf8').digest('hex')
+      || report.cacheKey !== record.cacheKey || report.resultId !== record.resultId
+      || !commandValuesEqual(report.method, record.method)
+      || !commandValuesEqual(report.inputs, record.inputs.map(({ id, accession, source, sha256 }) => ({ id, accession, source, sha256 })))) {
+      throw new Error('Experiment replay differs from the accepted record and its captured inputs.');
+    }
+    return response;
+  }
+  replayExperiment = async (): Promise<boolean> => {
+    const operation = this.begin('replaying'), signal = operation.controller.signal;
+    try {
+      const experiment = this.state.experiment;
+      if (!experiment) throw new Error('Open a standalone analysis record before verifying it.');
+      const response = await this.experimentOutput(experiment, 'json', signal);
+      const record = await cancellable(parseAnalysisRecord(response.exportText!), signal);
+      check(signal);
+      const json = serializeAnalysisRecord(record);
+      if (json !== serializeAnalysisRecord(experiment.record)) {
+        throw new Error('Recomputed experiment output differs from the accepted record.');
+      }
+      if (!this.current(operation)) return false;
+      this.publish({ experiment: { ...experiment, verified: { record, json, report: response.report } },
+        notice: 'Fresh numerical replay verified the standalone experiment. The original file, workflow results and explorer selection are unchanged.' });
+      return true;
+    } catch (cause) { this.failed(operation, cause); return false; }
+    finally { this.finish(operation); }
+  };
+  /** Original JSON can be copied after integrity review. Verified JSON requires
+   * a successful replay; table/product exports additionally rerun the existing
+   * native projection so unsupported formats cannot produce misleading files.
+   */
+  saveExperiment = async (filePath: string, format: TerminalResearchExperimentFormat = 'original'): Promise<boolean> => {
+    const projection = format === 'tsv' || format === 'fasta';
+    const operation = this.begin(projection ? 'replaying' : 'saving'), signal = operation.controller.signal;
+    try {
+      path(filePath);
+      if (!['original', 'json', 'tsv', 'fasta'].includes(format)) throw new Error('Choose original JSON, verified JSON, TSV or FASTA.');
+      const experiment = this.state.experiment;
+      if (!experiment) throw new Error('Open a standalone analysis record before exporting.');
+      if (format !== 'original' && !experiment.verified) throw new Error('Replay and verify the standalone experiment before exporting verified output.');
+      let content: string;
+      if (format === 'original') content = experiment.json;
+      else if (format === 'json') content = experiment.verified!.json;
+      else {
+        const response = await this.experimentOutput(experiment, format, signal);
+        content = response.exportText!;
+        check(signal);
+        if (!this.current(operation)) return false;
+        this.publish({ busy: 'saving', progress: null });
+      }
+      check(signal);
+      await writeNewOutput(filePath, content, signal);
+      check(signal);
+      if (!this.current(operation)) return false;
+      this.publish({ notice: format === 'original'
+        ? 'Saved the exact original experiment JSON to a new file. Integrity review alone does not imply numerical verification.'
+        : 'Saved verified experiment ' + format.toUpperCase() + ' to a new file. The original input and accepted workflow results remain unchanged.' });
       return true;
     } catch (cause) { this.failed(operation, cause); return false; }
     finally { this.finish(operation); }

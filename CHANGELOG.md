@@ -6,6 +6,18 @@ All notable changes to [Phage Explorer](https://github.com/Dicklesworthstone/pha
 
 ## Unreleased
 
+### Standalone experiments in the interactive terminal workspace
+
+- Open browser or CLI analysis records in the research workspace and inspect
+  captured source identities and complete result fields without recomputation.
+- Explicitly verify through the shared native replay worker, then export verified
+  JSON, supported TSV tables or reconstructed product FASTA. Keep the exact
+  original JSON separately available for copying before or after verification.
+- Preserve workflow drafts, recordings, completed results and explorer selection;
+  reject changed source/result replies and ignore cancelled late work. Existing
+  destinations are never overwritten.
+  [Keyboard controls and supported exports](docs/TERMINAL_RESEARCH_REPLAY.md#inspect-a-standalone-experiment-in-the-terminal).
+
 ### Measured assays in shared standalone replay
 
 - Accept measured epistasis evidence in `workflow replay-experiment`, using the

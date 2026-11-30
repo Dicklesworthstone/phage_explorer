@@ -559,11 +559,13 @@ export function ResearchWorkflowView({ session, genomes, onReturn, onReviewGenom
   const { stdout } = useStdout();
   const { colors } = usePhageStore(state => state.currentTheme);
   const state = useSyncExternalStore(session.subscribe, session.getSnapshot, session.getSnapshot);
-  const [mode, setMode] = useState<'browse' | 'open' | 'archive' | 'analysis' | 'new' | 'fork' | 'step' | 'plan' | 'tape'>('browse');
+  const [mode, setMode] = useState<'browse' | 'open' | 'archive' | 'analysis' | 'new' | 'fork' | 'step' | 'plan' | 'tape'
+    | 'experiment-original' | 'experiment-json' | 'experiment-tsv' | 'experiment-fasta'>('browse');
   // Ink may retire an input listener after the next screen has rendered. A
   // retired filename form must not consume that screen's shortcut or submit.
   const activeMode = useRef(mode); activeMode.current = mode;
-  const [pane, setPane] = useState<'draft' | 'draft-fields' | 'steps' | 'results' | 'fields'>('steps');
+  const [pane, setPane] = useState<'draft' | 'draft-fields' | 'steps' | 'results' | 'fields'
+    | 'experiment' | 'experiment-fields'>('steps');
   const [editing, setEditing] = useState<number | null>(null);
   const [filename, setFilename] = useState('');
   const [selection, setSelection] = useState(0), [line, setLine] = useState(0);
@@ -582,7 +584,11 @@ export function ResearchWorkflowView({ session, genomes, onReturn, onReviewGenom
   const document = state.document;
   const steps = document?.inspection.steps ?? [];
   const draft = state.draft, draftPane = pane === 'draft' || pane === 'draft-fields';
-  const count = draftPane ? draft?.plan.commands.length ?? 0 : pane === 'steps' ? steps.length : executions.length;
+  const experiment = state.experiment, experimentPane = pane === 'experiment' || pane === 'experiment-fields';
+  const experimentRecord = experiment?.verified?.record ?? experiment?.record;
+  const experimentFields = useMemo(() => Object.entries(experimentRecord?.fields ?? {}), [experimentRecord]);
+  const count = experimentPane ? experiment ? experimentFields.length + 1 : 0
+    : draftPane ? draft?.plan.commands.length ?? 0 : pane === 'steps' ? steps.length : executions.length;
   const selected = Math.max(0, Math.min(selection, count - 1));
   const entry = executions[selected];
   const analysis = useMemo(() => entry?.analysis && available
@@ -590,6 +596,16 @@ export function ResearchWorkflowView({ session, genomes, onReturn, onReviewGenom
   // Only result fields are shown, never the original sequence/reference inputs.
   // The complete bounded record can be exported without truncation.
   const detailLines = useMemo(() => {
+    if (pane === 'experiment-fields' && experimentRecord) {
+      const field = experimentFields[selected - 1];
+      const display = selected === 0 ? {
+        method: experimentRecord.method,
+        inputs: experimentRecord.inputs.map(({ data: _data, ...identity }) => identity),
+        seed: experimentRecord.seed, references: experimentRecord.references,
+        cacheKey: experimentRecord.cacheKey, resultId: experimentRecord.resultId,
+      } : field ? { [field[0]]: field[1] } : {};
+      return JSON.stringify(display, null, 2).split('\n').map(terminalGenomeLabel);
+    }
     const step = draft?.plan.commands[selected];
     if (pane === 'draft-fields' && step) {
       const parameters = step.parameters;
@@ -603,8 +619,8 @@ export function ResearchWorkflowView({ session, genomes, onReturn, onReviewGenom
       return JSON.stringify(display, null, 2).split('\n').map(terminalGenomeLabel);
     }
     return analysis ? JSON.stringify(analysis.fields, null, 2).split('\n').map(terminalGenomeLabel) : [];
-  }, [analysis, draft, selected, pane]);
-  const perPage = Math.max(1, Math.min(12, rows - (draftPane ? 17 : 15)));
+  }, [analysis, draft, selected, pane, experimentRecord, experimentFields]);
+  const perPage = Math.max(1, Math.min(12, rows - (experimentPane ? 19 : (draftPane ? 17 : 15) + (experiment ? 1 : 0))));
   const start = Math.floor(selected / perPage) * perPage;
   const detailStart = Math.max(0, Math.min(line, Math.max(0, detailLines.length - perPage)));
   const perform = (task: () => Promise<boolean>, accepted?: () => void) => {
@@ -629,12 +645,18 @@ export function ResearchWorkflowView({ session, genomes, onReturn, onReviewGenom
       }
       const path = terminalGenomePath(filename);
       if (mode === 'open') {
-        const previousDraft = session.getSnapshot().draft;
+        const previousDraft = session.getSnapshot().draft, previousExperiment = session.getSnapshot().experiment;
         perform(() => session.load(path), () => {
           const opened = session.getSnapshot();
-          setMode('browse'); setPane(opened.pendingDraft || opened.draft !== previousDraft ? 'draft' : 'steps');
+          setMode('browse'); setPane(opened.pendingDraft || opened.draft !== previousDraft ? 'draft'
+            : opened.experiment !== previousExperiment ? 'experiment' : 'steps');
           setSelection(0); setLine(0); setRepetitions(1);
         });
+      }
+      else if (mode === 'experiment-original' || mode === 'experiment-json' || mode === 'experiment-tsv' || mode === 'experiment-fasta') {
+        const format = mode === 'experiment-original' ? 'original' : mode === 'experiment-json' ? 'json'
+          : mode === 'experiment-tsv' ? 'tsv' : 'fasta';
+        perform(() => session.saveExperiment(path, format), () => { setMode('browse'); setFilename(''); });
       }
       else {
         const execution = mode === 'plan' || mode === 'tape' ? mode : mode === 'analysis' ? entry?.execution : null;
@@ -665,10 +687,21 @@ export function ResearchWorkflowView({ session, genomes, onReturn, onReviewGenom
     if (key.escape) {
       if (pane === 'fields') { setPane('results'); return; }
       if (pane === 'draft-fields') { setPane('draft'); return; }
+      if (pane === 'experiment-fields') { setPane('experiment'); return; }
       onReturn(); return;
     }
     const action = input.toLowerCase();
     if (action === 'q') { onReturn(); return; }
+    if (action === 'u' && experiment) { setPane('experiment'); setSelection(0); setLine(0); return; }
+    if (experimentPane && experiment) {
+      if (action === 'r') { perform(session.replayExperiment); return; }
+      if (action === 'e') { chooseFile('experiment-original'); return; }
+      if (action === 'j' || action === 'w' || action === 'b') {
+        if (!experiment.verified) { setFormError('Replay and verify this experiment first.'); return; }
+        chooseFile(action === 'j' ? 'experiment-json' : action === 'w' ? 'experiment-tsv' : 'experiment-fasta'); return;
+      }
+      if (key.return && pane === 'experiment') { setPane('experiment-fields'); setLine(0); return; }
+    }
     if (action === 'n') { chooseFile('new'); return; }
     if (action === 'f' && document) { chooseFile('fork'); return; }
     if (action === 'd' && draft) { setPane('draft'); setSelection(0); setLine(0); return; }
@@ -693,23 +726,28 @@ export function ResearchWorkflowView({ session, genomes, onReturn, onReviewGenom
     if (action === 'v') { setPane('results'); setSelection(0); setLine(0); return; }
     if (action === 'a' && available) { chooseFile('archive'); return; }
     if (action === 'e' && (pane === 'results' || pane === 'fields') && entry?.analysis) { chooseFile('analysis'); return; }
-    if (action === 'g' && state.completedRun) { perform(() => session.stageRestore(genomes), onReviewGenomes); return; }
-    if ((input === '+' || input === '=') && !document?.savedResults) { setRepetitions(value => Math.min(10, value + 1)); return; }
-    if (input === '-' && !document?.savedResults) { setRepetitions(value => Math.max(1, value - 1)); return; }
+    if (action === 'g' && !experimentPane && state.completedRun) { perform(() => session.stageRestore(genomes), onReviewGenomes); return; }
+    if ((input === '+' || input === '=') && !experimentPane && !document?.savedResults) { setRepetitions(value => Math.min(10, value + 1)); return; }
+    if (input === '-' && !experimentPane && !document?.savedResults) { setRepetitions(value => Math.max(1, value - 1)); return; }
     if (action === 'r' && document) {
       perform(() => session.replay(repetitions), () => { setPane('results'); setSelection(0); setLine(0); }); return;
     }
     if (key.return && pane === 'results' && entry?.analysis) { setPane('fields'); setLine(0); return; }
     if (key.return && pane === 'draft' && draft?.plan.commands[selected]) { setPane('draft-fields'); setLine(0); return; }
     const delta = key.downArrow ? 1 : key.upArrow ? -1 : key.rightArrow ? perPage : key.leftArrow ? -perPage : 0;
-    if (delta && (pane === 'fields' || pane === 'draft-fields')) setLine(Math.max(0, Math.min(detailStart + delta, Math.max(0, detailLines.length - perPage))));
+    if (delta && (pane === 'fields' || pane === 'draft-fields' || pane === 'experiment-fields')) setLine(Math.max(0, Math.min(detailStart + delta, Math.max(0, detailLines.length - perPage))));
     else if (delta) setSelection(Math.max(0, Math.min(selected + delta, count - 1)));
   });
   const repeats = document?.savedResults?.archive.repetitions ?? repetitions;
   return <Box flexDirection="column" borderStyle="round" borderColor={colors.borderLight} paddingX={1}>
     <Text bold color={colors.accent}>RESEARCH WORKFLOWS — AUTHOR AND REPLAY</Text>
-    <Text wrap="truncate-end">{document ? terminalGenomeLabel(document.name) + ' · ' + steps.length + ' commands · ' + document.inspection.genomes.length + ' private genomes' : 'Open a saved plan, command workflow or complete results archive.'}</Text>
-    {available && <Text color={colors.textDim}>{available.replayed ? 'Fresh numerical replay verified'
+    <Text wrap="truncate-end">{experimentPane && experimentRecord
+      ? 'Standalone experiment · ' + terminalGenomeLabel(experimentRecord.method.id) + ' v' + terminalGenomeLabel(experimentRecord.method.version)
+      : document ? terminalGenomeLabel(document.name) + ' · ' + steps.length + ' commands · ' + document.inspection.genomes.length + ' private genomes'
+        : 'Open a saved plan, command workflow, complete results archive or standalone experiment.'}</Text>
+    {experimentPane && experiment && <Text color={colors.textDim}>{experiment.verified
+      ? 'Standalone numerical replay verified' : 'Experiment integrity checked; numerical replay not run'} · {experiment.record.inputs.length} captured inputs</Text>}
+    {!experimentPane && available && <Text color={colors.textDim}>{available.replayed ? 'Fresh numerical replay verified'
       : available.provenance === 'recorded' ? 'New computed baseline; independent replay not run' : 'Archive integrity checked; numerical replay not run'} · {executions.length} executions · {available.archive.records.length} distinct analyses</Text>}
     {state.notice && <Text wrap="truncate-end" color={colors.textDim}>{state.notice}</Text>}
     {(formError || state.error) && <Text wrap="truncate-end" color={colors.accent}>{formError ?? state.error}</Text>}
@@ -727,7 +765,11 @@ export function ResearchWorkflowView({ session, genomes, onReturn, onReviewGenom
       onCancel={() => setMode('browse')} onSave={step => { session.setStep(step, editing); setMode('browse'); setPane('draft');
         setSelection(editing ?? draft.plan.commands.length); setLine(0); }} /> : mode !== 'browse' ? <>
       <Text bold>{mode === 'new' ? 'New workflow draft name:' : mode === 'fork' ? 'New draft name for the inspected recording:'
-        : mode === 'open' ? 'Saved plan, workflow or complete archive path:'
+        : mode === 'open' ? 'Saved plan, workflow or complete archive path: (also standalone experiment JSON)'
+        : mode === 'experiment-original' ? 'New original experiment JSON destination:'
+        : mode === 'experiment-json' ? 'New verified experiment JSON destination:'
+        : mode === 'experiment-tsv' ? 'New verified experiment TSV destination:'
+        : mode === 'experiment-fasta' ? 'New verified product FASTA destination:'
         : mode === 'plan' ? 'New declarative plan destination:' : mode === 'tape' ? 'New command recording destination:'
           : mode === 'archive' ? 'New complete archive destination:' : 'New analysis destination (execution ' + entry?.execution + '):'}</Text>
       <TextInput key={mode} value={filename}
@@ -735,12 +777,30 @@ export function ResearchWorkflowView({ session, genomes, onReturn, onReviewGenom
           const current = session.getSnapshot();
           if (activeMode.current === mode && !current.busy && !current.pendingDraft) setFilename(value);
         }} onSubmit={() => { if (activeMode.current === mode) submit(); }} />
+      {(mode === 'experiment-tsv' || mode === 'experiment-fasta') && <Text>Replay verifies the captured experiment before writing. Unsupported formats leave the destination untouched.</Text>}
       {mode === 'fork' && <Text>Copies exact inputs and commands without running them. New output expectations require explicit computation; the accepted recording is kept.</Text>}
       <Text color={colors.textDim}>{mode === 'new' ? 'Enter captures accepted private inputs and view · Esc returns without changes'
         : mode === 'fork' ? 'Enter prepares the editable copy · Esc returns without changes'
         : 'Enter submits · Esc returns · Literal paths; ~/ supported; no shell quotes.'}</Text>
     </> : <>
-      {draftPane && draft ? <>
+      {experimentPane && experimentRecord ? <>
+        {pane === 'experiment-fields' ? <>
+          <Text bold wrap="truncate-end">{selected === 0 ? 'Captured source identities'
+            : terminalGenomeLabel(experimentFields[selected - 1]?.[1].label ?? 'Experiment result field')}</Text>
+          {detailLines.slice(detailStart, detailStart + perPage).map((text, index) => <Text key={detailStart + index} wrap="truncate-end">{text}</Text>)}
+          <Text color={colors.textDim}>Lines {detailStart + 1}–{Math.min(detailStart + perPage, detailLines.length)} / {detailLines.length} · Esc returns to experiment</Text>
+        </> : <>
+          <Text bold>Standalone evidence — Enter inspects a source identity or result field</Text>
+          {[{ key: 'sources', label: 'Captured source identities (input contents stay in the export)' },
+            ...experimentFields.map(([key, field]) => ({ key: 'field:' + key, label: terminalGenomeLabel(field.label)
+              + ' · ' + field.kind + ' · ' + field.coverage.available + '/' + field.coverage.total + ' ' + field.coverage.unit }))]
+            .slice(start, start + perPage).map((row, offset) => <Text key={row.key} wrap="truncate-end"
+              color={start + offset === selected ? colors.accent : colors.text}>
+              {start + offset === selected ? '›' : ' '} {row.label}
+            </Text>)}
+          <Text wrap="truncate-end" color={colors.textDim}>Result {experimentRecord.resultId}</Text>
+        </>}
+      </> : draftPane && draft ? <>
         <Text bold wrap="truncate-end">Draft: {terminalGenomeLabel(draft.plan.name)} · {draft.sources.length} captured genomes · {draft.plan.commands.length} steps</Text>
         {pane === 'draft-fields' ? <>
           <Text bold>Proposed command parameters — no output expectations</Text>
@@ -777,12 +837,20 @@ export function ResearchWorkflowView({ session, genomes, onReturn, onReviewGenom
         </Text>)}
         {entry?.analysis && <Text wrap="truncate-end" color={colors.textDim}>Result {entry.analysis.resultId} · v{terminalGenomeLabel(entry.analysis.method.version)}</Text>}
       </>}
-      {pane !== 'fields' && pane !== 'draft-fields' && count > 0 && <Text color={colors.textDim}>Selected {selected + 1}/{count} · Up/Down select · Left/Right page</Text>}
-      <Text>[N] New draft from accepted private genomes · [D] Draft · [T] Export accepted tape</Text>
-      <Text dimColor={!document}>[F] Fork inspected recording into a new editable draft</Text>
-      <Text>[O] Open · [R] Replay ×{repeats}{document?.savedResults ? ' (saved count)' : ' [+/-]'} · [S] Steps · [V] Results</Text>
-      <Text dimColor={!available}>[A] Export archive{draftPane ? '' : ' · [E] Export selected analysis'}</Text>
-      <Text dimColor={!state.completedRun}>[G] Restore genomes/view (review first) · Esc back</Text>
+      {pane !== 'fields' && pane !== 'draft-fields' && pane !== 'experiment-fields' && count > 0 && <Text color={colors.textDim}>Selected {selected + 1}/{count} · Up/Down select · Left/Right page</Text>}
+      {experimentPane ? <>
+        <Text>[R] Verify experiment · [E] Copy original JSON</Text>
+        <Text dimColor={!experiment?.verified}>[J] Verified JSON · [W] Verified TSV · [B] Product FASTA (supported methods)</Text>
+        <Text>[O] Open · [S] Workflow steps · [V] Workflow results · [D] Draft · Esc back</Text>
+        <Text color={colors.textDim}>Source identities and fields are inspectable without running a method.</Text>
+      </> : <>
+        <Text>[N] New draft from accepted private genomes · [D] Draft · [T] Export accepted tape</Text>
+        <Text dimColor={!document}>[F] Fork inspected recording into a new editable draft</Text>
+        <Text>[O] Open · [R] Replay ×{repeats}{document?.savedResults ? ' (saved count)' : ' [+/-]'} · [S] Steps · [V] Results</Text>
+        <Text dimColor={!available}>[A] Export archive{draftPane ? '' : ' · [E] Export selected analysis'}</Text>
+        <Text dimColor={!state.completedRun}>[G] Restore genomes/view (review first) · Esc back</Text>
+        {experiment && <Text>[U] Standalone experiment</Text>}
+      </>}
       <Text color={colors.textDim}>Replay leaves the explorer unchanged. Exports contain private inputs.</Text>
     </>}
   </Box>;

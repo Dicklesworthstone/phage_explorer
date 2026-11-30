@@ -8,10 +8,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { usePhageStore } from '@phage-explorer/state';
 import { importLocalGenomes, exportLocalGenomeBundle, type GenomeImportResult } from '../../../core/src/genome-import';
-import { analysisJson, parseAnalysisRecord } from '../../../core/src/analysis-result';
+import { analysisJson, parseAnalysisRecord, serializeAnalysisRecord } from '../../../core/src/analysis-result';
 import { parseCommandPlan, parseCommandTape, serializeCommandPlan } from '../../../core/src/command-session';
 import { parseWorkflowResults } from '../../../core/src/workflow-results';
 import type { GCSkewWindow } from '../../../core/src/analysis/gc-skew';
+import { createRestrictionDigestRecord } from '../../../core/src/analysis/restriction-digest';
 import { replayAlignmentPangenome } from '../../../core/src/analysis/alignment-pangenome';
 import { replayAlignedPhylogenyExperiment } from '../../../core/src/analysis/aligned-phylogeny';
 import { replayRNAStructureRecord } from '../../../core/src/analysis/rna-structure-experiment';
@@ -71,6 +72,115 @@ function terminal(session: TerminalResearchSession, genomes: TerminalGenomeSessi
     resize: (rows: number) => { stdout.rows = rows; stdout.emit('resize'); } };
 }
 describe('Ink research workflow workspace', () => {
+  it('opens and verifies a standalone experiment through keyboard controls and exports original, verified and tabular evidence', async () => {
+    const f = await fixture(), requests: string[] = [];
+    const session = new TerminalResearchSession({ run: (...args) => {
+      requests.push(args[0].type); return runTerminalResearchWorker(...args);
+    } });
+    const genomes = new TerminalGenomeSession(null, f.imported.genomes);
+    assert(await session.load(f.file)); assert(await session.replay());
+    assert(await session.createDraft('Unfinished workflow stays available', genomes.exportBundle(), f.view));
+    const before = session.getSnapshot(), previousArchive = session.availableResults()!.json;
+    const record = await createRestrictionDigestRecord('GAATTCAA', { enzymes: ['EcoRI'], topology: 'circular' },
+      { accession: 'CIRCLE.PRIVATE', source: 'local' });
+    const original = JSON.stringify(record) + '\n', file = join(f.directory, 'r q private experiment.json');
+    await writeFile(file, original, { flag: 'wx', mode: 0o600 });
+    let returns = 0;
+    const test = terminal(session, genomes, () => { returns++; }, () => assert.fail('standalone experiments do not install sources'));
+    const press = async (key: string, expected: string) => {
+      const start = test.output().length; test.input(key);
+      try { await waitFor(() => test.output().slice(start).includes(expected)); }
+      catch (cause) { throw new Error('Expected standalone stage: ' + expected + '. Last rendering: ' + test.output().slice(-1800), { cause }); }
+    };
+    const exportFile = async (key: string, prompt: string, name: string) => {
+      const destination = join(f.directory, name);
+      await press(key, prompt);
+      test.input(destination); await new Promise(resolve => setTimeout(resolve, 30));
+      await press('\r', 'Saved ');
+      await waitFor(() => session.getSnapshot().busy === null);
+      return { destination, content: await readFile(destination, 'utf8') };
+    };
+    try {
+      await waitFor(test.ready);
+      const requestsBefore = [...requests];
+      await press('o', 'Saved plan, workflow or complete archive path:');
+      test.input(file); await new Promise(resolve => setTimeout(resolve, 30));
+      assert.equal(returns, 0, 'printable filename letters cannot trigger workspace shortcuts');
+      assert.strictEqual(session.getSnapshot().document, before.document);
+      await press('\r', 'Experiment integrity checked; numerical replay not run');
+      assert.deepEqual(requests, requestsBefore);
+      assert.equal(session.getSnapshot().experiment!.verified, null);
+      await press('w', 'Replay and verify this experiment first');
+      assert.deepEqual(requests, requestsBefore);
+      await press('\r', 'Captured source identities');
+      assert(!test.output().includes('GAATTCAA'), 'source identity review must not print embedded genome bases');
+      test.resize(18); await new Promise(resolve => setTimeout(resolve, 30));
+      await press('\u001b[C', 'Lines 2');
+      test.resize(30); await new Promise(resolve => setTimeout(resolve, 30));
+      await press('\u001b', 'Standalone evidence');
+      await press('\u001b[B', 'Selected 2/4');
+      await press('\r', 'Definite forward-strand cut boundaries');
+      await press('\u001b', 'Standalone evidence');
+
+      const copied = await exportFile('e', 'New original experiment JSON destination:', 'original-experiment.json');
+      assert.equal(copied.content, original);
+      assert.deepEqual(requests, requestsBefore);
+      await press('r', 'Standalone numerical replay verified');
+      const verified = session.getSnapshot().experiment!.verified!;
+      assert.deepEqual(verified.record.fields.cutSites.value, [1]);
+      assert.deepEqual(verified.record.fields.fragments.value, [{ start: 1, end: 1, length: 8, wrapsOrigin: true }]);
+      const complete = await exportFile('j', 'New verified experiment JSON destination:', 'verified-experiment.json');
+      assert.equal(complete.content, serializeAnalysisRecord(record));
+      const table = await exportFile('w', 'New verified experiment TSV destination:', 'verified-experiment.tsv');
+      assert.deepEqual(table.content.trimEnd().split('\n').filter(line => !line.startsWith('#')),
+        ['start_0based\tend_boundary\tlength_bp\twraps_origin', '1\t1\t8\ttrue']);
+      assert.equal(session.getSnapshot().experiment!.json, original);
+      assert.equal(await readFile(file, 'utf8'), original);
+      await press('s', 'Recorded steps');
+      assert.strictEqual(session.getSnapshot().document, before.document);
+      assert.strictEqual(session.getSnapshot().completedRun, before.completedRun);
+      assert.strictEqual(session.getSnapshot().draft, before.draft);
+      assert.equal(session.availableResults()!.json, previousArchive);
+      await press('u', 'Standalone evidence');
+      assert.strictEqual(session.getSnapshot().experiment!.verified, verified);
+      assert.equal(genomes.getSnapshot().localCount, 1);
+      assert.equal(genomes.getSnapshot().review, null);
+      assert.equal(returns, 0);
+    } finally { test.ui.unmount(); session.cancel(); await genomes.close(); }
+  });
+
+  it('cancels standalone verification with Escape and ignores a late response after returning to the explorer', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'phage-ink-standalone-owner-'));
+    const record = await createRestrictionDigestRecord('GAATTCAA', { enzymes: ['EcoRI'], topology: 'circular' });
+    const file = join(directory, 'digest.json'); await writeFile(file, serializeAnalysisRecord(record), { flag: 'wx' });
+    let hold = false, ready = false, deliver!: () => void, returns = 0;
+    const session = new TerminalResearchSession({ run: async (...args) => {
+      const response = await runTerminalResearchWorker(...args);
+      if (hold && args[0].type === 'replay-experiment') {
+        ready = true; return new Promise(resolve => { deliver = () => resolve(response); });
+      }
+      return response;
+    } });
+    const genomes = new TerminalGenomeSession(null, []);
+    assert(await session.load(file)); assert(await session.replayExperiment());
+    const accepted = session.getSnapshot().experiment;
+    const test = terminal(session, genomes, () => { returns++; }, () => assert.fail('standalone verification cannot import genomes'));
+    try {
+      await waitFor(test.ready);
+      test.input('u'); await waitFor(() => test.output().includes('Standalone evidence'));
+      hold = true; test.input('r'); await waitFor(() => ready && session.getSnapshot().busy === 'replaying');
+      test.input('\u001b'); await waitFor(() => session.getSnapshot().busy === null);
+      assert.equal(returns, 0);
+      assert.strictEqual(session.getSnapshot().experiment, accepted);
+      test.input('\u001b'); await waitFor(() => returns === 1);
+      deliver(); await new Promise(resolve => setTimeout(resolve, 30));
+      assert.strictEqual(session.getSnapshot().experiment, accepted);
+      assert.equal(session.getSnapshot().error, null);
+      assert.equal(genomes.getSnapshot().localCount, 0);
+      assert.equal(session.getSnapshot().document, null);
+    } finally { test.ui.unmount(); session.cancel(); await genomes.close(); }
+  });
+
   it('authors and edits a non-B DNA scan from captured sequence, then records and verifies its complete evidence', async () => {
     const imported = await importLocalGenomes({ name: 'non-b.fa', text: '>private-motif\n' + 'G'.repeat(25) + '\n' });
     const genomes = new TerminalGenomeSession(null, imported.genomes), session = new TerminalResearchSession();

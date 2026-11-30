@@ -73,6 +73,47 @@ command tape. Reopening a step preserves its sources, reference, CDS selection a
 alignment settings; **Esc** discards an unfinished edit. Exported archives contain
 the original private inputs and every recorded analysis result.
 
+## Inspect a standalone experiment in the terminal
+
+Choose **Research workflows: create, record and replay** from the command palette
+(`:` or Ctrl+P), then press **O** and enter the path to an exported
+`phage-explorer-analysis` JSON file. Browser and native exports use this same
+portable record format. No catalog lookup or source reimport is needed.
+
+Opening validates the record's integrity and shows its method, captured source
+identities and complete result fields. It does not calculate results or establish
+their numerical correctness. Select a row with the arrow keys and press **Enter**
+to inspect it; Up/Down scrolls and Left/Right pages through long fields. Source
+identity inspection omits the raw input contents from the screen. Exports retain
+the full captured inputs and results.
+
+| Key in the standalone pane | Action |
+|---|---|
+| **R** | Recompute the exact embedded inputs/settings and verify the complete saved result |
+| **E** | Copy the original JSON bytes, including original formatting, to a new file |
+| **J** | Save canonical verified JSON after a successful replay |
+| **W** | Recompute and export the method's supported TSV projection after verification |
+| **B** | Recompute and export reconstructed product FASTA after verification, for attachment integration or prophage excision |
+| **S**, **V**, **D** | Return to workflow steps, workflow results or the current draft |
+| **U** from a workflow pane | Return to the accepted standalone experiment |
+| **Esc** during work | Cancel the owned operation; a late reply cannot replace accepted evidence |
+
+The replay engine is shared with `phage-explorer workflow replay-experiment`.
+It supports the same methods and versions, including circular digests and exact
+repeats, RNA interval pairing, attachment/excision products, supplied measured
+assays, reference comparisons and supported protein evidence. Unsupported
+methods remain inspectable and can be copied as original JSON; they cannot
+be marked numerically verified. Not every method has a TSV or FASTA projection.
+An unsupported export fails before creating a destination.
+
+Loaded originals and verified results are separate. A failed or cancelled open,
+replay or projection preserves the previously accepted evidence. Existing
+workflow recordings, completed runs, unfinished drafts and the explorer's
+selected genome/view are retained. File writes use the existing exclusive-create
+writer: destinations must be new, and source files are never overwritten.
+Numerical verification checks reproducibility of the supplied record; source
+attribution remains the author's declaration.
+
 ## Source checkout examples
 
 ```bash

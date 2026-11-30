@@ -6,9 +6,11 @@ import { join } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { importLocalGenomes, exportLocalGenomeBundle, type GenomeImportResult } from '../../core/src/genome-import';
 import { parseCommandTape, parseCommandPlan, serializeCommandPlan, serializeCommandTape } from '../../core/src/command-session';
-import { analysisJson, createAnalysisRecord, parseAnalysisRecord, type AnalysisRecord } from '../../core/src/analysis-result';
+import { analysisJson, createAnalysisRecord, parseAnalysisRecord, serializeAnalysisRecord, type AnalysisRecord } from '../../core/src/analysis-result';
 import { parseWorkflowResults, serializeWorkflowResults } from '../../core/src/workflow-results';
 import type { GCSkewWindow } from '../../core/src/analysis/gc-skew';
+import { createRestrictionDigestRecord } from '../../core/src/analysis/restriction-digest';
+import { createEpistasisAssayExperiment, type EpistasisAssayDataset, type EpistasisAssayResult } from '../../core/src/analysis/epistasis-evidence';
 import { replayAlignmentPangenome } from '../../core/src/analysis/alignment-pangenome';
 import { replayRNAStructureRecord } from '../../core/src/analysis/rna-structure-experiment';
 import { mosaicResultFromRecord } from '../../core/src/analysis/recombination-radar';
@@ -62,6 +64,229 @@ async function waitFor(predicate: () => boolean) {
 }
 
 describe('interactive terminal research sessions', () => {
+  it('opens a standalone digest without executing it, verifies literal circular products and keeps workflow evidence separate', async () => {
+    const f = await fixture(), requests: string[] = [];
+    const session = new TerminalResearchSession({ run: (...args) => {
+      requests.push(args[0].type); return runTerminalResearchWorker(...args);
+    } });
+    try {
+      assert(await session.load(f.file)); assert(await session.replay());
+      assert(await session.createDraft('Keep this unfinished plan', exportLocalGenomeBundle(f.imported.genomes), f.view));
+      const before = session.getSnapshot(), workflow = session.availableResults()!.json;
+      const record = await createRestrictionDigestRecord('GAATTCAA', { enzymes: ['EcoRI'], topology: 'circular' },
+        { accession: 'PRIVATE.CIRCLE', source: 'local' });
+      // Deliberately retain the user's original whitespace, separately from canonical verified JSON.
+      const original = JSON.stringify(record) + '\n', input = join(f.directory, 'standalone-digest.json');
+      await writeFile(input, original, { flag: 'wx', mode: 0o600 });
+      const beforeOpen = [...requests];
+      assert(await session.load(input), session.getSnapshot().error ?? '');
+      assert.deepEqual(requests, beforeOpen, 'inspection must not call a numerical or command worker');
+      assert.equal(session.getSnapshot().experiment!.json, original);
+      assert.deepEqual(session.getSnapshot().experiment!.record, record);
+      assert.equal(session.getSnapshot().experiment!.verified, null);
+      const copy = join(f.directory, 'original-copy.json');
+      assert(await session.saveExperiment(copy));
+      assert.equal(await readFile(copy, 'utf8'), original);
+      assert.deepEqual(requests, beforeOpen, 'copying original bytes must not run a method');
+      const premature = join(f.directory, 'not-yet-verified.json');
+      assert.equal(await session.saveExperiment(premature, 'json'), false);
+      await absent(premature);
+      assert.match(session.getSnapshot().error ?? '', /Replay and verify/);
+
+      assert(await session.replayExperiment(), session.getSnapshot().error ?? '');
+      const verified = session.getSnapshot().experiment!.verified!;
+      assert.deepEqual(verified.record.fields.cutSites.value, [1]);
+      assert.deepEqual(verified.record.fields.fragments.value, [{ start: 1, end: 1, length: 8, wrapsOrigin: true }]);
+      assert.deepEqual(verified.record.inputs, record.inputs);
+      assert.equal(session.getSnapshot().experiment!.json, original);
+      const output = join(f.directory, 'verified-digest.json'), table = join(f.directory, 'verified-digest.tsv');
+      assert(await session.saveExperiment(output, 'json'));
+      assert.equal(await readFile(output, 'utf8'), serializeAnalysisRecord(record));
+      assert(await session.saveExperiment(table, 'tsv'));
+      const tsv = await readFile(table, 'utf8');
+      assert.match(tsv, /topology=circular; enzymes=EcoRI; cuts_0based=1/);
+      assert.deepEqual(tsv.trimEnd().split('\n').filter(line => !line.startsWith('#')),
+        ['start_0based\tend_boundary\tlength_bp\twraps_origin', '1\t1\t8\ttrue']);
+      const unsupported = join(f.directory, 'digest-cannot-be-products.fasta');
+      assert.equal(await session.saveExperiment(unsupported, 'fasta'), false);
+      await absent(unsupported);
+      assert.match(session.getSnapshot().error ?? '', /FASTA output is defined only/);
+      assert.strictEqual(session.getSnapshot().experiment!.verified, verified);
+      assert.equal(await session.saveExperiment(input, 'json'), false);
+      assert.equal(await readFile(input, 'utf8'), original, 'existing inputs must never be overwritten');
+      if (process.platform !== 'win32') assert.equal((await stat(output)).mode & 0o777, 0o600);
+      assert.strictEqual(session.getSnapshot().document, before.document);
+      assert.strictEqual(session.getSnapshot().completedRun, before.completedRun);
+      assert.strictEqual(session.getSnapshot().draft, before.draft);
+      assert.equal(session.availableResults()!.json, workflow);
+    } finally { session.cancel(); }
+  });
+
+  it('replays captured four-genotype assay observations and exports the independently derived interaction contrast', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'phage-interactive-assay-'));
+    const dataset: EpistasisAssayDataset = {
+      format: 'phage-explorer-epistasis-assay', version: 1, name: 'Named four-genotype observation control',
+      source: { kind: 'demo', description: 'Hand-derived arithmetic control; not a biological measurement',
+        reference: null, license: 'CC0-1.0' },
+      protein: { id: 'Private assay protein', accession: null, sequence: 'ACD' },
+      assay: { name: 'Declared response', units: 'response units', conditions: 'Independent observations at each mean plus or minus one',
+        scale: 'identity', replicateDesign: 'independent' },
+      observations: ['WT', 'A1V', 'C2S', 'A1V:C2S'].flatMap((variant, index) => [-1, 1].map((delta, replicate) => ({
+        variant, replicateId: 'observation-' + replicate, value: [10, 12, 13, 18][index] + delta,
+      }))),
+    };
+    const produced = await createEpistasisAssayExperiment(dataset, { bootstrapSamples: 200, seed: 17 });
+    const file = join(directory, 'assay.json'), original = serializeAnalysisRecord(produced.record);
+    await writeFile(file, original, { flag: 'wx' });
+    const session = new TerminalResearchSession();
+    try {
+      assert(await session.load(file)); assert.equal(session.getSnapshot().experiment!.verified, null);
+      assert(await session.replayExperiment(), session.getSnapshot().error ?? '');
+      const verified = session.getSnapshot().experiment!.verified!;
+      const result = verified.record.fields.result.value as unknown as EpistasisAssayResult;
+      // 18 - 12 - 13 + 10 = 3; independent mean variances are each 1, so SE = 2.
+      assert.equal(result.pairs.length, 1);
+      assert.equal(result.pairs[0].contrast, 3); assert.equal(result.pairs[0].standardError, 2);
+      assert.equal(result.pairs[0].expectedDouble, 15); assert.equal(result.pairs[0].interval95, null);
+      assert.deepEqual(verified.record.inputs, produced.record.inputs);
+      assert.deepEqual(result.options, { bootstrapSamples: 200, seed: 17 });
+      const table = join(directory, 'assay.tsv');
+      assert(await session.saveExperiment(table, 'tsv'), session.getSnapshot().error ?? '');
+      const lines = (await readFile(table, 'utf8')).trimEnd().split('\n').filter(line => !line.startsWith('#'));
+      const header = lines[0].split('\t'), row = lines[1].split('\t');
+      assert.equal(row[header.indexOf('double_variant')], 'A1V:C2S');
+      assert.equal(row[header.indexOf('interaction_contrast')], '3');
+      assert.equal(row[header.indexOf('standard_error')], '2');
+      assert.equal(await readFile(file, 'utf8'), original);
+      assert.equal(session.getSnapshot().document, null);
+    } finally { session.cancel(); }
+  });
+
+  it('replays a standalone circular excision and exports every reconstructed product with its original topology', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'phage-interactive-products-'));
+    const input = {
+      format: 'phage-explorer-prophage-excision', version: 1,
+      locus: { name: 'Origin-crossing control', accession: null, sequence: 'TTGATTAACCGACG', topology: 'circular',
+        source: { kind: 'local', reference: 'Declared synthetic arithmetic fixture', version: '1', license: null } },
+      attL: { start: 10, end: 12, strand: '+', evidence: 'Declared GA core' },
+      attR: { start: 2, end: 4, strand: '+', evidence: 'Declared GA core' },
+    };
+    const produced = await runTerminalResearchWorker({ type: 'analyze-excision',
+      content: JSON.stringify(input), options: { flankLength: 2 } }, new AbortController().signal);
+    assert(produced.type === 'attachment-analyzed');
+    const file = join(directory, 'excision.json'), products = join(directory, 'products.fasta');
+    await writeFile(file, produced.recordJson, { flag: 'wx', mode: 0o600 });
+    const session = new TerminalResearchSession();
+    try {
+      assert(await session.load(file)); assert(await session.replayExperiment(), session.getSnapshot().error ?? '');
+      assert(await session.saveExperiment(products, 'fasta'), session.getSnapshot().error ?? '');
+      const fasta = await readFile(products, 'utf8');
+      assert.deepEqual(fasta.trimEnd().split(/^>/m).filter(Boolean).map(record => record.split('\n').slice(1).join('')),
+        ['GACGTT', 'GATTAACC']);
+      assert.match(fasta, />excised_phage topology=circular/);
+      assert.match(fasta, />restored_host topology=circular.*source_origin_start0=2/);
+      assert(fasta.includes(session.getSnapshot().experiment!.record.resultId));
+      assert.equal(session.getSnapshot().document, null);
+      assert.equal(session.getSnapshot().completedRun, null);
+      assert.equal(session.getSnapshot().draft, null);
+      assert.equal(session.availableResults(), null);
+      assert.equal(await readFile(file, 'utf8'), produced.recordJson);
+    } finally { session.cancel(); }
+  });
+
+  it('distinguishes standalone integrity from numerical truth and keeps accepted evidence after damaged or unsupported input', async () => {
+    const f = await fixture(), session = new TerminalResearchSession();
+    try {
+      assert(await session.load(f.file)); assert(await session.replay());
+      const workflow = session.getSnapshot();
+      const record = await createRestrictionDigestRecord('GAATTCAA', { enzymes: ['EcoRI'], topology: 'circular' });
+      const good = join(f.directory, 'sound-experiment.json');
+      await writeFile(good, serializeAnalysisRecord(record), { flag: 'wx' });
+      assert(await session.load(good)); assert(await session.replayExperiment());
+      const accepted = session.getSnapshot().experiment;
+      const damaged = structuredClone(record); damaged.inputs[0].data = 'CCAATTAA';
+      const bad = join(f.directory, 'damaged-source.json');
+      await writeFile(bad, JSON.stringify(damaged), { flag: 'wx' });
+      assert.equal(await session.load(bad), false);
+      assert.match(session.getSnapshot().error ?? '', /input checksum mismatch/);
+      assert.strictEqual(session.getSnapshot().experiment, accepted);
+      // Rehashing wrong numerical evidence makes it valid JSON, not a valid digest.
+      const fields = structuredClone(record.fields); fields.cutSites.value = [2];
+      const forged = await createAnalysisRecord({ method: record.method, parameters: record.parameters,
+        seed: record.seed, references: record.references, fields,
+        inputs: record.inputs.map(({ sha256: _sha, ...input }) => input) });
+      const forgedPath = join(f.directory, 'valid-hashes-wrong-digest.json');
+      await writeFile(forgedPath, serializeAnalysisRecord(forged), { flag: 'wx' });
+      assert(await session.load(forgedPath));
+      assert.equal(session.getSnapshot().experiment!.verified, null);
+      assert.equal(await session.replayExperiment(), false);
+      assert.match(session.getSnapshot().error ?? '', /Recomputed restriction cuts or fragments differ/);
+      assert.equal(session.getSnapshot().experiment!.verified, null);
+      const noTable = join(f.directory, 'false-evidence.tsv');
+      assert.equal(await session.saveExperiment(noTable, 'tsv'), false); await absent(noTable);
+      const unsupported = await createAnalysisRecord({ method: { ...record.method, id: 'future-unsupported-method' },
+        parameters: record.parameters, seed: record.seed, references: record.references, fields: record.fields,
+        inputs: record.inputs.map(({ sha256: _sha, ...input }) => input) });
+      const unsupportedPath = join(f.directory, 'future-experiment.json');
+      await writeFile(unsupportedPath, serializeAnalysisRecord(unsupported), { flag: 'wx' });
+      assert(await session.load(unsupportedPath), 'unsupported methods remain inspectable without execution');
+      assert.equal(await session.replayExperiment(), false);
+      assert.match(session.getSnapshot().error ?? '', /Unsupported experiment method/);
+      assert.equal(session.getSnapshot().experiment!.verified, null);
+      assert.strictEqual(session.getSnapshot().document, workflow.document);
+      assert.strictEqual(session.getSnapshot().completedRun, workflow.completedRun);
+    } finally { session.cancel(); }
+  });
+
+  it('binds standalone replies to the exact original record and prevents cancelled work or exports from publishing late', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'phage-interactive-experiment-owner-'));
+    const first = await createRestrictionDigestRecord('GAATTCAA', { enzymes: ['EcoRI'], topology: 'circular' });
+    const second = await createRestrictionDigestRecord('CCAATTAA', { enzymes: ['EcoRI'], topology: 'linear' });
+    const firstFile = join(directory, 'first.json'), secondFile = join(directory, 'second.json');
+    await writeFile(firstFile, JSON.stringify(first) + '\n', { flag: 'wx' });
+    await writeFile(secondFile, serializeAnalysisRecord(second), { flag: 'wx' });
+    let change: 'hash' | 'inputs' | 'json' | null = null, hold = false, ready = false, deliver!: () => void;
+    const session = new TerminalResearchSession({ run: async (...args) => {
+      const response = await runTerminalResearchWorker(...args);
+      if (response.type !== 'experiment-replayed') return response;
+      if (change === 'hash') return { ...response, report: { ...response.report, inputRecordSha256: '0'.repeat(64) } };
+      if (change === 'inputs') return { ...response, report: { ...response.report, inputs: [...response.report.inputs].reverse() } };
+      if (change === 'json') return { ...response, exportText: serializeAnalysisRecord(second) };
+      if (hold) { ready = true; return new Promise(resolve => { deliver = () => resolve(response); }); }
+      return response;
+    } });
+    try {
+      assert(await session.load(firstFile)); assert(await session.replayExperiment());
+      const accepted = session.getSnapshot().experiment;
+      for (const altered of ['hash', 'inputs', 'json'] as const) {
+        change = altered;
+        assert.equal(await session.replayExperiment(), false);
+        assert.match(session.getSnapshot().error ?? '', /differs from the accepted record/);
+        assert.strictEqual(session.getSnapshot().experiment, accepted);
+      }
+      change = null; hold = true;
+      const pending = session.replayExperiment(); await waitFor(() => ready);
+      session.cancel(); assert.equal(await pending, false);
+      assert.strictEqual(session.getSnapshot().experiment, accepted);
+      assert(await session.load(secondFile));
+      const newlyAccepted = session.getSnapshot().experiment;
+      deliver(); await new Promise(resolve => setTimeout(resolve, 20));
+      assert.strictEqual(session.getSnapshot().experiment, newlyAccepted);
+      assert.equal(newlyAccepted!.record.resultId, second.resultId);
+      assert.equal(newlyAccepted!.verified, null);
+      hold = false; assert(await session.replayExperiment());
+      const verified = session.getSnapshot().experiment;
+      hold = true; ready = false;
+      const output = join(directory, 'cancelled-table.tsv'), saving = session.saveExperiment(output, 'tsv');
+      await waitFor(() => ready); session.cancel();
+      assert.equal(await saving, false); await absent(output);
+      deliver(); await new Promise(resolve => setTimeout(resolve, 20)); await absent(output);
+      assert.strictEqual(session.getSnapshot().experiment, verified);
+      assert.equal(session.getSnapshot().busy, null);
+      assert.equal(session.getSnapshot().error, null);
+    } finally { session.cancel(); }
+  });
+
   it('rejects circular repeat drafts against known-linear source snapshots while preserving valid assumptions', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'phage-repeat-topology-'));
     const sequence = 'GA' + 'N'.repeat(4) + 'ACGA' + 'N'.repeat(8) + 'AC';

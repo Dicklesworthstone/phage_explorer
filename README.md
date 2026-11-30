@@ -212,6 +212,15 @@ fold references show unavailable states. The command palette (`:` or Ctrl+P) als
 offers in-app local-file import/review/export and research workflow authoring;
 broader analysis and replay coverage remains tracked in the bridge plan.
 
+The **Research workflows: create, record and replay** workspace also opens a
+standalone experiment JSON exported by the browser or CLI. Press **O** to open
+it, inspect its source identities and result fields, and press **R** for an
+explicit numerical replay. **E** copies the original bytes; after verification,
+**J**, **W** and **B** export complete JSON, a supported TSV table or reconstructed
+product FASTA. Existing workflow drafts and results remain accessible. See the
+[standalone experiment guide](docs/TERMINAL_RESEARCH_REPLAY.md#inspect-a-standalone-experiment-in-the-terminal)
+for formats, verification states and cancellation.
+
 Choose **Inspect CDS: DNA, protein and exports** in that palette to inspect the
 current genome's annotated coding sequences. Left/Right chooses a CDS; Tab moves
 through its summary, complete paged DNA/protein, original qualifiers and source
