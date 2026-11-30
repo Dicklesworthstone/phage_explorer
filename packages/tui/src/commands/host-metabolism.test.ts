@@ -222,11 +222,11 @@ describe('annotation-backed host scenarios across terminal and browser producers
     expect(hostExperimentFailures(replay.record)).toEqual([]);
     const browser = await executeHostMetabolismRequest({ kind: 'annotation-scenario', input,
       annotations: { format: 'phage-explorer-host-annotations', version: 1, genbank, source: annotationSource }, options: parameters });
-    expect(browser.record!.resultId).toBe(executed.resultId);
+    assert.equal(browser.record!.resultId, executed.resultId);
     const reopened = await runHostMetabolismJob({ operation: 'replay', input: executed.content });
     expect(reopened.verified).toBe(true); expect(reopened.resultId).toBe(executed.resultId);
     const browserReplay = await executeHostMetabolismRequest({ kind: 'import', content: executed.content });
-    expect(browserReplay.annotation?.input.genbank).toEqual(genbank); expect(browserReplay.record!.resultId).toBe(executed.resultId);
+    expect(browserReplay.annotation?.input.genbank).toEqual(genbank); assert.equal(browserReplay.record!.resultId, executed.resultId);
   });
   it('preserves non-optimal annotation solver statuses and refuses forged or incomplete jobs', async () => {
     const input = host(), common = { input: JSON.stringify(input), genbank, annotationSource: JSON.stringify(annotationSource) };

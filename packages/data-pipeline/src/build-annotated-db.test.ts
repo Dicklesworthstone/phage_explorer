@@ -12,6 +12,7 @@ import { buildWebDatabase, checkWebDatabase } from '../../../scripts/build-web-d
 
 const MODEL = 'facebook/esm2_t6_8M_UR50D', REVISION = 'b'.repeat(40), RELEASE = '99.0';
 const POOLING = 'attention-mean-including-special-tokens-l2';
+type SnapshotBytes = Buffer<ArrayBuffer>;
 const canonical = (value: unknown): string => JSON.stringify(value, (_key, item: unknown) =>
   item && typeof item === 'object' && !Array.isArray(item)
     ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) : item);
@@ -104,11 +105,11 @@ async function fixture(existing = true) {
     oldManifest = await buildWebDatabase({ source: output, outputDirectory: webOutput, immutable: true });
   }
   const targets = [output, join(webOutput, 'phage.db'), join(webOutput, 'phage.db.gz'), join(webOutput, 'phage.db.manifest.json')];
-  const before = new Map<string, Buffer | null>();
+  const before = new Map<string, SnapshotBytes | null>();
   for (const target of targets) before.set(target, existsSync(target) ? await readFile(target) : null);
   return { directory, targets, before, oldManifest, options: { output, webOutput, esmRevision: REVISION, pfamRelease: RELEASE } };
 }
-async function expectUnchanged(before: Map<string, Buffer | null>): Promise<void> {
+async function expectUnchanged(before: Map<string, SnapshotBytes | null>): Promise<void> {
   for (const [target, bytes] of before) {
     if (bytes === null) expect(existsSync(target)).toBe(false);
     else expect(await readFile(target)).toEqual(bytes);
@@ -196,7 +197,7 @@ describe('complete annotated catalog publication', () => {
 
   test('refuses a destination changed during annotation without overwriting the other writer', async () => {
     const work = await fixture();
-    let other: Buffer | undefined;
+    let other: SnapshotBytes | undefined;
     await expect(buildAnnotatedDatabase(work.options, { runStage: async stage => {
       await fixtureStage(stage);
       if (stage.name === 'atlas') {

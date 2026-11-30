@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { parsePublicPhageCatalog, PUBLIC_CATALOG_LIMITS, type PhageCatalogEntry } from './phage-catalog';
+import { parsePublicPhageCatalog, PUBLIC_CATALOG_LIMITS, type PhageCatalogEntry, type PublicPhageCatalog } from './phage-catalog';
 import { buildDatabase, readPublicPhageCatalog } from './build-db';
 import { parseGenBank } from './ncbi-fetcher';
 
@@ -14,7 +14,7 @@ const entry = (number = 1): PhageCatalogEntry => ({
   host: 'Unknown fixture host', morphology: 'unknown', lifecycle: 'unknown',
   genomeType: 'dsDNA', baltimoreGroup: 'I', description: 'Synthetic catalog plumbing fixture, not biological reference evidence.',
 });
-const definition = (entries = [entry()]) => ({
+const definition = (entries = [entry()]): PublicPhageCatalog => ({
   format: 'phage-explorer-public-catalog', version: 1, name: 'Independent public catalog fixture', entries,
 });
 const hash = (value: string | Uint8Array) => createHash('sha256').update(value).digest('hex');

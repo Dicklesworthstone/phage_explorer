@@ -23,6 +23,8 @@ declare global {
       terminatedWorkers: number;
       navigation: () => { scrollPosition: number; zoomScale: number | null; viewMode: string; readingFrame: number };
       setNavigation: (value: { scrollPosition: number; zoomScale: number; viewMode: 'dna' | 'aa' | 'dual'; readingFrame: 0 | 1 | 2 | -1 | -2 | -3 }) => void;
+      nextTab: () => void;
+      previousTab: () => void;
     };
   }
 }

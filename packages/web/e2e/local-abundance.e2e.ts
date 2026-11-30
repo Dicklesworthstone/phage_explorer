@@ -21,7 +21,7 @@ test('local abundance import, metadata, computation, export and verified replay 
     server: { host: '127.0.0.1', port: 0, open: false },
     plugins: [{
       name: 'local-abundance-fixture',
-      resolveId(id) { if (id === '/src/local-abundance-fixture.tsx') return fixtureId; },
+      resolveId(id) { if (id === '/src/local-abundance-fixture.tsx' || id === fixtureId) return fixtureId; },
       load(id) {
         if (id !== fixtureId) return;
         return `
@@ -179,7 +179,7 @@ test('local abundance import, metadata, computation, export and verified replay 
       .setInputFiles({ name: 'blocks.csv', mimeType: 'text/csv',
         buffer: Buffer.from('sampleId,batch,partial\nS5,fixed,\nS3,late,\nS1,early,only-one\nS4,late,\nS2,early,') });
     await expect(overlay).toContainText('5 sample metadata records.');
-    const blockControl = overlay.getByLabel('Permutation blocks (sample metadata)', { exact: true });
+    const blockControl = overlay.getByRole('combobox', { name: 'Permutation blocks (sample metadata)', exact: true });
     await blockControl.selectOption('batch');
     await overlay.getByLabel('Maximum BH-adjusted p-value', { exact: true }).fill('1');
     await overlay.getByRole('button', { name: 'Run abundance analysis', exact: true }).click();
@@ -216,7 +216,7 @@ test('local abundance import, metadata, computation, export and verified replay 
     await load(incompleteContent, 'incomplete-saved.json');
     await expect(overlay.getByTestId('abundance-result')).toHaveAttribute('data-result-id', incompleteRecord.resultId);
     // A false unit declaration is rejected without replacing the accepted result.
-    await overlay.getByLabel('Input units (values unchanged)', { exact: true }).selectOption('relative-abundance');
+    await overlay.getByRole('combobox', { name: 'Input units (values unchanged)', exact: true }).selectOption('relative-abundance');
     await overlay.getByRole('button', { name: 'Apply source details', exact: true }).click();
     await expect(overlay.getByRole('alert')).toContainText('relative abundance');
     await expect(overlay.getByTestId('abundance-result')).toHaveAttribute('data-result-id', incompleteRecord.resultId);
@@ -236,7 +236,7 @@ test('local abundance import, metadata, computation, export and verified replay 
     await load(csv.replace('PRIVATE_A', unsafeLabel), 'escaped.csv');
     await expect(overlay.getByTestId('abundance-dataset-name')).toHaveText('escaped.csv');
     await overlay.getByRole('button', { name: 'Run abundance analysis', exact: true }).click();
-    await expect(overlay.getByLabel('Inspect taxon', { exact: true })).toHaveValue(unsafeLabel);
+    await expect(overlay.getByRole('combobox', { name: 'Inspect taxon', exact: true })).toHaveValue(unsafeLabel);
     await expect(overlay.locator('img')).toHaveCount(0);
     await overlay.getByRole('button', { name: 'Load synthetic example', exact: true }).click();
     await expect(overlay.getByTestId('abundance-source')).toContainText('SYNTHETIC EXAMPLE');

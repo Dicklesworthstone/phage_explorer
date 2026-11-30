@@ -60,7 +60,7 @@ const test = base.extend<{ workflowFixture: void }>({
       server: { host: '127.0.0.1', port: 0, open: false },
       plugins: [{
         name: 'research-sequence-workflow-fixture',
-        resolveId(id) { if (id === '/src/research-sequence-workflow-fixture.tsx') return fixtureId; },
+        resolveId(id) { if (id === '/src/research-sequence-workflow-fixture.tsx' || id === fixtureId) return fixtureId; },
         load(id) {
           if (id !== fixtureId) return;
           return `
@@ -146,14 +146,14 @@ async function captureMixed(page: Page) {
   await page.getByRole('button', { name: 'Run and record dot plot', exact: true }).click();
   await recorded(page, 1);
   const selfId = await page.getByTestId('workflow-result').getAttribute('data-result-id');
-  await page.getByLabel('Workflow digest topology', { exact: true }).selectOption('circular');
+  await page.getByRole('combobox', { name: 'Workflow digest topology', exact: true }).selectOption('circular');
   await page.getByRole('button', { name: 'Run and record restriction digest', exact: true }).click();
   await recorded(page, 2);
   await expect(page.getByRole('region', { name: 'Recorded restriction-digest results' })).toContainText('1 distinct cut boundaries; 1 fragments; 8 bp');
   const fragment = page.getByRole('table', { name: 'Recorded restriction fragments' }).locator('tbody tr').first();
   await expect(fragment.locator('td')).toHaveText(['1', '1', '8', 'Yes']);
   const column = await page.evaluate(() => (window as unknown as WorkflowFixture).workflowIds[1]);
-  await page.getByLabel('Workflow dot-plot comparison', { exact: true }).selectOption(column);
+  await page.getByRole('combobox', { name: 'Workflow dot-plot comparison', exact: true }).selectOption(column);
   await page.getByRole('button', { name: 'Run and record dot plot', exact: true }).click();
   await recorded(page, 3);
   const pairId = await page.getByTestId('workflow-result').getAttribute('data-result-id');
@@ -572,7 +572,7 @@ test('inspects and saves loaded claims separately from verified runs, then reope
   await expect(page.getByTestId('workflow-results-status')).toContainText('Every command completed');
   const original = await download(page, 'Export complete workflow results JSON');
   const resultsLibrary = page.getByLabel('Saved complete workflow results', { exact: true });
-  await page.getByLabel('Complete results snapshot source', { exact: true }).selectOption('verified');
+  await page.getByRole('combobox', { name: 'Complete results snapshot source', exact: true }).selectOption('verified');
   await resultsLibrary.locator('summary').click();
   await resultsLibrary.getByLabel('Snapshot name', { exact: true }).fill('Verified reference output');
   await resultsLibrary.getByRole('button', { name: 'Save snapshot locally', exact: true }).click();
@@ -595,9 +595,9 @@ test('inspects and saves loaded claims separately from verified runs, then reope
   await expect(page.getByTestId('workflow-results-review')).toContainText('numerical results not recomputed');
   await expect(page.getByTestId('workflow-loaded-analysis')).toHaveCount(0);
   await expect(page.getByTestId('workflow-status')).toContainText('0/3 replay commands complete');
-  await page.getByLabel('Inspect loaded workflow execution', { exact: true }).selectOption('4');
+  await page.getByRole('combobox', { name: 'Inspect loaded workflow execution', exact: true }).selectOption('4');
   await expect(page.getByTestId('workflow-loaded-results')).toContainText('Loaded execution 4, repetition 2, step 1');
-  await page.getByLabel('Inspect loaded analysis field', { exact: true }).selectOption('direct');
+  await page.getByRole('combobox', { name: 'Inspect loaded analysis field', exact: true }).selectOption('direct');
   await expect(page.getByTestId('workflow-loaded-field')).toContainText('0.125');
   expect(await parseAnalysisRecord(await download(page, 'Export loaded execution analysis JSON'))).toEqual(workflowAnalysisAt(forged, 4));
   expect(await download(page, 'Export loaded original results JSON')).toBe(loaded);
@@ -609,7 +609,7 @@ test('inspects and saves loaded claims separately from verified runs, then reope
   expect(await download(page, 'Export complete workflow results JSON')).toBe(original);
 
   await resultsLibrary.getByLabel('Snapshot name', { exact: true }).fill('Loaded original claims');
-  await expect(page.getByLabel('Complete results snapshot source', { exact: true })).toHaveValue('loaded');
+  await expect(page.getByRole('combobox', { name: 'Complete results snapshot source', exact: true })).toHaveValue('loaded');
   await resultsLibrary.getByRole('button', { name: 'Save snapshot locally', exact: true }).click();
   await expect(resultsLibrary.getByRole('status')).toContainText('Saved an immutable local snapshot');
   const loadedSnapshotId = await resultsLibrary.getByLabel('Saved snapshot', { exact: true }).inputValue();
@@ -641,7 +641,7 @@ test('inspects and saves loaded claims separately from verified runs, then reope
     await expect(page.getByTestId('workflow-complete-results')).toHaveCount(0);
     await expect(page.getByTestId('workflow-result')).toHaveCount(0);
     await expect(page.getByTestId('workflow-status')).toContainText('0/3 replay commands complete');
-    await page.getByLabel('Inspect loaded workflow execution', { exact: true }).selectOption('1');
+    await page.getByRole('combobox', { name: 'Inspect loaded workflow execution', exact: true }).selectOption('1');
     const record = await parseAnalysisRecord(await download(page, 'Export loaded execution analysis JSON'));
     expect((record.fields.direct.value as number[])[0]).toBe(value);
     expect(await download(page, 'Export loaded original results JSON')).toBe(exact);
@@ -662,7 +662,7 @@ test('inspects navigation-only loaded archives without fabricating an analysis o
     name: 'navigation-results.json', mimeType: 'application/json', buffer: Buffer.from(content),
   });
   await expect(page.getByTestId('workflow-results-review')).toContainText('0 distinct analyses and 2 repetitions');
-  await page.getByLabel('Inspect loaded workflow execution', { exact: true }).selectOption('2');
+  await page.getByRole('combobox', { name: 'Inspect loaded workflow execution', exact: true }).selectOption('2');
   await expect(page.getByTestId('workflow-loaded-navigation')).toContainText('has no analysis to display or export');
   await expect(page.getByTestId('workflow-loaded-analysis')).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Export loaded execution analysis JSON', exact: true })).toHaveCount(0);

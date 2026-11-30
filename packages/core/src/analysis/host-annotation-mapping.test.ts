@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { analyzeHostAnnotationScenario, createHostAnnotationRecord, mapHostAnnotations, replayHostAnnotationRecord,
   resolveHostAnnotationOptions, validateHostAnnotationInput, type HostAnnotationInput } from './host-annotation-mapping';
-import { serializeAnalysisRecord } from '../analysis-result';
+import { analysisJson, serializeAnalysisRecord } from '../analysis-result';
 import type { HostModelInput } from './host-metabolism';
 
 // Independent conservation: EX = R = BIO, so R's explicit upper bound controls the optimum.
@@ -209,7 +209,7 @@ describe('annotation-backed conditional scenario and replay', () => {
     expect(result.flux.options.changes[0].evidence.gene).toEqual({ accession: 'VIRUS.1', locusTag: 'v1' });
     expect(result.flux.options.changes[0].evidence.description).toContain('assumed capacity:');
     const record = await createHostAnnotationRecord(input, annotations, result), content = serializeAnalysisRecord(record);
-    expect(record.inputs[1].data).toEqual(annotations); expect(record.method.id).toBe('host-annotation-flux');
+    expect(record.inputs[1].data).toEqual(analysisJson(annotations)); expect(record.method.id).toBe('host-annotation-flux');
     const replay = await replayHostAnnotationRecord(content);
     expect(replay.record.resultId).toBe(record.resultId); expect(replay.result).toEqual(result); expect(replay.annotations.genbank.text).toBe(annotations.genbank.text);
   });

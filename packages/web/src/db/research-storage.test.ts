@@ -725,7 +725,7 @@ describe('portable saved research collections', () => {
         coordinateSystem: 'cds-transcript', sourceLength: 30, start: 3, end: 12, strand: '+', gene: 'Synthetic joined CDS' },
         options: { windowSize: 9, stepSize: 3, minLoopSize: 3, allowWobble: true, frame: 0, includeSynonymousStress: true } },
     ];
-    const results = await Promise.all(requests.map(executeRNAStructureRequest));
+    const results = await Promise.all(requests.map(request => executeRNAStructureRequest(request)));
     const protein = await executeProteinEvidenceRequest({ kind: 'analyze-alignment',
       input: parseProteinAlignmentFasta('>a\nAC\n>b\nAG\n', 'Separate protein source',
         { kind: 'demo', description: 'Synthetic two-row protein alignment', reference: null }), options: { proteinId: 'a' } });
