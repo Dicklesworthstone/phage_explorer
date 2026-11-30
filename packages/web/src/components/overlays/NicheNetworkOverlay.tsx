@@ -14,8 +14,8 @@ import type { AbundanceRequest } from '../../workers/abundance-runtime';
 import { SavedResearchPanel } from './SavedResearchPanel';
 import { replaySavedResearch } from '../../db/research-storage';
 
-type NumericOption = Exclude<keyof AbundanceOptions, 'includeNegative'>;
-type Draft = Record<NumericOption, string> & { includeNegative: boolean };
+type NumericOption = Exclude<keyof AbundanceOptions, 'includeNegative' | 'permutationBlock'>;
+type Draft = Record<NumericOption, string> & { includeNegative: boolean; permutationBlock: string };
 const CONTROLS: Array<{ id: NumericOption; label: string; min: number; max: number; step: number | 'any' }> = [
   { id: 'pseudocount', label: 'Pseudocount (input units)', min: 0, max: 1e12, step: 'any' },
   { id: 'numNiches', label: 'NMF factors', min: 1, max: 8, step: 1 },
@@ -25,9 +25,10 @@ const CONTROLS: Array<{ id: NumericOption; label: string; min: number; max: numb
   { id: 'seed', label: 'Abundance analysis seed', min: 0, max: 0xffffffff, step: 1 },
 ];
 const toDraft = (options: AbundanceOptions): Draft => ({ ...Object.fromEntries(CONTROLS.map(({ id }) => [id, String(options[id])])),
-  includeNegative: options.includeNegative }) as Draft;
+  includeNegative: options.includeNegative, permutationBlock: options.permutationBlock ?? '' }) as Draft;
 const fromDraft = (draft: Draft): AbundanceOptions => ({ ...Object.fromEntries(CONTROLS.map(({ id }) =>
-  [id, draft[id].trim() === '' ? NaN : Number(draft[id])])), includeNegative: draft.includeNegative }) as AbundanceOptions;
+  [id, draft[id].trim() === '' ? NaN : Number(draft[id])])), includeNegative: draft.includeNegative,
+  ...(draft.permutationBlock ? { permutationBlock: draft.permutationBlock } : {}) }) as AbundanceOptions;
 
 interface SourceDraft {
   description: string; reference: string; study: string; version: string; license: string;
@@ -100,10 +101,13 @@ export function NicheNetworkOverlay(): React.ReactElement | null {
   const currentPage = Math.min(page, pageCount - 1);
   const profile = analysis?.profiles.find(item => item.taxon === taxon);
   const missingness = accepted ? describeAbundanceMissingness(accepted.dataset) : null;
+  const blockFields = [...new Set(accepted?.dataset.metadata.flatMap(row => Object.keys(row).filter(key => key !== 'sampleId')) ?? [])].sort();
+  const permutationDesign = analysis?.diagnostics.permutationDesign;
   const fieldStyle: React.CSSProperties = { display: 'flex', flexDirection: 'column', gap: '.3rem' };
   const inputStyle: React.CSSProperties = { padding: '.5rem', minHeight: 44, width: '100%', color: colors.text,
     background: colors.background, border: `1px solid ${colors.borderLight}`, borderRadius: 4 };
-  const draftChanged = draft && accepted && (CONTROLS.some(({ id }) => Number(draft[id]) !== accepted.options[id]) || draft.includeNegative !== accepted.options.includeNegative);
+  const draftChanged = draft && accepted && (CONTROLS.some(({ id }) => Number(draft[id]) !== accepted.options[id]) ||
+    draft.includeNegative !== accepted.options.includeNegative || draft.permutationBlock !== (accepted.options.permutationBlock ?? ''));
   const sourceChanged = sourceDraft && accepted && JSON.stringify(sourceDraft) !== JSON.stringify(toSourceDraft(accepted.dataset));
   const loadFile = (file: File | undefined, metadata: boolean) => {
     if (!file) return;
@@ -239,6 +243,19 @@ export function NicheNetworkOverlay(): React.ReactElement | null {
                   style={inputStyle} onChange={event => setDraft({ ...draft, [control.id]: event.target.value })} />
               </label>)}
             </div>
+            <label style={fieldStyle}>Permutation blocks (sample metadata)
+              <select value={draft.permutationBlock} style={inputStyle}
+                onChange={event => setDraft({ ...draft, permutationBlock: event.target.value })}>
+                <option value="">All retained samples (unrestricted)</option>
+                {draft.permutationBlock && !blockFields.includes(draft.permutationBlock) &&
+                  <option value={draft.permutationBlock}>{draft.permutationBlock} (missing from current metadata)</option>}
+                {blockFields.map(field => <option key={field} value={field}>{field}</option>)}
+              </select>
+            </label>
+            <p>{draft.permutationBlock
+              ? 'Pairings stay within each value of the selected field. Every retained sample needs a block value; singleton blocks stay fixed. This explicitly assumes exchangeable pairings within those blocks.'
+              : 'Unrestricted pairings assume all retained samples are exchangeable. Attach sample metadata to declare a within-block design.'}
+              {' '}The statistic remains global Pearson correlation. Blocks do not adjust covariates or model time order; choosing a field does not establish validity for repeated measures or longitudinal studies.</p>
             <label><input type="checkbox" checked={draft.includeNegative}
               onChange={event => setDraft({ ...draft, includeNegative: event.target.checked })} /> Include negative associations</label>
             <p>Seed controls the permutation draws and NMF initialization, not the input measurements.
@@ -260,6 +277,19 @@ export function NicheNetworkOverlay(): React.ReactElement | null {
           Taxa excluded after selecting complete samples: {analysis.diagnostics.excludedTaxa.join(', ') || 'none'}.
           Samples excluded for missing or empty data: {analysis.diagnostics.excludedSamples.join(', ') || 'none'}.
           Undefined constant CLR trajectories: {analysis.diagnostics.constantTaxa.join(', ') || 'none'}.</p>
+        {permutationDesign && <section aria-label="Permutation exchangeability blocks" data-testid="abundance-permutation-blocks">
+          <h4>Within-block pairing design: {permutationDesign.metadataField}</h4>
+          <p>{permutationDesign.blocks.length} declared blocks; {permutationDesign.movableSamples} samples can move;
+            {' '}{permutationDesign.fixedSamples.length} singleton samples stay fixed.
+            {' '}{permutationDesign.permutationsPossible} possible index pairings, including identity.
+            Tied measurements can give identical statistics.</p>
+          <div style={{ overflowX: 'auto' }}><table aria-label="Retained sample permutation blocks" style={{ width: '100%' }}>
+            <thead><tr><th>Block value</th><th>Value type</th><th>Retained samples</th></tr></thead>
+            <tbody>{permutationDesign.blocks.map((block, index) => <tr key={index}>
+              <td>{String(block.value)}</td><td>{typeof block.value}</td><td>{block.samples.join(', ')}</td>
+            </tr>)}</tbody>
+          </table></div>
+        </section>}
         <AssociationNetwork analysis={analysis} />
         <label><input type="checkbox" checked={showAllPairs} onChange={event => setShowAllPairs(event.target.checked)} /> Show all tested pairs, including filtered associations</label>
         <div style={{ overflowX: 'auto' }}><table aria-label="Abundance association statistics" style={{ width: '100%' }}>

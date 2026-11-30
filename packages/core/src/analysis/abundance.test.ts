@@ -300,6 +300,152 @@ describe('independently derived CLR and association controls', () => {
   });
 });
 
+// Independent log-coordinate controls: each submitted sample has CLR x,x,-2x.
+function blockedFixture(x = [-2, -1, 1, 2]): AbundanceDataset {
+  return dataset([x.map(Math.exp), x.map(Math.exp), x.map(value => Math.exp(-2 * value))],
+    x.map((_, index) => ({ sampleId: 'S' + index, batch: index < x.length / 2 ? 'early' : 'late' })));
+}
+describe('explicit within-block abundance pairing designs', () => {
+  it('matches the four literal allowed pairings and a hand-derived restricted null', () => {
+    const input = blockedFixture(), x = [-2, -1, 1, 2];
+    const literalOrders = [[0, 1, 2, 3], [1, 0, 2, 3], [0, 1, 3, 2], [1, 0, 3, 2]];
+    // Mean(x)=0, sum(x*x)=10. Exactly one allowed pairing reaches |r|=1.
+    assert.deepEqual(literalOrders.map(order => x.reduce((sum, value, i) => sum + value * x[order[i]], 0) / 10), [1, .9, .9, .8]);
+    const result = analyzeAbundanceDataset(input, { pseudocount: 0, numNiches: 1, permutationBlock: 'batch', qvalueThreshold: 1 });
+    assert.equal(result.diagnostics.permutationMode, 'exact');
+    assert.equal(result.diagnostics.permutationsUsed, 4);
+    assert.deepEqual(result.diagnostics.permutationDesign, {
+      kind: 'within-blocks', metadataField: 'batch',
+      blocks: [{ value: 'early', samples: ['S0', 'S1'] }, { value: 'late', samples: ['S2', 'S3'] }],
+      movableSamples: 4, fixedSamples: [], permutationsPossible: '4',
+    });
+    assert.equal(result.associations.length, 3);
+    for (const pair of result.associations) { close(Math.abs(pair.correlation), 1); close(pair.pvalue, 1 / 4); close(pair.qvalue, 1 / 4); }
+    const unrestricted = analyzeAbundanceDataset(input, { pseudocount: 0, numNiches: 1 });
+    // Of all 4! pairings, identity and full reversal reach |r|=1.
+    assert.equal(unrestricted.diagnostics.permutationsUsed, 24);
+    for (const pair of unrestricted.associations) close(pair.pvalue, 1 / 12);
+    assert.deepEqual(result.nmfResult, unrestricted.nmfResult);
+  });
+  it('does not mistake an association explained entirely by the fixed blocks for within-block evidence', () => {
+    const input = blockedFixture([-1, -1, 1, 1]);
+    const blocked = analyzeAbundanceDataset(input, { pseudocount: 0, numNiches: 1, permutationBlock: 'batch' });
+    // Every one of the four restricted pairings leaves both trajectories unchanged.
+    for (const pair of blocked.associations) { close(Math.abs(pair.correlation), 1); assert.equal(pair.pvalue, 1); assert.equal(pair.qvalue, 1); }
+    const unrestricted = analyzeAbundanceDataset(input, { pseudocount: 0, numNiches: 1 });
+    // Eight unrestricted index pairings keep or reverse the two tied value groups.
+    for (const pair of unrestricted.associations) close(pair.pvalue, 8 / 24);
+    assert.match(blocked.diagnostics.warnings.join(' '), /not a partial correlation/);
+    assert.match(blocked.diagnostics.warnings.join(' '), /does not generally validate longitudinal/);
+  });
+  it('keeps singleton samples fixed and distinguishes numeric from text block labels by sample ID', () => {
+    const input = exactFixture();
+    input.metadata = [{ sampleId: 'S4', batch: 'fixed' }, { sampleId: 'S2', batch: '1' },
+      { sampleId: 'S0', batch: 1 }, { sampleId: 'S3', batch: '1' }, { sampleId: 'S1', batch: 1 }];
+    const result = analyzeAbundanceDataset(input, { pseudocount: 0, numNiches: 1, permutationBlock: 'batch' });
+    assert.deepEqual(result.diagnostics.permutationDesign, { kind: 'within-blocks', metadataField: 'batch',
+      blocks: [{ value: 1, samples: ['S0', 'S1'] }, { value: '1', samples: ['S2', 'S3'] }, { value: 'fixed', samples: ['S4'] }],
+      movableSamples: 4, fixedSamples: ['S4'], permutationsPossible: '4' });
+    for (const pair of result.associations) close(pair.pvalue, 1 / 4);
+    input.metadata.reverse();
+    assert.deepEqual(analyzeAbundanceDataset(input, result.options).associations, result.associations);
+  });
+  it('forms blocks only after complete-sample and empty-sample filtering', () => {
+    const base = blockedFixture();
+    const input: AbundanceDataset = { ...base, version: 2, table: {
+      taxa: base.table.taxa, samples: [...base.table.samples, 'UNOBSERVED', 'EMPTY'],
+      counts: base.table.counts.map((row, index) => [...row, index === 0 ? null : 1, 0]),
+    } };
+    const result = analyzeAbundanceDataset(input, { pseudocount: 0, numNiches: 1, permutationBlock: 'batch' });
+    assert.deepEqual(result.samples, base.table.samples);
+    assert.deepEqual(result.diagnostics.excludedSamples, ['UNOBSERVED', 'EMPTY']);
+    assert.equal(result.diagnostics.permutationDesign!.permutationsPossible, '4');
+    assert.equal(result.diagnostics.missingness!.missingCells, 1);
+    // Excluded samples need no invented block labels. A retained sample does.
+    input.metadata = input.metadata.filter(row => row.sampleId !== 'S2');
+    assert.throws(() => analyzeAbundanceDataset(input, result.options), /missing for retained samples: S2/);
+  });
+  it('rejects unspecified, incomplete and immovable blocks instead of falling back to unrestricted pairing', () => {
+    const input = blockedFixture();
+    for (const permutationBlock of ['', '  ', 12, false, {}, 'bad\nfield']) {
+      assert.throws(() => resolveAbundanceOptions(input, { permutationBlock } as never), /Permutation block metadata field/);
+    }
+    assert.throws(() => analyzeAbundanceDataset(input, { permutationBlock: 'absent' }), /missing for retained samples: S0, S1, S2, S3/);
+    input.metadata[0] = { sampleId: 'S0' };
+    assert.throws(() => analyzeAbundanceDataset(input, { permutationBlock: 'batch' }), /missing for retained samples: S0/);
+    input.metadata = input.table.samples.map(sampleId => ({ sampleId, batch: sampleId }));
+    assert.throws(() => analyzeAbundanceDataset(input, { permutationBlock: 'batch' }), /every sample is fixed/);
+  });
+  it('makes a single declared block numerically identical to unrestricted exact and Monte Carlo pairings', () => {
+    for (const x of [[-2, -1, 1, 2], [-3, -2, -1, 1, 2, 3]]) {
+      const input = blockedFixture(x); input.metadata.forEach(row => { row.batch = 'all'; });
+      const parameters = { pseudocount: 0, numNiches: 1, seed: 17, permutations: x.length === 4 ? 199 : 19 };
+      const unrestricted = analyzeAbundanceDataset(input, parameters);
+      const blocked = analyzeAbundanceDataset(input, { ...parameters, permutationBlock: 'batch' });
+      assert.deepEqual(blocked.associations, unrestricted.associations);
+      assert.deepEqual(blocked.nmfResult, unrestricted.nmfResult);
+      assert.equal(blocked.diagnostics.permutationMode, unrestricted.diagnostics.permutationMode);
+      assert.equal(blocked.diagnostics.permutationsUsed, unrestricted.diagnostics.permutationsUsed);
+    }
+  });
+  it('reproduces restricted Monte Carlo sampling with the nonzero correction and independent NMF stream', () => {
+    const input = blockedFixture([-3, -2, -1, 1, 2, 3]);
+    const parameters = { pseudocount: 0, numNiches: 1, seed: 0, permutations: 19, permutationBlock: 'batch' };
+    const first = analyzeAbundanceDataset(input, parameters);
+    assert.equal(first.diagnostics.permutationMode, 'monte-carlo');
+    assert.equal(first.diagnostics.permutationsUsed, 19);
+    assert.equal(first.diagnostics.permutationDesign!.permutationsPossible, '36');
+    assert.deepEqual(analyzeAbundanceDataset(input, parameters), first);
+    for (const pair of first.associations) {
+      assert.ok(pair.pvalue >= 1 / 20);
+      close(pair.pvalue * 20, Math.round(pair.pvalue * 20));
+    }
+    const exact = analyzeAbundanceDataset(input, { ...parameters, permutations: 99 });
+    assert.equal(exact.diagnostics.permutationMode, 'exact');
+    assert.equal(exact.diagnostics.permutationsUsed, 36);
+    for (const pair of exact.associations) close(pair.pvalue, 1 / 36);
+    assert.deepEqual(first.nmfResult, exact.nmfResult);
+  });
+  it('preserves unrestricted v1/v2 shape and identity when an explicit block selection is cleared', async () => {
+    for (const version of [1, 2] as const) {
+      const input = { ...blockedFixture(), version };
+      const plain = analyzeAbundanceDataset(input, { pseudocount: 0, numNiches: 1 });
+      const cleared = analyzeAbundanceDataset(input, { ...plain.options, permutationBlock: null });
+      assert.deepEqual(cleared, plain);
+      assert.equal(Object.hasOwn(cleared.options, 'permutationBlock'), false);
+      assert.equal(Object.hasOwn(cleared.diagnostics, 'permutationDesign'), false);
+      const before = await createAbundanceAnalysisRecord(input, plain), after = await createAbundanceAnalysisRecord(input, cleared);
+      assert.equal(before.method.version, String(version));
+      assert.equal(before.references.length, 4);
+      assert.equal(serializeAnalysisRecord(after), serializeAnalysisRecord(before));
+      assert.equal((await replayAbundanceAnalysis(serializeAnalysisRecord(before))).record.resultId, before.resultId);
+    }
+  });
+  it('binds declared block membership and method v3 to replay for both dataset schemas', async () => {
+    for (const version of [1, 2] as const) {
+      const input = { ...blockedFixture(), version };
+      const result = analyzeAbundanceDataset(input, { pseudocount: 0, numNiches: 1, permutationBlock: 'batch' });
+      const record = await createAbundanceAnalysisRecord(input, result), content = serializeAnalysisRecord(record);
+      assert.equal(record.method.version, '3');
+      assert.equal(record.parameters.permutationBlock, 'batch');
+      assert.equal(record.references.length, 6);
+      const replay = await replayAbundanceAnalysis(content);
+      assert.deepEqual(replay.result, result);
+      assert.equal(replay.record.resultId, record.resultId);
+      await assert.rejects(replayAbundanceAnalysis(await resign(content, saved => {
+        const value = saved.fields.coverage.value as { diagnostics: { permutationDesign: { permutationsPossible: string } } };
+        value.diagnostics.permutationDesign.permutationsPossible = '24';
+      })), /Recomputed abundance result differs/);
+      await assert.rejects(replayAbundanceAnalysis(await resign(content, saved => {
+        delete saved.parameters.permutationBlock;
+      })), /versions are incompatible/);
+      await assert.rejects(replayAbundanceAnalysis(await resign(content, saved => {
+        (saved.inputs[0].data as unknown as AbundanceDataset).metadata[0].batch = 'late';
+      })), /Recomputed abundance result differs/);
+    }
+  });
+});
+
 async function resign(content: string, change: (record: AnalysisRecord) => void): Promise<string> {
   const record = await parseAnalysisRecord(content); change(record);
   return serializeAnalysisRecord(await createAnalysisRecord({ ...record, inputs: record.inputs.map(({ sha256: _hash, ...input }) => input) }));

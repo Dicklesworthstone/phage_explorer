@@ -93,6 +93,33 @@ describe('interactive terminal abundance workspace', () => {
     assert.deepEqual(coverage.diagnostics.missingness.incompleteSamples, ['UNKNOWN']);
     workspace.deactivate();
   });
+  it('accepts method v3, preserves results after invalid block edits and clears back to the original unrestricted identity', async () => {
+    let saved = '';
+    const workspace = new AbundanceWorkspace(localExecutor, async path => path === 'saved.json' ? saved :
+      path === 'blocks.csv' ? 'sampleId,batch\nS3,fixed\nS1,paired\nS2,paired' : text);
+    await workspace.load('private.csv'); await workspace.attachMetadata('blocks.csv');
+    workspace.setParameters(JSON.stringify(options)); await workspace.analyze();
+    const unrestricted = workspace.getSnapshot().accepted!.record!;
+    workspace.setParameters('{"permutationBlock":"batch"}'); await workspace.analyze();
+    const blocked = workspace.getSnapshot().accepted!;
+    assert.equal(workspace.getSnapshot().error, null);
+    assert.equal(blocked.record!.method.version, '3');
+    assert.equal((blocked.record!.fields.associations.value as Array<Record<string, number>>)[0].pvalue, 1 / 2);
+    saved = serializeAnalysisRecord(blocked.record!);
+    workspace.setParameters('{"permutationBlock":"unavailable"}'); await workspace.analyze();
+    assert.match(workspace.getSnapshot().error!, /missing for retained samples/);
+    assert.strictEqual(workspace.getSnapshot().accepted, blocked);
+    await workspace.load('saved.json');
+    assert.equal(workspace.getSnapshot().error, null);
+    assert.equal(workspace.getSnapshot().accepted!.record!.resultId, blocked.record!.resultId);
+    assert.equal(workspace.getSnapshot().options!.permutationBlock, 'batch');
+    assert.match(workspace.getSnapshot().notice!, /Verified replay/);
+    workspace.setParameters('{"permutationBlock":null}'); await workspace.analyze();
+    assert.equal(workspace.getSnapshot().error, null);
+    assert.equal(Object.hasOwn(workspace.getSnapshot().options!, 'permutationBlock'), false);
+    assert.equal(workspace.getSnapshot().accepted!.record!.resultId, unrestricted.resultId);
+    workspace.deactivate();
+  });
   it('automatically recognizes saved browser records, recomputes and preserves exact identity', async () => {
     const original = await executeAbundanceJob(job);
     const workspace = new AbundanceWorkspace(runAbundanceJob, async () => original.content);

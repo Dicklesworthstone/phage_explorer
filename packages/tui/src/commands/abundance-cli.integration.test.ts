@@ -40,6 +40,33 @@ describe('abundance source CLI and standalone worker packaging', () => {
     assert.equal(output.code, 1); assert.equal(await readFile(saved, 'utf8'), first.stdout);
   }, 30000);
 
+  it('reads within-block params and metadata files, replays v3 and refuses incomplete designs without publication', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'phage-abundance-blocked-cli-'));
+    const parameters = join(dir, 'parameters.json'), metadata = join(dir, 'blocks.csv');
+    await writeFile(parameters, JSON.stringify({ ...JSON.parse(params), permutationBlock: 'batch' }), { flag: 'wx' });
+    await writeFile(metadata, 'sampleId,batch\nS3,fixed\nS1,paired\nS2,paired', { flag: 'wx' });
+    const first = await run([process.execPath, entry, 'abundance', 'analyze', '-', '--metadata', metadata, '--params', parameters], dir, text);
+    assert.equal(first.code, 0, first.stderr);
+    const record = await parseAnalysisRecord(first.stdout);
+    assert.equal(record.method.version, '3');
+    assert.equal(record.parameters.permutationBlock, 'batch');
+    const [association] = record.fields.associations.value as Array<Record<string, number>>;
+    assert.equal(association.pvalue, 1 / 2); // identity and S1/S2 swap: only identity reaches |r|=1.
+    assert.equal(association.qvalue, 1 / 2);
+    const coverage = record.fields.coverage.value as { diagnostics: { permutationsUsed: number; permutationDesign: { fixedSamples: string[] } } };
+    assert.equal(coverage.diagnostics.permutationsUsed, 2);
+    assert.deepEqual(coverage.diagnostics.permutationDesign.fixedSamples, ['S3']);
+    const replay = await run([process.execPath, entry, 'abundance', 'replay', '-'], dir, first.stdout);
+    assert.equal(replay.code, 0, replay.stderr); assert.equal(replay.stdout, first.stdout);
+    const incomplete = join(dir, 'incomplete-blocks.csv'), output = join(dir, 'must-not-exist.json');
+    await writeFile(incomplete, 'sampleId,batch\nS3,fixed\nS1,paired', { flag: 'wx' });
+    const rejected = await run([process.execPath, entry, 'abundance', 'analyze', '-', '--metadata', incomplete,
+      '--params', parameters, '--output', output], dir, text);
+    assert.equal(rejected.code, 1); assert.equal(rejected.stdout, '');
+    assert.match(rejected.stderr, /missing for retained samples: S2/);
+    assert.equal(await lstat(output).then(() => false, e => e.code === 'ENOENT'), true);
+  }, 30000);
+
   it('SIGINT interrupts a stalled real stdin read and publishes no file', async () => {
     if (process.platform === 'win32') return; // POSIX signal delivery; data/worker cancellation is covered on all platforms.
     const dir = await mkdtemp(join(tmpdir(), 'phage-abundance-interrupt-'));

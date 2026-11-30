@@ -29,6 +29,7 @@ export function AbundanceView({ workspace, initialPath }: { workspace: Abundance
   const factors = record?.fields.factors.value as unknown as { profiles: AbundanceAnalysis['profiles']; nmf: AbundanceAnalysis['nmfResult'] } | undefined;
   const coverage = record?.fields.coverage.value as unknown as { taxa: string[]; samples: string[]; diagnostics: AbundanceAnalysis['diagnostics'] } | undefined;
   const profile = factors?.profiles[taxon];
+  const permutationDesign = coverage?.diagnostics.permutationDesign;
   const observations = accepted ? describeAbundanceMissingness(accepted.dataset) : null;
   const sourceLines = accepted && observations ? [
     'Study: ' + (accepted.dataset.source.study ?? 'not supplied'),
@@ -38,6 +39,14 @@ export function AbundanceView({ workspace, initialPath }: { workspace: Abundance
     'License: ' + (accepted.dataset.source.license ?? 'not supplied'),
     'Normalization: ' + (accepted.dataset.normalization?.description ?? 'not declared'),
     'Policy: use complete samples; missing cells are never imputed.',
+    ...(permutationDesign ? [
+      'Pairing design: within blocks of ' + permutationDesign.metadataField,
+      permutationDesign.blocks.length + ' blocks; ' + permutationDesign.movableSamples + ' movable samples; ' +
+        permutationDesign.fixedSamples.length + ' fixed singleton samples.',
+      permutationDesign.permutationsPossible + ' possible index pairings, including identity; tied values can repeat statistics.',
+      'Declared within-block exchangeability; no covariate adjustment or model for time order.',
+      ...permutationDesign.blocks.map(block => 'Block ' + String(block.value) + ' (' + typeof block.value + '): ' + block.samples.join(', ')),
+    ] : []),
     observations.observedCells + ' observed cells; ' + observations.missingCells + ' missing cells.',
     ...observations.incompleteSamples.map(id => 'Incomplete sample excluded: ' + id),
     ...observations.allMissingTaxa.map(id => 'Entirely unobserved taxon: ' + id),
@@ -88,7 +97,8 @@ export function AbundanceView({ workspace, initialPath }: { workspace: Abundance
     else if (action === 'metadata') void workspace.attachMetadata(value);
     else void workspace.save(value, action === 'export dataset' ? 'dataset' : 'analysis');
   };
-  const changed = record && options && Object.entries(options).some(([key, value]) => record.parameters[key] !== value);
+  const changed = record && options && (Object.entries(options).some(([key, value]) => record.parameters[key] !== value) ||
+    Object.keys(record.parameters).some(key => !Object.hasOwn(options, key)));
   const title = useMemo(() => accepted ? safe(accepted.dataset.name) : 'No dataset loaded', [accepted]);
 
   return <Box flexDirection="column" width={width} borderStyle="round" paddingX={1}>
@@ -97,7 +107,7 @@ export function AbundanceView({ workspace, initialPath }: { workspace: Abundance
     <Text wrap="truncate-end">{accepted ? `${accepted.dataset.table.taxa.length} taxa × ${accepted.dataset.table.samples.length} samples · ${accepted.dataset.units} · ${accepted.dataset.metadata.length} metadata records · ${accepted.dataset.source.kind === 'demo' ? 'SYNTHETIC EXAMPLE' : 'USER-SUPPLIED DATA'}` : 'Open a CSV/TSV, dataset JSON or saved analysis. No catalog required.'}</Text>
     <Text wrap="truncate-end" color={error ? 'red' : busy ? 'yellow' : undefined}>{safe(error ?? (busy ? phase : notice ?? 'Ready'))}</Text>
     <Text wrap="truncate-end">{record ? `Accepted result: ${record.resultId}` : 'No accepted analysis yet.'}</Text>
-    <Text wrap="truncate-end">{options ? `Draft: seed=${options.seed}, pseudocount=${options.pseudocount}, factors=${options.numNiches}, permutations=${options.permutations}` : 'Parameters become available after loading.'}</Text>
+    <Text wrap="truncate-end">{options ? `Draft: seed=${options.seed}, pseudocount=${options.pseudocount}, factors=${options.numNiches}, permutations=${options.permutations}, block=${safe(options.permutationBlock ?? 'unrestricted')}` : 'Parameters become available after loading.'}</Text>
     <Text color={changed ? 'yellow' : undefined}>{changed ? 'Unsubmitted parameter edits. Exports still contain the previous accepted result.' : 'Exploratory CLR associations and NMF factors, not ecological interactions.'}</Text>
     {prompt ? <Box flexDirection="column"><Text>{PROMPTS[prompt]} (Enter accepts, Esc cancels)</Text>
       <TextInput value={input} onChange={value => setInput(safe(value).slice(0, 8192))} onSubmit={submit} />

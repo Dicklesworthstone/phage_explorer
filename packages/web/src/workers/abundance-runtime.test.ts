@@ -67,6 +67,32 @@ describe('worker-backed local abundance workflow', () => {
     assert.equal(restored.verified, true); assert.deepEqual(restored.analysis, calculated.analysis);
     assert.equal(restored.record!.resultId, calculated.record!.resultId);
   });
+  it('carries declared blocks through metadata import, worker analysis and verified saved-record replay', async () => {
+    const loaded = await executeAbundanceRequest({ kind: 'import', content: csv, filename: 'Blocked.csv' });
+    const attached = await executeAbundanceRequest({ kind: 'metadata', dataset: loaded.dataset,
+      options: { pseudocount: 0, numNiches: 1, seed: 0, permutationBlock: 'batch' },
+      content: 'sampleId,batch\nS5,fixed\nS3,late\nS1,early\nS4,late\nS2,early' });
+    const computed = await executeAbundanceRequest({ kind: 'analyze', dataset: attached.dataset, options: attached.options });
+    assert.equal(computed.record!.method.version, '3');
+    assert.equal(computed.record!.parameters.permutationBlock, 'batch');
+    assert.equal(computed.analysis!.diagnostics.permutationMode, 'exact');
+    assert.equal(computed.analysis!.diagnostics.permutationsUsed, 4);
+    assert.deepEqual(computed.analysis!.diagnostics.permutationDesign!.fixedSamples, ['S5']);
+    // Four literal pairings swap S1/S2 and S3/S4 independently while S5 stays fixed.
+    for (const pair of computed.analysis!.associations) assert.equal(pair.pvalue, 1 / 4);
+    const restored = await executeAbundanceRequest({ kind: 'import', filename: 'Blocked-saved.json',
+      content: serializeAnalysisRecord(computed.record!) });
+    assert.equal(restored.verified, true);
+    assert.deepEqual(restored.analysis, computed.analysis);
+    assert.equal(restored.record!.resultId, computed.record!.resultId);
+    await assert.rejects(executeAbundanceRequest({ kind: 'analyze', dataset: attached.dataset,
+      options: { ...attached.options, permutationBlock: 'unavailable' } }), /missing for retained samples/);
+    const unrestricted = await executeAbundanceRequest({ kind: 'analyze', dataset: attached.dataset,
+      options: { ...attached.options, permutationBlock: null } });
+    assert.equal(unrestricted.record!.method.version, '1');
+    assert.equal(Object.hasOwn(unrestricted.analysis!.diagnostics, 'permutationDesign'), false);
+    for (const pair of unrestricted.analysis!.associations) assert.equal(pair.pvalue, 1 / 60);
+  });
   it('preserves missing cells, attributed sources and independent complete-sample results through replay', async () => {
     const content = 'taxon,S1,S2,S3,S4,S5,UNOBSERVED,EMPTY\nA,1,2,4,8,16,,0\nB,1,2,4,8,16,2,0\nC,256,64,16,4,1,0,0';
     const loaded = await executeAbundanceRequest({ kind: 'import', content, filename: 'Incomplete.csv' });

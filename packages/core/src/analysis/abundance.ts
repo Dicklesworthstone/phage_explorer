@@ -51,6 +51,18 @@ export interface AbundanceOptions {
   permutations: number;
   seed: number;
   includeNegative: boolean;
+  /** Explicit within-block exchangeability hypothesis; null/omission restores unrestricted pairing. */
+  permutationBlock?: string | null;
+}
+export interface AbundancePermutationDesign {
+  kind: 'within-blocks';
+  metadataField: string;
+  /** Labels retain their type: numeric 1 and text "1" are different supplied blocks. */
+  blocks: Array<{ value: string | number; samples: string[] }>;
+  movableSamples: number;
+  fixedSamples: string[];
+  /** Product of block-size factorials, including identity, as an exact decimal integer. */
+  permutationsPossible: string;
 }
 export interface AbundanceAssociation { source: string; target: string; correlation: number; pvalue: number; qvalue: number }
 export interface AbundanceAnalysis {
@@ -67,7 +79,9 @@ export interface AbundanceAnalysis {
   diagnostics: { excludedTaxa: string[]; excludedSamples: string[]; constantTaxa: string[]; metadataSamples: number;
     permutationMode: 'exact' | 'monte-carlo'; permutationsUsed: number; warnings: string[];
     /** Omitted for method v1 so historical record identities remain reproducible. */
-    missingness?: AbundanceMissingness };
+    missingness?: AbundanceMissingness;
+    /** Omitted for unrestricted v1/v2 results to preserve their exact replay identities. */
+    permutationDesign?: AbundancePermutationDesign };
 }
 const object = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 function label(value: unknown, context: string, strict = false): string {
@@ -274,12 +288,19 @@ function retainedIndices(table: AbundanceDataset['table']): { taxa: number[]; sa
 }
 
 export function resolveAbundanceOptions(dataset: AbundanceDataset, options: Partial<AbundanceOptions> = {}): AbundanceOptions {
+  if (!object(options)) throw new Error('Abundance parameters must be an object.');
   const retained = retainedIndices(dataset.table);
-  const resolved = { pseudocount: dataset.units === 'counts' ? 1 : 1e-6,
+  const { permutationBlock, ...base } = options;
+  const resolved: AbundanceOptions = { pseudocount: dataset.units === 'counts' ? 1 : 1e-6,
     numNiches: Math.max(1, Math.min(3, retained.taxa.length, retained.samples.length)), correlationThreshold: 0.3,
-    qvalueThreshold: 0.05, permutations: 199, seed: 42, includeNegative: true, ...options };
-  for (const key of Object.keys(options)) if (!Object.hasOwn(resolved, key) || !['pseudocount', 'numNiches', 'correlationThreshold', 'qvalueThreshold', 'permutations', 'seed', 'includeNegative'].includes(key)) {
+    qvalueThreshold: 0.05, permutations: 199, seed: 42, includeNegative: true, ...base };
+  for (const key of Object.keys(options)) if (!['pseudocount', 'numNiches', 'correlationThreshold', 'qvalueThreshold', 'permutations', 'seed', 'includeNegative', 'permutationBlock'].includes(key)) {
     throw new Error(`Unsupported abundance parameter: ${key}`);
+  }
+  if (permutationBlock !== undefined && permutationBlock !== null) {
+    label(permutationBlock, 'Permutation block metadata field', true);
+    // Metadata keys are exact identifiers; do not silently trim or rename one.
+    resolved.permutationBlock = permutationBlock;
   }
   for (const key of ['pseudocount', 'correlationThreshold', 'qvalueThreshold'] as const) {
     if (!Number.isFinite(resolved[key]) || resolved[key] < 0 || resolved[key] > (key === 'pseudocount' ? 1e12 : 1)) throw new Error(`Invalid ${key}.`);
@@ -343,6 +364,80 @@ function permutationOrders(size: number, draws: number, rng: () => number): { mo
   return { mode: 'monte-carlo', orders };
 }
 
+/** A fixed, user-declared partition of the common retained sample set.
+ * Winkler et al. (2014), doi:10.1016/j.neuroimage.2014.01.060: the within-block
+ * permutation group has product_b(n_b!) elements. This is not whole-block
+ * permutation, a repeated-measures model, or nuisance-variable adjustment.
+ */
+function withinBlockDesign(dataset: AbundanceDataset, samples: readonly string[], field: string): {
+  design: AbundancePermutationDesign; groups: number[][];
+} {
+  const metadata = new Map(dataset.metadata.map(row => [row.sampleId, row]));
+  const groups: number[][] = [], blocks: AbundancePermutationDesign['blocks'] = [];
+  const byValue = new Map<string, number>(), missing: string[] = [];
+  samples.forEach((sample, index) => {
+    const row = metadata.get(sample), value = row?.[field];
+    if (!row || !Object.hasOwn(row, field) || typeof value !== 'string' && typeof value !== 'number') {
+      missing.push(sample); return;
+    }
+    const key = JSON.stringify([typeof value, value]);
+    let group = byValue.get(key);
+    if (group === undefined) {
+      group = groups.length; byValue.set(key, group);
+      groups.push([]); blocks.push({ value, samples: [] });
+    }
+    groups[group].push(index); blocks[group].samples.push(sample);
+  });
+  if (missing.length) throw new Error(`Permutation block field "${field}" is missing for retained samples: ${missing.join(', ')}. Attach complete keyed metadata or choose unrestricted pairing.`);
+  let permutations = 1n;
+  for (const group of groups) for (let size = 2; size <= group.length; size++) permutations *= BigInt(size);
+  if (permutations === 1n) throw new Error('Within-block pairing requires at least one block with two retained samples; every sample is fixed in this design.');
+  return { groups, design: { kind: 'within-blocks', metadataField: field, blocks,
+    movableSamples: groups.reduce((sum, group) => sum + (group.length > 1 ? group.length : 0), 0),
+    fixedSamples: groups.filter(group => group.length === 1).map(group => samples[group[0]]),
+    permutationsPossible: permutations.toString() } };
+}
+
+/** Enumerate the entire finite group or sample it uniformly with replacement.
+ * Identity is included in exact enumeration. Monte Carlo p-values add the
+ * observed pairing through (extreme+1)/(draws+1), as in the existing method.
+ * See Hemerik & Goeman (2018), doi:10.1007/s11749-017-0571-1.
+ */
+function withinBlockOrders(size: number, groups: number[][], possible: string, draws: number, rng: () => number): {
+  mode: 'exact' | 'monte-carlo'; orders: number[][];
+} {
+  const movable = groups.filter(group => group.length > 1);
+  const identity = Array.from({ length: size }, (_, index) => index), orders: number[][] = [];
+  if (BigInt(possible) <= BigInt(draws)) {
+    const visit = (block: number): void => {
+      if (block === movable.length) { orders.push([...identity]); return; }
+      const indices = movable[block];
+      const permute = (at: number): void => {
+        if (at === indices.length) { visit(block + 1); return; }
+        for (let next = at; next < indices.length; next++) {
+          const a = indices[at], b = indices[next];
+          [identity[a], identity[b]] = [identity[b], identity[a]];
+          permute(at + 1);
+          [identity[a], identity[b]] = [identity[b], identity[a]];
+        }
+      };
+      permute(0);
+    };
+    visit(0);
+    return { mode: 'exact', orders };
+  }
+  for (let draw = 0; draw < draws; draw++) {
+    const order = [...identity];
+    for (const group of movable) for (let i = group.length - 1; i > 0; i--) {
+      const j = Math.min(i, Math.floor(rng() * (i + 1)));
+      const a = group[i], b = group[j];
+      [order[a], order[b]] = [order[b], order[a]];
+    }
+    orders.push(order);
+  }
+  return { mode: 'monte-carlo', orders };
+}
+
 export function analyzeAbundanceDataset(input: AbundanceDataset, options: Partial<AbundanceOptions> = {}): AbundanceAnalysis {
   const dataset = validateAbundanceDataset(input);
   const config = resolveAbundanceOptions(dataset, options);
@@ -367,7 +462,11 @@ export function analyzeAbundanceDataset(input: AbundanceDataset, options: Partia
   const means = si.map((_, s) => logs.reduce((sum, row) => sum + row[s], 0) / ti.length);
   const clr = logs.map(row => row.map((x, s) => x - means[s]));
   const standardized = clr.map(centeredUnit);
-  const { mode, orders } = permutationOrders(samples.length, config.permutations, createSeededRng(`abundance-permutation:${config.seed}`));
+  const blocked = typeof config.permutationBlock === 'string' ? withinBlockDesign(dataset, samples, config.permutationBlock) : null;
+  const rng = createSeededRng(`abundance-permutation:${config.seed}`);
+  const { mode, orders } = blocked
+    ? withinBlockOrders(samples.length, blocked.groups, blocked.design.permutationsPossible, config.permutations, rng)
+    : permutationOrders(samples.length, config.permutations, rng);
   const associations: AbundanceAssociation[] = [];
   for (let i = 0; i < taxa.length; i++) for (let j = i + 1; j < taxa.length; j++) {
     const a = standardized[i], b = standardized[j];
@@ -412,8 +511,13 @@ export function analyzeAbundanceDataset(input: AbundanceDataset, options: Partia
       constantTaxa: taxa.filter((_, i) => !standardized[i]), metadataSamples: samples.filter(s => metadata.has(s)).length,
       permutationMode: mode, permutationsUsed: orders.length,
       ...(dataset.version === 2 ? { missingness: describeAbundanceMissingness(dataset) } : {}),
+      ...(blocked ? { permutationDesign: blocked.design } : {}),
       warnings: ['CLR correlations are exploratory associations, not SparCC, absolute-abundance correlations, host links or causal interactions.',
-        'Unrestricted pairing permutations assume exchangeable samples; repeated measures, batches and time series need an appropriate design.',
+        ...(blocked ? [
+          'Pairings are shuffled only within the explicitly selected metadata blocks. The conditional null assumes each permuted CLR trajectory is exchangeable within those blocks; selecting a field does not establish this assumption.',
+          'The statistic is the original global Pearson correlation, not a partial correlation. No covariates are regressed out, blocks are not exchanged as units, and time order is not modeled. This design does not generally validate longitudinal or repeated-measures inference.',
+          'Permutation counts describe index pairings, including identity. Tied values can give identical statistics; singleton blocks remain fixed.',
+        ] : ['Unrestricted pairing permutations assume exchangeable samples; repeated measures, batches and time series need an appropriate design.']),
         'BH adjustment covers all nonconstant taxon pairs; its FDR interpretation requires appropriate dependence assumptions.',
         'Zeros, pseudocounts and retained taxa affect CLR coordinates. Factor weights are descriptive NMF memberships, not calibrated probabilities.',
         ...(dataset.version === 2 ? ['Only samples observed for every submitted taxon enter CLR, NMF, associations and habitat summaries. Incomplete samples are excluded before removing zero taxa; missing values are never imputed. This complete-sample selection may bias results when observation coverage is selective.'] : [])] } };
@@ -421,11 +525,20 @@ export function analyzeAbundanceDataset(input: AbundanceDataset, options: Partia
 
 const METHOD = { id: 'abundance-clr-nmf', version: '1', implementation: 'sample-wise CLR; Pearson |r| pairing permutation; BH; seeded multiplicative-update NMF' };
 const COMPLETE_SAMPLE_METHOD = { ...METHOD, version: '2', implementation: 'complete samples across all submitted taxa; sample-wise CLR; Pearson |r| pairing permutation; BH; seeded multiplicative-update NMF' };
+const WITHIN_BLOCK_METHOD = { ...METHOD, version: '3', implementation: 'complete samples; sample-wise CLR; Pearson |r| within-metadata-block pairing permutation; BH; seeded multiplicative-update NMF' };
+/** Keep historical unrestricted records byte-identical; restricted designs have a separate method version. */
+export function abundanceAnalysisMethod(dataset: Pick<AbundanceDataset, 'version'>, options: Pick<AbundanceOptions, 'permutationBlock'>) {
+  return typeof options.permutationBlock === 'string' ? WITHIN_BLOCK_METHOD : dataset.version === 1 ? METHOD : COMPLETE_SAMPLE_METHOD;
+}
 const REFERENCES = [
   { id: 'clr', version: 'Aitchison-1986', description: 'Per-sample log abundance minus mean log abundance across retained taxa.' },
   { id: 'permutation', version: 'Phipson-Smyth-2010', description: 'Exact pairing enumeration when feasible; otherwise (extreme + 1)/(draws + 1). Two-sided statistic is |Pearson r|.' },
   { id: 'multiple-testing', version: 'Benjamini-Hochberg-1995', description: 'Step-up adjusted p-values over all tested nonconstant taxon pairs.' },
   { id: 'nmf', version: 'Lee-Seung-2001', description: 'Nonnegative multiplicative updates on sample-relative abundances; 200 iterations, tolerance 1e-7.' },
+];
+const WITHIN_BLOCK_REFERENCES = [...REFERENCES,
+  { id: 'exchangeability-blocks', version: 'Winkler-2014', description: 'doi:10.1016/j.neuroimage.2014.01.060. User-declared within-block exchangeability; product of block-size factorials. No whole-block permutation or nuisance adjustment.' },
+  { id: 'random-permutation-group', version: 'Hemerik-Goeman-2018', description: 'doi:10.1007/s11749-017-0571-1. Uniform draws from the restricted permutation group, with the observed pairing added for conservative Monte Carlo p-values.' },
 ];
 export async function createAbundanceAnalysisRecord(dataset: AbundanceDataset, result: AbundanceAnalysis): Promise<AnalysisRecord> {
   const data = validateAbundanceDataset(dataset);
@@ -436,9 +549,9 @@ export async function createAbundanceAnalysisRecord(dataset: AbundanceDataset, r
     ? { label, kind: 'demo' as const, value: analysisJson(value), units: 'records' as const, coverage, limitations,
       assumptions: ['Synthetic abundance data explicitly selected by the user.', ...limitations] }
     : { label, kind: 'fitted-estimate' as const, value: analysisJson(value), units: 'records' as const, coverage, limitations, fit };
-  return createAnalysisRecord({ method: data.version === 1 ? METHOD : COMPLETE_SAMPLE_METHOD, inputs: [{ id: 'abundanceData', accession: null, source: data.source.kind,
+  return createAnalysisRecord({ method: abundanceAnalysisMethod(data, result.options), inputs: [{ id: 'abundanceData', accession: null, source: data.source.kind,
     description: data.source.description, data: analysisJson(data) }], parameters: analysisJson(result.options) as AnalysisRecord['parameters'],
-    seed: result.options.seed, references: REFERENCES,
+    seed: result.options.seed, references: typeof result.options.permutationBlock === 'string' ? WITHIN_BLOCK_REFERENCES : REFERENCES,
     fields: { associations: inferred('Exploratory CLR associations (raw and BH-adjusted permutation p-values)', result.associations),
       factors: inferred('Descriptive NMF factorization and sample-linked habitat summaries', { nmf: result.nmfResult, profiles: result.profiles }),
       coverage: inferred('Retained data, exclusions and method limitations', { taxa: result.taxa, samples: result.samples, diagnostics: result.diagnostics }) } });
@@ -447,13 +560,16 @@ export async function createAbundanceAnalysisRecord(dataset: AbundanceDataset, r
 /** Recompute; never accept stored fitted outputs merely because their hashes agree. */
 export async function replayAbundanceAnalysis(content: string): Promise<{ dataset: AbundanceDataset; result: AbundanceAnalysis; record: AnalysisRecord }> {
   const saved = await parseAnalysisRecord(content, { methodId: METHOD.id });
-  if (![METHOD.version, COMPLETE_SAMPLE_METHOD.version].includes(saved.method.version)) throw new Error('Abundance method version is incompatible.');
-  const method = saved.method.version === METHOD.version ? METHOD : COMPLETE_SAMPLE_METHOD;
-  if (saved.method.implementation !== method.implementation || JSON.stringify(analysisJson(saved.references)) !== JSON.stringify(analysisJson(REFERENCES)) ||
+  if (![METHOD.version, COMPLETE_SAMPLE_METHOD.version, WITHIN_BLOCK_METHOD.version].includes(saved.method.version)) throw new Error('Abundance method version is incompatible.');
+  const blocked = saved.method.version === WITHIN_BLOCK_METHOD.version;
+  const method = blocked ? WITHIN_BLOCK_METHOD : saved.method.version === METHOD.version ? METHOD : COMPLETE_SAMPLE_METHOD;
+  const references = blocked ? WITHIN_BLOCK_REFERENCES : REFERENCES;
+  if (saved.method.implementation !== method.implementation || JSON.stringify(analysisJson(saved.references)) !== JSON.stringify(analysisJson(references)) ||
     saved.inputs.length !== 1 || saved.inputs[0].id !== 'abundanceData') throw new Error('Abundance method, reference or input contract differs.');
   const dataset = validateAbundanceDataset(saved.inputs[0].data);
-  if (String(dataset.version) !== method.version) throw new Error('Abundance dataset and method versions are incompatible.');
-  const result = analyzeAbundanceDataset(dataset, saved.parameters as Partial<AbundanceOptions>);
+  const options = resolveAbundanceOptions(dataset, saved.parameters as Partial<AbundanceOptions>);
+  if (abundanceAnalysisMethod(dataset, options).version !== method.version) throw new Error('Abundance dataset, design and method versions are incompatible.');
+  const result = analyzeAbundanceDataset(dataset, options);
   const record = await createAbundanceAnalysisRecord(dataset, result);
   if (record.cacheKey !== saved.cacheKey || record.resultId !== saved.resultId) throw new Error('Recomputed abundance result differs from the saved analysis.');
   return { dataset, result, record };

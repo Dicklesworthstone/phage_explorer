@@ -64,6 +64,24 @@ it('real Ink keyboard workflow analyzes, edits, inspects, exports and verifies w
     await key('o'); await key(outputFile); await key('\r');
     await until(() => !!workspace.getSnapshot().notice?.startsWith('Verified replay') && !workspace.getSnapshot().busy, 'verified restoration');
     assert.equal(workspace.getSnapshot().accepted?.record?.resultId, updated.resultId);
+    const blockFile = join(dir, 'blocks.csv');
+    await writeFile(blockFile, 'sampleId,batch\nS3,fixed\nS1,paired\nS2,paired', { flag: 'wx' });
+    await key('m'); await key(blockFile); await key('\r');
+    await until(() => workspace.getSnapshot().accepted?.dataset.metadata.length === 3 && !workspace.getSnapshot().busy, 'block metadata import');
+    await key('p'); await key('{"permutationBlock":"batch"}'); await key('\r'); await key('a');
+    await until(() => workspace.getSnapshot().accepted?.record?.method.version === '3' && !workspace.getSnapshot().busy, 'within-block analysis');
+    const blocked = workspace.getSnapshot().accepted!.record!;
+    await until(() => frames.includes('block=batch'), 'declared block draft');
+    await key('3');
+    await until(() => frames.includes('Pairing design: within blocks of batch'), 'accepted block coverage');
+    await key('p'); await key('{"permutationBlock":null}');
+    frames = ''; // Earlier seed-edit warnings must not satisfy the removal-of-option regression.
+    await key('\r');
+    await until(() => frames.includes('Unsubmitted parameter edits.'), 'clearing a saved block is an unapplied edit');
+    assert.equal(Object.hasOwn(workspace.getSnapshot().options!, 'permutationBlock'), false);
+    assert.strictEqual(workspace.getSnapshot().accepted!.record, blocked);
+    await key('a');
+    await until(() => workspace.getSnapshot().accepted?.record?.method.version === '1' && !workspace.getSnapshot().busy, 'return to unrestricted analysis');
     await key('o'); await key('quit-file.csv');
     assert.equal(exited, false, 'the letter q inside a path must not quit the workspace');
     await key('\x1b'); await key('q'); await exit;

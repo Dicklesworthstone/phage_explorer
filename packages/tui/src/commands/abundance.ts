@@ -7,7 +7,7 @@ import { Worker } from 'node:worker_threads';
 import {
   parseAbundanceDataset, importAbundanceMetadata, analyzeAbundanceDataset,
   createAbundanceAnalysisRecord, replayAbundanceAnalysis, serializeAbundanceDataset,
-  resolveAbundanceOptions, validateAbundanceDataset, type AbundanceDataset, type AbundanceOptions,
+  resolveAbundanceOptions, abundanceAnalysisMethod, validateAbundanceDataset, type AbundanceDataset, type AbundanceOptions,
 } from '../../../core/src/analysis/abundance';
 import { serializeAnalysisRecord, parseAnalysisRecord, type AnalysisRecord } from '../../../core/src/analysis-result';
 
@@ -24,7 +24,12 @@ Blank/NA cells are unobserved; 0 is an observed zero. Version 2 preserves
 missing cells, source study/version/license and normalization declarations.
 CLR/NMF excludes whole incomplete samples, then empty samples and taxa.
 --metadata joins sampleId-keyed CSV/TSV/JSON to the dataset, not by row order.
---params is a JSON object of the browser's analysis parameters (including seed).
+--params reads a JSON file containing the browser's analysis parameters (including seed).
+Use {"permutationBlock":"batch"} to restrict pairings within supplied metadata
+values. Every retained sample needs a block value; singleton blocks stay fixed.
+This declares within-block exchangeability, not covariate adjustment or a model
+for time order. It does not generally validate repeated-measures inference.
+Omit permutationBlock (or set it to null) for unrestricted pairings.
 inspect emits a validated dataset; analyze emits a portable analysis record.
 replay recomputes a saved browser/terminal result and rejects differing evidence.
 JSON goes to stdout unless --output names a NEW file. Existing files are never
@@ -390,8 +395,9 @@ export class AbundanceWorkspace {
     const record = await parseAnalysisRecord(result.content, { methodId: 'abundance-clr-nmf' });
     if (record.resultId !== result.identity) throw new Error('Worker result identity differs from its record.');
     const dataset = validateAbundanceDataset(record.inputs[0].data);
-    if (record.method.version !== String(dataset.version)) throw new Error('Abundance method version does not match its dataset.');
-    return { accepted: { dataset, record }, options: resolveAbundanceOptions(dataset, record.parameters as Partial<AbundanceOptions>),
+    const options = resolveAbundanceOptions(dataset, record.parameters as Partial<AbundanceOptions>);
+    if (record.method.version !== abundanceAnalysisMethod(dataset, options).version) throw new Error('Abundance method version does not match its dataset and pairing design.');
+    return { accepted: { dataset, record }, options,
       notice: result.verified ? 'Verified replay: freshly recomputed result and evidence match.' : 'Analysis complete. Exports use these submitted parameters.' };
   }
   load = (filename: string): Promise<void> => this.task(async (signal, report) => {

@@ -174,6 +174,47 @@ test('local abundance import, metadata, computation, export and verified replay 
     await load(incompleteContent, 'incomplete-saved.json');
     await expect(overlay.getByTestId('abundance-result')).toHaveAttribute('data-result-id', incompleteRecord.resultId);
     await expect(overlay).toContainText('Verified replay');
+    // Declare exchangeability blocks over retained samples, with no labels invented for excluded columns.
+    await overlay.getByLabel('Attach sample metadata CSV, TSV or JSON', { exact: true })
+      .setInputFiles({ name: 'blocks.csv', mimeType: 'text/csv',
+        buffer: Buffer.from('sampleId,batch,partial\nS5,fixed,\nS3,late,\nS1,early,only-one\nS4,late,\nS2,early,') });
+    await expect(overlay).toContainText('5 sample metadata records.');
+    const blockControl = overlay.getByLabel('Permutation blocks (sample metadata)', { exact: true });
+    await blockControl.selectOption('batch');
+    await overlay.getByLabel('Maximum BH-adjusted p-value', { exact: true }).fill('1');
+    await overlay.getByRole('button', { name: 'Run abundance analysis', exact: true }).click();
+    const blockSummary = overlay.getByTestId('abundance-permutation-blocks');
+    await expect(blockSummary).toContainText('3 declared blocks; 4 samples can move; 1 singleton samples stay fixed.');
+    await expect(blockSummary).toContainText('4 possible index pairings, including identity.');
+    await expect(overlay.getByRole('table', { name: 'Retained sample permutation blocks', exact: true }))
+      .toContainText('S1, S2');
+    expect(Number((await rows.first().locator('td').allTextContents())[3])).toBeCloseTo(1 / 4, 6);
+    const blockedContent = await exportFile('Export abundance analysis'), blockedRecord = await parseAnalysisRecord(blockedContent);
+    expect(blockedRecord.method.version).toBe('3');
+    expect(blockedRecord.parameters.permutationBlock).toBe('batch');
+    expect(blockedRecord.fields.coverage.value).toMatchObject({ diagnostics: {
+      permutationDesign: { metadataField: 'batch', fixedSamples: ['S5'], permutationsPossible: '4' },
+      missingness: { incompleteSamples: ['UNOBSERVED'], excludedCompleteSamples: ['EMPTY'] },
+    } });
+    // Selecting a sparse metadata field cannot silently restore unrestricted pairings or replace the result.
+    await blockControl.selectOption('partial');
+    expect((await parseAnalysisRecord(await exportFile('Export abundance analysis'))).resultId).toBe(blockedRecord.resultId);
+    await overlay.getByRole('button', { name: 'Run abundance analysis', exact: true }).click();
+    await expect(overlay.getByRole('alert')).toContainText('missing for retained samples: S2, S3, S4, S5');
+    await expect(overlay.getByTestId('abundance-result')).toHaveAttribute('data-result-id', blockedRecord.resultId);
+    await load(blockedContent, 'blocked-saved.json');
+    await expect(blockControl).toHaveValue('batch');
+    await expect(overlay).toContainText('Verified replay');
+    expect((await parseAnalysisRecord(await exportFile('Export abundance analysis'))).resultId).toBe(blockedRecord.resultId);
+    await blockControl.selectOption('');
+    await overlay.getByRole('button', { name: 'Run abundance analysis', exact: true }).click();
+    await expect(blockSummary).toHaveCount(0);
+    const cleared = await parseAnalysisRecord(await exportFile('Export abundance analysis'));
+    expect(cleared.method.version).toBe('2');
+    expect(cleared.parameters).not.toHaveProperty('permutationBlock');
+    expect(cleared.fields.coverage.value).not.toHaveProperty('diagnostics.permutationDesign');
+    await load(incompleteContent, 'incomplete-saved.json');
+    await expect(overlay.getByTestId('abundance-result')).toHaveAttribute('data-result-id', incompleteRecord.resultId);
     // A false unit declaration is rejected without replacing the accepted result.
     await overlay.getByLabel('Input units (values unchanged)', { exact: true }).selectOption('relative-abundance');
     await overlay.getByRole('button', { name: 'Apply source details', exact: true }).click();

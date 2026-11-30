@@ -6,6 +6,19 @@ All notable changes to [Phage Explorer](https://github.com/Dicklesworthstone/pha
 
 ## Unreleased
 
+### Abundance association tests within declared sample blocks
+
+- Add an explicit sample-metadata field for within-block pairing permutations in
+  the browser and native abundance workflow. Record typed block labels, retained
+  sample membership, singleton coverage and the exact permutation-space size.
+- Enumerate complete finite groups when they fit the requested draw count;
+  otherwise use seeded, uniform within-block sampling. Require a block label for
+  every retained sample and reject designs with no movable samples.
+- Bind blocked evidence to method version 3 and verify it on replay while
+  preserving unrestricted method versions 1/2. State the conditional
+  exchangeability assumption and the absence of covariate/time-order adjustment.
+  [Controls, assumptions and native commands](README.md#analyze-abundance-within-declared-study-blocks).
+
 ### Complete workflow archives available without recomputation
 
 - Keep loaded original archives and their retained analysis records available for

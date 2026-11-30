@@ -1622,6 +1622,60 @@ each, other snapshot kinds retain their 10 MiB limit, and all kinds share the
 existing 64 MiB / 64-snapshot quota. Archives include private inputs and full
 results. Saving is local to the browser profile and does not upload or sync them.
 
+### Analyze abundance within declared study blocks
+
+The **Abundance Associations & Niche Factors** workspace can restrict association
+permutations to groups supplied in sample metadata. Import an abundance dataset,
+attach metadata keyed by `sampleId`, choose a field in **Permutation blocks
+(sample metadata)**, and select **Run abundance analysis**. For example, a
+`batch` field can define the groups within which the user considers pairings
+exchangeable.
+
+Every retained sample must have a value for the selected field. Numeric and text
+labels remain distinct; singleton blocks stay fixed, and a design with no movable
+samples is rejected. Samples excluded for incomplete or empty abundance data do
+not enter the permutation design. The accepted result shows each block's retained
+sample IDs, the movable/fixed coverage and the exact number of possible pairings.
+
+The conditional null shuffles one taxon's CLR trajectory only within these blocks.
+The statistic remains the global Pearson correlation. Selecting a metadata field
+does not establish exchangeability, regress out covariates or model time order;
+this option does not generally make longitudinal or repeated-measures inference
+valid. The result records that assumption beside the original exploratory
+association limitations.
+
+When the product of block-size factorials fits within the requested permutation
+count, the method enumerates the complete group, including identity. Otherwise it
+draws seeded, uniform within-block permutations and uses the existing conservative
+Monte Carlo correction. The NMF random stream remains separate. Omitting the field
+or selecting **All retained samples (unrestricted)** preserves the previous method
+and replay identities; a blocked design uses analysis method version 3.
+
+Native commands use the same option, stored in a JSON **file**, for example
+`abundance-parameters.json`:
+
+```json
+{ "permutationBlock": "batch", "permutations": 199, "seed": 42 }
+```
+
+```bash
+phage-explorer abundance analyze abundance.tsv \
+  --metadata samples.tsv --params abundance-parameters.json \
+  --output blocked-abundance.json
+phage-explorer abundance replay blocked-abundance.json \
+  --output verified-blocked-abundance.json
+```
+
+In `phage-explorer abundance view`, press **p** to enter the same partial JSON
+object, then **Enter** or **a** to apply it. The source/coverage tab (**3**) lists
+the accepted block design. Enter `{"permutationBlock":null}` to clear the draft
+selection; exports keep the preceding accepted result until the new run finishes.
+
+The exported record retains the selected field, typed block labels, original
+metadata, diagnostics and analysis parameters. Browser and native replay
+recompute and compare that evidence; editing a draft never changes a previously
+accepted export.
+
 ### Composable UI Primitives
 
 Overlays share 12+ reusable components:
