@@ -6,6 +6,21 @@ All notable changes to [Phage Explorer](https://github.com/Dicklesworthstone/pha
 
 ## Unreleased
 
+### Complete phylogenetic chains in standalone replay
+
+- Reopen explicitly rooted phylogenies, direct or linked temporal diagnostics,
+  strict-clock dating, and JC69/reversible or linked ancestral reconstructions
+  through the shared browser and native experiment dispatcher.
+- Recompute captured parent experiments and compare the complete requested
+  result. Linked dating returns its clock record and lineage, while retaining the
+  temporal diagnostic as parent evidence. Unavailable diagnostics and
+  boundary-constrained fits remain unavailable; replay does not validate a root
+  hypothesis or biological clock.
+- Reject fabricated results, altered nested parents and false lineage even after
+  their content hashes are regenerated. Add analytical chronology, quartet and
+  ancestral-likelihood regression controls alongside the existing method tests.
+  [Standalone controls and export support](README.md#open-standalone-experiments-in-the-browser).
+
 ### Standalone experiments in the browser and shared genomic replay
 
 - Open a standalone analysis record directly in the browser research workspace.

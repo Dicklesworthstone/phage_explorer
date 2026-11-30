@@ -1724,15 +1724,21 @@ Choose **Verify standalone experiment** to recompute the saved method from its
 exact captured inputs in a cancellable worker. A successful replay must match the
 complete saved record before verified JSON or supported TSV/FASTA exports become
 available. Genome comparisons, alignment pangenomes (including annotated graphs),
-aligned-DNA phylogenies (including pangenome-backed and masked versions) and Non-B
-DNA motifs use the same shared replay engine as the terminal, alongside the
-existing supported assays, sequence analyses and reference comparisons.
+aligned-DNA phylogenies (including pangenome-backed and masked versions), explicit
+outgroup rooting, temporal diagnostics, strict-clock dating, ancestral reconstruction
+and Non-B DNA motifs use the same shared replay engine as the terminal, alongside
+the existing supported assays, sequence analyses and reference comparisons.
+Linked downstream records recompute their captured parent experiments; a dating
+record retains its clock result and complete lineage instead of exporting its
+temporal parent. Unavailable diagnostics and boundary fits remain unavailable.
 
 | Experiment | Generic verified exports |
 |---|---|
 | Complete genome comparison | JSON |
 | Alignment pangenome | JSON |
-| Aligned-DNA neighbor-joining phylogeny | JSON |
+| Aligned-DNA neighbor-joining or explicitly rooted phylogeny | JSON |
+| Temporal diagnostics and strict-clock dating, direct or linked | JSON |
+| Ancestral reconstruction, JC69/reversible or linked | JSON |
 | Non-B DNA motifs | JSON and candidate-coordinate TSV |
 | Attachment integration or prophage excision | JSON and reconstructed-product FASTA |
 

@@ -368,8 +368,10 @@ GC-skew v2, linear/circular exact-repeat-pairs, RNA maximum-pairing intervals,
 attachment integration, declared prophage excision, mosaic reference-similarity, annotation-order synteny, aligned-DNA site compatibility, sourced spacer-comparison, reference protein-structure,
 supplied protein-alignment diversity, aligned-codon dN/dS, abundance CLR/NMF,
 complete genome comparisons, alignment pangenomes (including captured CDS),
-aligned-DNA and pangenome-backed neighbor-joining phylogenies, reference-codon
-adaptation (count tables and source-backed corpora), Non-B DNA motifs,
+aligned-DNA and pangenome-backed neighbor-joining phylogenies, explicit outgroup
+rooting, direct/linked temporal diagnostics and strict-clock dating, direct
+JC69/reversible and linked ancestral reconstruction, reference-codon adaptation
+(count tables and source-backed corpora), Non-B DNA motifs,
 plaque-count-growth, corrected-PFU growth, measured inactivation and measured
 epistasis-assay JSON. Measured epistasis TSV retains the supplied assay units,
 scale, replicate design, source declarations and unavailable contrasts. Method-2
@@ -378,7 +380,10 @@ column; the original method-1 pairwise table remains unchanged. Supplied
 protein alignment TSV preserves every target residue, alignment column and missing
 observation; aligned-codon, reference-codon, abundance, genome comparison,
 pangenome and phylogeny replay
-export complete JSON only. Non-B DNA TSV retains all candidates and their exact
+export complete JSON only. Rooted/temporal/dating/ancestral replay recomputes the
+captured parent chain and retains the requested target record with complete
+lineage; unavailable diagnostics and boundary fits stay unavailable. It does not
+validate the root hypothesis or biological clock. Non-B DNA TSV retains all candidates and their exact
 inclusive coordinates. A leading UTF-8 BOM is accepted while the report hashes
 the submitted input text. Abundance
 versions 1 and 2 retain their original complete-sample and missingness semantics.

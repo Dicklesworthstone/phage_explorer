@@ -141,6 +141,29 @@ export async function replayAnalysisRecord(
   } else if (saved.method.id === 'aligned-dna-neighbor-joining') {
     const { replayAlignedPhylogenyExperiment } = await import('./analysis/aligned-phylogeny');
     fresh = (await replayAlignedPhylogenyExperiment(content)).record;
+  } else if (saved.method.id === 'explicit-outgroup-rooted-nj') {
+    const { replayRootedPhylogenyExperiment } = await import('./analysis/phylogeny-rooting');
+    fresh = (await replayRootedPhylogenyExperiment(content)).record;
+  } else if (saved.method.id === 'fixed-root-temporal-signal') {
+    const { replayTemporalRecord } = await import('./analysis/temporal-signal');
+    fresh = (await replayTemporalRecord(content)).record;
+  } else if (saved.method.id === 'rooted-nj-temporal-signal') {
+    const { replayRootedTemporalExperiment } = await import('./analysis/phylogeny-temporal');
+    fresh = (await replayRootedTemporalExperiment(content)).record;
+  } else if (saved.method.id === 'fixed-root-strict-clock-dating') {
+    const { replayDatedTreeRecord } = await import('./analysis/strict-clock');
+    fresh = (await replayDatedTreeRecord(content)).datingRecord;
+  } else if (saved.method.id === 'rooted-nj-strict-clock-dating') {
+    const { replayRootedDatingExperiment } = await import('./analysis/phylogeny-temporal');
+    // The linked replay also returns its temporal parent as .record.
+    // Verify/export the requested clock result, retaining its complete lineage.
+    fresh = (await replayRootedDatingExperiment(content)).datingRecord;
+  } else if (saved.method.id === 'ancestral-jc69' || saved.method.id === 'ancestral-reversible-dna') {
+    const { replayAncestralRecord } = await import('./analysis/ancestral-reconstruction');
+    fresh = (await replayAncestralRecord(content)).record;
+  } else if (saved.method.id === 'rooted-nj-ancestral') {
+    const { replayRootedAncestralExperiment } = await import('./analysis/phylogeny-rooting');
+    fresh = (await replayRootedAncestralExperiment(content)).record;
   } else if (saved.method.id === 'reference-codon-adaptation') {
     const { replayReferenceCodonExperiment } = await import('./analysis/codon-reference');
     fresh = (await replayReferenceCodonExperiment(content)).record;
