@@ -119,6 +119,8 @@ interface ProteinEvidenceSnapshot {
   phase: string;
   error: string | null;
 }
+const emptyEvidence = { reference: null, accepted: null, alignment: null, alignmentAccepted: null,
+  coordinates: null, coordinateAccepted: null, origin: null, verified: false };
 const cancelled = () => new DOMException('Protein evidence operation cancelled.', 'AbortError');
 const same = (a: unknown, b: unknown) => JSON.stringify(analysisJson(a)) === JSON.stringify(analysisJson(b));
 function abortable<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> {
@@ -137,8 +139,7 @@ export class ProteinEvidenceSession {
   private scope: object | null = null;
   private operation: AbortController | null = null;
   private readonly listeners = new Set<() => void>();
-  private snapshot: ProteinEvidenceSnapshot = { scope: null, reference: null, accepted: null, alignment: null, alignmentAccepted: null, coordinates: null, coordinateAccepted: null, origin: null,
-    verified: false, busy: false, phase: '', error: null };
+  private snapshot: ProteinEvidenceSnapshot = { scope: null, ...emptyEvidence, busy: false, phase: '', error: null };
   constructor(private readonly factory: () => ProteinEvidenceWorker) {}
   getSnapshot = (): ProteinEvidenceSnapshot => this.snapshot;
   subscribe = (listener: () => void): (() => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; };
@@ -151,7 +152,7 @@ export class ProteinEvidenceSession {
   setScope = (scope: object): void => {
     if (scope === this.scope) return;
     this.scope = scope; this.cancel();
-    this.publish({ scope, reference: null, accepted: null, alignment: null, alignmentAccepted: null, coordinates: null, coordinateAccepted: null, origin: null, verified: false, error: null, phase: '' });
+    this.publish({ scope, ...emptyEvidence, error: null, phase: '' });
   };
   cancel = (): void => {
     const old = this.operation; this.operation = null; old?.abort();
@@ -166,7 +167,9 @@ export class ProteinEvidenceSession {
     try {
       const captured = typeof input === 'function' ? input : structuredClone(input);
       const capturedOrigin = structuredClone(origin);
-      this.publish({ accepted: null, reference: null, alignment: null, alignmentAccepted: null, coordinates: null, coordinateAccepted: null, origin: null, verified: false, busy: true, error: null, phase: 'Reading exact protein inputs' });
+      // Reopening is atomic: keep the preceding source, settings and result until
+      // a complete replacement passes validation. A changed view scope still clears it.
+      this.publish({ busy: true, error: null, phase: 'Reading exact protein inputs' });
       if (!current()) return false;
       const request = await abortable(typeof captured === 'function'
         ? captured(owner.signal).then(value => structuredClone(value)) : Promise.resolve(captured), owner.signal);
@@ -291,19 +294,19 @@ export class ProteinEvidenceSession {
         catch (cause) { finish(undefined, cause instanceof Error ? cause : new Error(String(cause))); }
       });
       if (!current()) return false;
-      if (response.kind === 'reference') this.publish({ reference: response.reference, origin: capturedOrigin,
+      if (response.kind === 'reference') this.publish({ ...emptyEvidence, reference: response.reference, origin: capturedOrigin,
         phase: 'Reference loaded. Choose a protein and mapped chain, then analyze.' });
-      else if (response.kind === 'alignment') this.publish({ alignment: response.input, origin: capturedOrigin,
+      else if (response.kind === 'alignment') this.publish({ ...emptyEvidence, alignment: response.input, origin: capturedOrigin,
         phase: 'Alignment loaded. Choose a target protein record, then analyze.' });
-      else if (response.kind === 'coordinates') this.publish({ coordinates: response.input, origin: capturedOrigin,
+      else if (response.kind === 'coordinates') this.publish({ ...emptyEvidence, coordinates: response.input, origin: capturedOrigin,
         phase: 'Local mmCIF mapping validated. Inspect the chain, model and polymer offset, then analyze.' });
-      else if (response.kind === 'coordinate-experiment') this.publish({ coordinates: response.experiment.input, coordinateAccepted: response.experiment,
+      else if (response.kind === 'coordinate-experiment') this.publish({ ...emptyEvidence, coordinates: response.experiment.input, coordinateAccepted: response.experiment,
         origin: capturedOrigin, verified: response.verified,
         phase: response.verified ? 'Replay verified: fresh local mmCIF geometry agrees with the complete saved result.' : 'Local mmCIF geometry complete. Missing coordinates remain unavailable.' });
-      else if (response.kind === 'alignment-experiment') this.publish({ alignment: response.experiment.input, alignmentAccepted: response.experiment,
+      else if (response.kind === 'alignment-experiment') this.publish({ ...emptyEvidence, alignment: response.experiment.input, alignmentAccepted: response.experiment,
         origin: capturedOrigin, verified: response.verified,
         phase: response.verified ? 'Replay verified: fresh diversity and the saved complete result identity agree.' : 'Alignment analysis complete. Inspect observed counts and missing coverage.' });
-      else this.publish({ reference: response.experiment.reference, accepted: response.experiment, origin: capturedOrigin, verified: response.verified,
+      else this.publish({ ...emptyEvidence, reference: response.experiment.reference, accepted: response.experiment, origin: capturedOrigin, verified: response.verified,
         phase: response.verified ? 'Replay verified: fresh calculations and the saved complete result identity agree.' : 'Analysis complete. Inspect the observed coverage and missing residues.' });
       return true;
     } catch (cause) {

@@ -14,6 +14,9 @@ room. Unsaved changes are not included in an earlier snapshot.
 | Saved research workflows | The stopped command tape, its embedded genome bundle, expected outputs and parameters | Load and validate for review. Add bundled genomes and choose Replay separately; opening never executes commands. |
 | Reference-backed codon adaptation | Complete reference experiment with original sequence, annotations, reference counts and parameters | Rerun the existing reference-experiment verification before displaying scores. |
 | Explicit coding-alignment dN/dS | Complete accepted aligned CDS sequences, declared genetic code and homology evidence, effective comparison/window settings, counts, distances and result identity | Recompute the original codon comparison before accepting the saved result. Failed or cancelled reopening preserves the preceding accepted experiment. |
+| Mapped protein evidence | Complete versioned protein reference, observed alignment and coordinates, chain/assembly mapping, distance cutoff, sequence separation and every residue/contact result | Recompute the exact reference experiment. Reopened evidence is standalone and does not assert a match to the current genome or selected CDS. |
+| Supplied protein alignment | Exact aligned protein rows and source attribution, target record, observed counts, missingness and diversity | Recompute diversity from the embedded alignment and verify the full saved result identity. The selected genome does not supply or replace any rows. |
+| Local mmCIF geometry | Original mmCIF text, complete supplied protein sequence, source attribution, explicit chain/model/alternate-location mapping, polymer offset and geometry settings | Reparse the exact mapping and recompute every observed distance/contact before accepting the saved experiment. Missing coordinates remain unavailable. |
 | [Annotation-order synteny](SYNTENY_WORKFLOW.md) | Both ordered annotation sets, source metadata, every similarity-matrix cell, blocks and numerical evidence | Recompute and verify the complete annotation comparison without using or changing the current catalog selection. |
 | [Complete genome comparison](GENOME_COMPARISON_WORKFLOW.md) | Both complete genomes, original annotations, supplied codon counts, applied settings, every metric and exact diff or its unavailable reason | Recompute through the shared browser/native producer and restore all seven comparison tabs independently of the current repository. |
 | [Aligned DNA site compatibility](ALIGNMENT_COMPATIBILITY_WORKFLOW.md) | Exact aligned FASTA, source and homology declarations, original-column interval, exclusions, allele assignments and every paired haplotype count | Recompute all eligible site pairs from the embedded alignment before accepting a saved result; the current catalog selection is independent. |
@@ -32,6 +35,13 @@ unapplied draft edits. An import failure, numerical mismatch or cancellation
 cannot turn into a successful reopen. Competing input controls are disabled while
 a saved experiment is opening. Synthetic examples retain their synthetic source
 labels when saved and reopened; saving does not turn them into observed data.
+
+The protein workbenches are inside **Host Interactions**. Each input family has
+its own saved list, and all three are included in portable collection backups.
+A failed or cancelled protein reopen retains the preceding accepted source,
+settings and export. A deliberate change of genome, CDS or analysis settings
+still invalidates evidence for the old view; select a saved snapshot to reopen
+its self-contained inputs independently of the current genome.
 
 Open the corresponding panel after a reload, expand **Saved … on this device**,
 select the snapshot and choose **Open saved snapshot**. The catalog and unrelated

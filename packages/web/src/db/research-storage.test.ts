@@ -14,6 +14,9 @@ import { hostGeneWorkflowFixture } from '../../../core/src/analysis/host-gene-kn
 import { createCompatibilityExperiment, replayCompatibilityExperiment } from '../../../core/src/analysis/alignment-compatibility';
 import { executeAttachmentRequest, isProphageExcisionWork } from '../workers/ProphageAttachmentSession';
 import { executeCodonSelectionRequest } from '../workers/CodonSelectionSession';
+import proteinReference from '../../../../data/protein-references/lambda-lamb-v1.json';
+import { parseProteinReferenceBundle, parseProteinAlignmentFasta, prepareProteinCoordinateInput } from '../../../core/src/protein-reference';
+import { ProteinEvidenceSession, executeProteinEvidenceRequest, type ProteinEvidenceRequest } from '../workers/ProteinEvidenceSession';
 
 import { readLocalTextFile } from '../utils/fileSystem';
 
@@ -521,6 +524,80 @@ async function savedCollection(rows: Array<{ kind: ResearchSnapshotKind; name: s
 }
 
 describe('portable saved research collections', () => {
+  it('transfers all three protein input families and freshly verifies each in its actual worker before accepting a saved result', async () => {
+    const source = { kind: 'demo' as const, description: 'Independent protein arithmetic fixtures', reference: 'Literal alignment counts and 3-4-5 geometry' };
+    const alignment = parseProteinAlignmentFasta('>target\nA-CXG\n>h1\nA-CYG\n>h2\nC--ZX\n>h3\nXTC-W\n', 'Tiny protein MSA', source);
+    const cif = `data_geometry
+loop_
+_atom_site.group_PDB
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.label_asym_id
+_atom_site.label_seq_id
+_atom_site.auth_asym_id
+_atom_site.auth_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.occupancy
+_atom_site.pdbx_PDB_model_num
+ATOM C CA . ALA A 1 Z -2 ? 0 0 0 1 1
+ATOM C CA . ASP A 3 Z 10 A 3 4 0 1 1
+#
+`;
+    const coordinates = prepareProteinCoordinateInput(cif, '>private\nMKACDEFGH', 'literal.cif', { labelAsymId: 'A', proteinStart: 3 }, source);
+    const cases: Array<{ kind: ResearchSnapshotKind; request: ProteinEvidenceRequest; replay: 'replay' | 'replay-alignment' | 'replay-coordinates' }> = [
+      { kind: 'protein-structure', request: { kind: 'analyze', reference: await parseProteinReferenceBundle(proteinReference), options: { contactCutoffAngstrom: 15 } }, replay: 'replay' },
+      { kind: 'protein-alignment', request: { kind: 'analyze-alignment', input: alignment, options: { proteinId: 'target' } }, replay: 'replay-alignment' },
+      { kind: 'protein-coordinates', request: { kind: 'analyze-coordinates', input: coordinates, options: { contactCutoffAngstrom: 5, minSequenceSeparation: 1 } }, replay: 'replay-coordinates' },
+    ];
+    const rows: Array<{ kind: ResearchSnapshotKind; name: string; content: string }> = [{ kind: 'genomes', name: 'Original private sources', content }];
+    for (const item of cases) {
+      const result = await executeProteinEvidenceRequest(item.request);
+      if (!('experiment' in result)) throw new Error('Expected complete protein experiment');
+      const json = serializeAnalysisRecord(result.experiment.record);
+      for (const other of cases.filter(other => other.kind !== item.kind)) assert.throws(() => validateResearchSnapshotContent(other.kind, json), /match/);
+      rows.push({ kind: item.kind, name: 'Saved ' + item.kind, content: json });
+    }
+    const collection = await savedCollection(rows), original = await parseResearchCollection(collection);
+    await fixture(async ({ store }) => {
+      const preview = await store.previewCollection(collection); assert.equal(preview.additions, 4);
+      await store.importCollection(preview);
+      const reopened = new ResearchStorage('isolated-test');
+      for (const item of cases) {
+        const row = original.snapshots.find(row => row.kind === item.kind)!;
+        const saved = await reopened.read(row.id, item.kind); assert.equal(saved.content, row.content);
+        const scope = {}, session = new ProteinEvidenceSession(() => new Worker(new URL('../workers/protein-evidence.worker.ts', import.meta.url), { type: 'module' }));
+        session.activate(); session.setScope(scope);
+        const open = (text: string) => replaySavedResearch(new AbortController().signal, {
+          run: () => session.run(scope, { kind: item.replay, content: text }, { kind: 'saved-experiment', name: saved.name }),
+          cancel: session.cancel, error: () => session.getSnapshot().error,
+        });
+        const accepted = () => session.getSnapshot().accepted ?? session.getSnapshot().alignmentAccepted ?? session.getSnapshot().coordinateAccepted;
+        try {
+          await open(saved.content);
+          const first = accepted()!; assert.equal(session.getSnapshot().verified, true);
+          assert.equal(serializeAnalysisRecord(first.record), row.content);
+          if (item.kind === 'protein-structure') assert.equal(session.getSnapshot().accepted!.result.coverage.interchainContacts, 1);
+          if (item.kind === 'protein-alignment') assert.deepEqual(session.getSnapshot().alignmentAccepted!.result.residues[0].counts, { A: 2, C: 1 });
+          if (item.kind === 'protein-coordinates') assert.deepEqual(session.getSnapshot().coordinateAccepted!.result.contacts.map(row => row.distanceAngstrom), [5]);
+          const forged = structuredClone(first.record);
+          const field = item.kind === 'protein-structure' ? 'structure' : item.kind === 'protein-alignment' ? 'diversity' : 'geometry';
+          forged.fields[field].value = { invented: true };
+          const bad = await reopened.save(item.kind, 'Rehashed false result', serializeAnalysisRecord(await createAnalysisRecord(forged)));
+          await assert.rejects(open((await reopened.read(bad.id, item.kind)).content), /differ|recomput|identity/i);
+          assert.equal(accepted(), first);
+          assert.equal(serializeAnalysisRecord(accepted()!.record), row.content);
+          assert.deepEqual(session.getSnapshot().origin, { kind: 'saved-experiment', name: saved.name });
+        } finally { session.deactivate(); }
+      }
+      assert.equal((await reopened.list('genomes')).length, 1);
+      for (const row of original.snapshots) assert.deepEqual(await reopened.read(row.id, row.kind), row);
+    });
+  }, 20000);
   it('transfers exact aligned-CDS experiments with private genomes and recomputes rather than trusting saved counts', async () => {
     const original = await executeCodonSelectionRequest({ kind: 'analyze', input: {
       format: 'phage-explorer-codon-alignment', version: 1, name: 'Literal coding comparison',

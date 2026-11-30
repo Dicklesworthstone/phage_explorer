@@ -5,6 +5,8 @@ import type { PhageFull } from '../../../../core/src/types';
 import { exportProteinStructureTsv, exportProteinAlignmentTsv, type ProteinStructureOptions,
   type ProteinAlignmentExperiment, exportProteinCoordinateTsv, type ProteinCoordinateExperiment } from '../../../../core/src/analysis/tail-fiber-structure';
 import { ProteinEvidenceSession, readProteinEvidenceFile, type ProteinEvidenceExperiment, type ProteinEvidenceOrigin } from '../../workers/ProteinEvidenceSession';
+import { replaySavedResearch } from '../../db/research-storage';
+import { SavedResearchPanel } from './SavedResearchPanel';
 import { OverlayStatCard, OverlayStatGrid } from './primitives';
 
 function download(text: string, filename: string, type: string): void {
@@ -176,6 +178,8 @@ function ProteinAlignmentWorkbench({ context }: { context: object }): React.Reac
   const scope = useMemo(() => ({ context, revision }), [context, revision]);
   const snapshot = useSyncExternalStore(session.subscribe, session.getSnapshot, session.getSnapshot);
   const state = snapshot.scope === scope ? snapshot : null;
+  const [storageBusy, setStorageBusy] = useState(false);
+  const busy = !!state?.busy || storageBusy;
   const [loaded, setLoaded] = useState<{ context: object; input: ProteinAlignmentInput; origin: Extract<ProteinEvidenceOrigin, { name: string }> } | null>(null);
   const [description, setDescription] = useState(''), [reference, setReference] = useState(''), [demonstration, setDemonstration] = useState(false);
   useEffect(() => { session.activate(); return session.deactivate; }, [session]);
@@ -199,7 +203,7 @@ function ProteinAlignmentWorkbench({ context }: { context: object }): React.Reac
     <h4>Analyze your own aligned protein FASTA</h4>
     <p>Load 2–256 already aligned protein records to measure observed amino-acid diversity. No structure, embedding or known binding partner is required.
       {' '}Use canonical amino acids, X/B/Z/J for unknown residues and - for gaps. Files stay in this browser.</p>
-    <fieldset disabled={!!state?.busy}>
+    <fieldset disabled={busy}>
       <legend>Attribution for the next FASTA import</legend>
       <label>Alignment source description <input aria-label="Alignment source description" value={description} maxLength={512}
         placeholder="Defaults to the selected filename" onChange={event => setDescription(event.target.value)} /></label>
@@ -215,7 +219,7 @@ function ProteinAlignmentWorkbench({ context }: { context: object }): React.Reac
     {current && <p>Loaded alignment: {current.input.name} · {current.input.rows.length} records · {current.input.rows[0].alignedSequence.length} columns.
       {' '}Source: {current.input.source.description}; {current.input.source.kind === 'demo' ? 'teaching demonstration' : 'local data'}.
       {' '}It is independent of the current genome and selected gene.</p>}
-    <fieldset disabled={!current || !!state?.busy}>
+    <fieldset disabled={!current || busy}>
       <legend>Target protein record</legend>
       <label>Alignment target protein <select aria-label="Alignment target protein" value={proteinId} onChange={event => select(event.target.value)}>
         {current?.input.rows.map(row => <option key={row.id} value={row.id}>{row.id}{row.description ? ' — ' + row.description : ''}</option>)}
@@ -228,6 +232,13 @@ function ProteinAlignmentWorkbench({ context }: { context: object }): React.Reac
     {state?.busy && <button type="button" onClick={session.cancel}>Cancel alignment analysis</button>}
     {state?.phase && <p aria-live="polite">{state.phase}</p>}
     {state?.error && <p role="alert">{state.error}</p>}
+    <SavedResearchPanel kind="protein-alignment" suggestedName={(state?.alignmentAccepted?.input.name ?? 'Protein alignment') + ' · diversity'}
+      capture={state?.alignmentAccepted ? () => serializeAnalysisRecord(state.alignmentAccepted!.record) : null}
+      disabled={!!state?.busy} onActivityChange={setStorageBusy}
+      restore={(content, signal) => replaySavedResearch(signal, {
+        run: () => session.run(scope, { kind: 'replay-alignment', content }, { kind: 'saved-experiment', name: 'Saved protein alignment' }),
+        cancel: session.cancel, error: () => session.getSnapshot().error,
+      })} />
     {state?.alignmentAccepted && <ProteinAlignmentResults experiment={state.alignmentAccepted} verified={state.verified} />}
   </section>;
 }
@@ -313,6 +324,8 @@ function ProteinCoordinateWorkbench({ context }: { context: object }): React.Rea
   const scope = useMemo(() => ({ context, revision }), [context, revision]);
   const snapshot = useSyncExternalStore(session.subscribe, session.getSnapshot, session.getSnapshot);
   const state = snapshot.scope === scope ? snapshot : null;
+  const [storageBusy, setStorageBusy] = useState(false);
+  const busy = !!state?.busy || storageBusy;
   const [loaded, setLoaded] = useState<{ context: object; input: ProteinCoordinateInput } | null>(null);
   const [cif, setCif] = useState<File | null>(null), [protein, setProtein] = useState<File | null>(null);
   const [chain, setChain] = useState(''), [proteinStart, setProteinStart] = useState('1'), [model, setModel] = useState('1'), [alternate, setAlternate] = useState('');
@@ -343,7 +356,7 @@ function ProteinCoordinateWorkbench({ context }: { context: object }): React.Rea
     }, { kind: 'reference-file', name: coordinates.name });
   };
   const read = (file: File, replay: boolean) => {
-    setLoaded(null); setError(null);
+    setError(null);
     void session.run(scope, async () => {
       const content = await readProteinEvidenceFile(file, replay ? 'experiment' : 'coordinates');
       return replay ? { kind: 'replay-coordinates', content } : { kind: 'inspect-coordinates', input: JSON.parse(content) as ProteinCoordinateInput };
@@ -364,7 +377,7 @@ function ProteinCoordinateWorkbench({ context }: { context: object }): React.Rea
     <h4>Analyze your own mmCIF protein coordinates</h4>
     <p>Supply one protein FASTA and a local mmCIF file. Choose the exact label chain, model and polymer offset before calculating geometry.
       {' '}No receptor, embedding, publication or homolog alignment is required. Files stay in this browser.</p>
-    <fieldset disabled={!!state?.busy}>
+    <fieldset disabled={busy}>
       <legend>Local files and explicit sequence mapping</legend>
       <label>Local mmCIF file <input aria-label="Local mmCIF file" type="file" accept=".cif,.mmcif,text/plain"
         onChange={event => { invalidate(true); setCif(event.currentTarget.files?.[0] ?? null); }} /></label>
@@ -394,7 +407,7 @@ function ProteinCoordinateWorkbench({ context }: { context: object }): React.Rea
     <p>Limits: 4 MiB coordinate input, 128 KiB protein FASTA, 20,000 protein residues and 4,096 selected C-alpha atoms. Downloads retain private inputs.</p>
     {current && <p role="status">Validated local mapping: {current.protein.id}, label chain {current.structure.labelAsymId}, model {current.structure.model};
       {' '}label position 1 → protein position {current.structure.proteinStart}. This standalone input is independent of the current genome.</p>}
-    <fieldset disabled={!current || !!state?.busy}>
+    <fieldset disabled={!current || busy}>
       <legend>Local coordinate geometry settings</legend>
       <label>Local CA distance cutoff (Å) <input aria-label="Local CA distance cutoff" type="number" min=".001" max="30" step=".5" value={cutoff}
         onChange={event => { invalidate(false); setCutoff(event.target.value); }} /></label>
@@ -405,6 +418,16 @@ function ProteinCoordinateWorkbench({ context }: { context: object }): React.Rea
     {state?.busy && <button type="button" onClick={session.cancel}>Cancel local coordinate analysis</button>}
     {state?.phase && <p aria-live="polite">{state.phase}</p>}
     {(error || state?.error) && <p role="alert">{error || state?.error}</p>}
+    <SavedResearchPanel kind="protein-coordinates" suggestedName={(state?.coordinateAccepted?.input.name ?? 'Protein coordinates') + ' · geometry'}
+      capture={state?.coordinateAccepted ? () => serializeAnalysisRecord(state.coordinateAccepted!.record) : null}
+      disabled={!!state?.busy} onActivityChange={setStorageBusy}
+      restore={(content, signal) => {
+        setError(null);
+        return replaySavedResearch(signal, {
+          run: () => session.run(scope, { kind: 'replay-coordinates', content }, { kind: 'saved-experiment', name: 'Saved local protein coordinates' }),
+          cancel: session.cancel, error: () => session.getSnapshot().error,
+        });
+      }} />
     {state?.coordinateAccepted && <ProteinCoordinateResults experiment={state.coordinateAccepted} verified={state.verified} />}
   </section>;
 }
@@ -428,6 +451,8 @@ export function ProteinEvidencePanel({ repository, phage, selectedGeneId, inputs
   useEffect(() => { session.activate(); return session.deactivate; }, [session]);
   useEffect(() => { session.setScope(scope); }, [session, scope]);
   const state = snapshot.scope === scope ? snapshot : null;
+  const [storageBusy, setStorageBusy] = useState(false);
+  const busy = !!state?.busy || storageBusy;
   useEffect(() => {
     if (snapshot.scope !== scope || !snapshot.reference || !snapshot.origin || snapshot.origin.kind === 'current-cds') return;
     setLoaded({ context, reference: snapshot.reference, origin: snapshot.origin }); setMode('loaded');
@@ -473,12 +498,12 @@ export function ProteinEvidencePanel({ repository, phage, selectedGeneId, inputs
     <ProteinAlignmentWorkbench context={context} />
     <ProteinCoordinateWorkbench context={context} />
     <div style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap' }}>
-      <label>Load protein reference JSON <input aria-label="Load protein reference JSON" type="file" accept=".json,application/json"
+      <label>Load protein reference JSON <input aria-label="Load protein reference JSON" type="file" accept=".json,application/json" disabled={busy}
         onChange={event => { const file = event.currentTarget.files?.[0]; event.currentTarget.value = ''; if (file) read(file, 'reference'); }} /></label>
-      <label>Replay protein experiment JSON <input aria-label="Replay protein experiment JSON" type="file" accept=".json,application/json"
+      <label>Replay protein experiment JSON <input aria-label="Replay protein experiment JSON" type="file" accept=".json,application/json" disabled={busy}
         onChange={event => { const file = event.currentTarget.files?.[0]; event.currentTarget.value = ''; if (file) read(file, 'experiment'); }} /></label>
     </div>
-    <label>Protein evidence source <select aria-label="Protein evidence source" value={useLoaded ? 'loaded' : 'current'}
+    <label>Protein evidence source <select aria-label="Protein evidence source" value={useLoaded ? 'loaded' : 'current'} disabled={busy}
       onChange={event => changeMode(event.target.value as 'current' | 'loaded')}>
       <option value="current">Mapped CDS in current genome</option>
       <option value="loaded" disabled={!standalone}>Loaded standalone reference</option>
@@ -488,10 +513,10 @@ export function ProteinEvidencePanel({ repository, phage, selectedGeneId, inputs
       : inputs?.status === 'unavailable' ? inputs.reason : 'A verified current-genome reference is not available yet. You can load a standalone reference.'}</p>}
     {!useLoaded && current && !selectedMatches && <p>
       Select the mapped CDS before computing current-genome evidence. Selected gene: {selectedGeneId ?? 'none'}.
-      {' '}<button type="button" onClick={() => onSelectGene(current.gene.id)}>Select mapped protein CDS</button>
+      {' '}<button type="button" disabled={busy} onClick={() => onSelectGene(current.gene.id)}>Select mapped protein CDS</button>
     </p>}
     {useLoaded && <p>Loaded standalone reference: {standalone.reference.id}. It is independent of the current genome and selected gene.</p>}
-    <fieldset disabled={!reference || !!state?.busy}>
+    <fieldset disabled={!reference || busy}>
       <legend>Protein evidence settings</legend>
       <label>Protein <select aria-label="Reference protein" value={proteinId} disabled={!useLoaded}
         onChange={event => update({ proteinId: event.target.value, chain: 'auto' })}>
@@ -518,6 +543,16 @@ export function ProteinEvidencePanel({ repository, phage, selectedGeneId, inputs
     {state?.busy && <button type="button" onClick={session.cancel}>Cancel protein analysis</button>}
     {state?.phase && <p aria-live="polite">{state.phase}</p>}
     {(inputError || state?.error) && <p role="alert">{inputError || state?.error}</p>}
+    <SavedResearchPanel kind="protein-structure" suggestedName={(state?.accepted?.result.protein.accession ?? 'Mapped protein') + ' · residue evidence'}
+      capture={state?.accepted ? () => serializeAnalysisRecord(state.accepted!.record) : null}
+      disabled={!!state?.busy} onActivityChange={setStorageBusy}
+      restore={(content, signal) => {
+        setInputError(null);
+        return replaySavedResearch(signal, {
+          run: () => session.run(scope, { kind: 'replay', content }, { kind: 'saved-experiment', name: 'Saved mapped protein evidence' }),
+          cancel: session.cancel, error: () => session.getSnapshot().error,
+        });
+      }} />
     {state?.accepted && state.origin && <ProteinEvidenceResults experiment={state.accepted} origin={state.origin} verified={state.verified} />}
   </section>;
 }

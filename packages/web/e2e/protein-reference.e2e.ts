@@ -153,6 +153,26 @@ test('actual mapped CDS computes residue evidence, exports every row and replays
   const replayPath = await save('Export protein experiment JSON', 'replayed-protein-experiment.json');
   expect(JSON.parse(await readFile(replayPath, 'utf8'))).toEqual(record);
 
+  let library = workbench.locator('details[aria-label="Saved mapped protein experiments"]');
+  await library.locator('summary').click();
+  await library.getByLabel('Snapshot name', { exact: true }).fill('Mapped reference with all source coordinates');
+  await library.getByRole('button', { name: 'Save snapshot locally', exact: true }).click();
+  await expect(library.getByRole('status')).toContainText('Saved an immutable');
+  await page.reload(); await expectExplorerIdentity(page, testInfo);
+  overlay = await openReferences(page);
+  workbench = overlay.getByRole('region', { name: 'Protein evidence workbench', exact: true });
+  result = workbench.getByRole('region', { name: 'Protein evidence results', exact: true });
+  await expect(result).toHaveCount(0);
+  library = workbench.locator('details[aria-label="Saved mapped protein experiments"]');
+  await library.locator('summary').click();
+  await expect(library.getByLabel('Saved snapshot', { exact: true }).locator('option')).toHaveCount(2);
+  await library.getByLabel('Saved snapshot', { exact: true }).selectOption({ index: 1 });
+  await library.getByRole('button', { name: 'Open saved snapshot', exact: true }).click();
+  await expect(library.getByRole('status')).toContainText('recomputed and verified');
+  await expect(result).toContainText('Fresh replay verified');
+  await expect(result).toContainText('no current genome or selected CDS was verified');
+  expect(JSON.parse(await readFile(await save('Export protein experiment JSON', 'locally-reopened-protein-experiment.json'), 'utf8'))).toEqual(record);
+
   await workbench.getByLabel('Mapped protein chain', { exact: true }).selectOption('none');
   await expect(result).toHaveCount(0);
   await workbench.getByRole('button', { name: 'Analyze loaded protein reference', exact: true }).click();

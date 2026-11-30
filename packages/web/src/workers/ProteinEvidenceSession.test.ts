@@ -4,6 +4,7 @@ import snapshot from '../../../../data/protein-references/lambda-lamb-v1.json';
 import { createAnalysisRecord, serializeAnalysisRecord } from '../../../core/src/analysis-result';
 import { parseProteinReferenceBundle, parseProteinAlignmentFasta, PROTEIN_ALIGNMENT_LIMITS, prepareProteinCoordinateInput, PROTEIN_COORDINATE_LIMITS } from '../../../core/src/protein-reference';
 import { type ProteinStructureOptions } from '../../../core/src/analysis/tail-fiber-structure';
+import { replaySavedResearch } from '../db/research-storage';
 import {
   ProteinEvidenceSession, executeProteinEvidenceRequest, readProteinEvidenceFile,
   type ProteinEvidenceWorker, type ProteinEvidenceRequest, type ProteinEvidenceMessage, type ProteinEvidenceOrigin,
@@ -157,6 +158,73 @@ describe('owned protein evidence sessions', () => {
     workers[2].emit(await executeProteinEvidenceRequest(workers[2].requests[0]));
     assert.equal(await replacement, true); assert.equal(session.getSnapshot().accepted!.result.chain, null);
     session.deactivate();
+  });
+  it('retains accepted source and export across cancelled or mismatched saved replays, then replaces them atomically', async () => {
+    let created!: (worker: WorkerProbe) => void;
+    const nextWorker = () => new Promise<WorkerProbe>(resolve => { created = resolve; });
+    const scope = {}, session = new ProteinEvidenceSession(() => { const worker = new WorkerProbe(); created(worker); return worker; });
+    session.activate(); session.setScope(scope);
+    try {
+      const input = await request({ contactCutoffAngstrom: 15 });
+      const initialWorker = nextWorker(), first = session.run(scope, input, origin);
+      (await initialWorker).emit(await executeProteinEvidenceRequest(input));
+      assert.equal(await first, true);
+      const accepted = session.getSnapshot().accepted!;
+      const saved = serializeAnalysisRecord(accepted.record);
+      const open = (signal: AbortSignal, content = saved) => replaySavedResearch(signal, {
+        run: () => session.run(scope, { kind: 'replay', content }, { kind: 'saved-experiment', name: 'Saved reference' }),
+        cancel: session.cancel, error: () => session.getSnapshot().error,
+      });
+      const cancelWorker = nextWorker(), controller = new AbortController(), cancelled = open(controller.signal);
+      const stopped = await cancelWorker, late = stopped.onmessage!;
+      assert.equal(session.getSnapshot().accepted, accepted);
+      controller.abort(); await assert.rejects(cancelled, /cancel/i);
+      assert.equal(stopped.terminated, 1);
+      late({ data: await executeProteinEvidenceRequest({ kind: 'replay', content: saved }) } as MessageEvent<ProteinEvidenceMessage>);
+      assert.equal(session.getSnapshot().accepted, accepted);
+      assert.deepEqual(session.getSnapshot().origin, origin);
+      assert.equal(session.getSnapshot().verified, false);
+
+      const other = await executeProteinEvidenceRequest(await request({ contactCutoffAngstrom: 8 }));
+      if (other.kind !== 'experiment') throw new Error('Expected mapped experiment');
+      const wrongWorker = nextWorker(), mismatch = open(new AbortController().signal);
+      (await wrongWorker).emit({ ...other, verified: true });
+      await assert.rejects(mismatch, /saved identity/);
+      assert.equal(serializeAnalysisRecord(session.getSnapshot().accepted!.record), saved);
+      assert.equal(session.getSnapshot().accepted!.options.contactCutoffAngstrom, 15);
+      assert.deepEqual(session.getSnapshot().reference, accepted.reference);
+
+      const replayWorker = nextWorker(), replay = open(new AbortController().signal);
+      (await replayWorker).emit(await executeProteinEvidenceRequest({ kind: 'replay', content: saved }));
+      await replay;
+      assert.equal(session.getSnapshot().verified, true);
+      assert.deepEqual(session.getSnapshot().origin, { kind: 'saved-experiment', name: 'Saved reference' });
+      assert.equal(serializeAnalysisRecord(session.getSnapshot().accepted!.record), saved);
+      session.setScope({ repository: {} });
+      assert.equal(session.getSnapshot().accepted, null);
+      assert.equal(session.getSnapshot().origin, null);
+    } finally { session.deactivate(); }
+  });
+  it('keeps accepted results during file validation and clears every old family only after a new source is accepted', async () => {
+    const { workers, session, scope } = workspace();
+    try {
+      const input = await request(), first = session.run(scope, input, origin); await tick();
+      workers[0].emit(await executeProteinEvidenceRequest(input)); assert.equal(await first, true);
+      const accepted = session.getSnapshot().accepted!;
+      assert.equal(await session.run(scope, async () => { throw new Error('Unreadable replacement'); },
+        { kind: 'saved-experiment', name: 'Broken import' }), false);
+      assert.equal(session.getSnapshot().accepted, accepted);
+      assert.deepEqual(session.getSnapshot().origin, origin);
+      const replacement: ProteinEvidenceRequest = { kind: 'inspect-alignment', content: '>a\nAC\n>b\nAG\n',
+        name: 'Separate supplied alignment', source: { kind: 'demo', description: 'Synthetic acceptance fixture', reference: null } };
+      const pending = session.run(scope, replacement, { kind: 'reference-file', name: 'New alignment' }); await tick();
+      assert.equal(session.getSnapshot().accepted, accepted);
+      workers[1].emit(await executeProteinEvidenceRequest(replacement)); assert.equal(await pending, true);
+      assert.equal(session.getSnapshot().accepted, null); assert.equal(session.getSnapshot().reference, null);
+      assert.equal(session.getSnapshot().alignment!.name, 'Separate supplied alignment');
+      assert.equal(session.getSnapshot().coordinateAccepted, null);
+      assert.equal(session.getSnapshot().verified, false);
+    } finally { session.deactivate(); }
   });
 });
 
