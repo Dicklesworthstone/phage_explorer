@@ -456,7 +456,7 @@ interface SequenceIdentity {
 }
 
 /** Refuse live SQLite sidecars and concurrent replacement of the destination. */
-async function destinationIdentity(path: string): Promise<string | null> {
+export async function destinationIdentity(path: string): Promise<string | null> {
   for (const suffix of ['-wal', '-shm', '-journal']) {
     try {
       await lstat(path + suffix);

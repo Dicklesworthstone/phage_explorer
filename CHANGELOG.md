@@ -6,6 +6,22 @@ All notable changes to [Phage Explorer](https://github.com/Dicklesworthstone/pha
 
 ## Unreleased
 
+### Staged complete annotation and dataset publication
+
+- Run the catalog, ESM2, Pfam and atlas producers against one private candidate,
+  with an immutable checkpoint revision and an explicit Pfam release.
+- Verify current CDS ownership, full embedding/domain coverage including zero-hit
+  proteins, exact model/reference provenance, derived annotation counts, atlas
+  input hashes and SQLite/raw/gzip artifacts before publishing.
+- Publish source/TUI and web SQLite from identical verified bytes, retain
+  immutable generations and switch the web manifest last. Detect changed
+  destinations or live SQLite sidecars and roll back conventional aliases after
+  caught publication failures without overwriting a detected concurrent change.
+- Preserve prior publication on producer/validation failures and retain staged
+  candidates for diagnosis. Multiple conventional aliases are not jointly
+  crash-atomic.
+  [Required versions and command options](README.md#annotation-pipeline).
+
 ### Pangenome loci linked to original local sequences
 
 - Open a variant's reference locus or a selected node's original-coordinate span

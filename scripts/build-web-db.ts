@@ -70,7 +70,7 @@ export async function checkWebDatabase(outputDirectory: string, suppliedManifest
 }
 
 /** Hard-link a complete staged file without ever overwriting an existing generation. */
-async function publishImmutable(stagedPath: string, output: string, artifact: DatabaseArtifact): Promise<void> {
+export async function publishImmutable(stagedPath: string, output: string, artifact: DatabaseArtifact): Promise<void> {
   const path = join(output, artifact.path);
   await mkdir(dirname(path), { recursive: true });
   try { await link(stagedPath, path); }

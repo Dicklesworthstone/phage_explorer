@@ -1034,14 +1034,41 @@ The SQLite database includes extensive precomputed annotations, enabling instant
 
 ### Annotation Pipeline
 
-Core annotations are built by `bun run build:db`; run `bun run build:db:annotated` for the complete ESM2 + Pfam database:
+Core annotations are built by `bun run build:db`. The complete ESM2 + Pfam
+pipeline requires explicit reference versions. Set `ESM_REVISION` to the selected
+checkpoint's immutable 40-character commit and `PFAM_RELEASE` to its numeric
+Pfam release, then run:
+
+```bash
+bun run build:db:annotated \
+  --esm-revision "$ESM_REVISION" \
+  --pfam-release "$PFAM_RELEASE"
+```
+
+The complete pipeline runs every producer against one private staging database:
+
 1. **NCBI fetch** → Raw sequences and gene annotations
 2. **Heuristic scans** → Anti-CRISPR / anti-RM / anti-Abi defense-system predictions
 3. **Intrinsic codon metrics** → Nc (effective number of codons), per-gene intrinsic CAI, and host-specific tAI for available host tRNA pools
 4. **Protein embeddings** → `bun run build:esm2` downloads the public 8M-parameter ESM2 checkpoint and stores mean-pooled 320-dimensional vectors
 5. **Pfam domains** → `bun run build:pfam` scans all proteins locally with PyHMMER and Pfam-A
 6. **Protein atlas** → `bun run build:atlas` recomputes UMAP coordinates and HDBSCAN clusters from the validated ESM2 vectors before the database is published
-7. **SQLite build** → Indexed, compressed database (~10 MB with both embedding sets and domain hits)
+7. **Verified publication** → Validate current CDS identities, complete ESM2 and Pfam coverage, exact reference versions, derived annotation counts and atlas input hashes; prepare and verify raw SQLite, gzip and immutable web artifacts before replacing the published dataset
+
+By default, publication updates `phage.db` and `packages/web/public`. Override
+these with `--output` and `--web-output`. The source/TUI database and web SQLite
+receive identical verified bytes. Existing immutable generations stay available,
+and the web manifest switches last. Producer or validation failures preserve the
+previous published files; caught publication errors restore conventional aliases
+after checking for concurrent changes. This is not a promise of atomic replacement
+of several files across a process or machine crash. Staged candidates and prior
+snapshots are retained for inspection.
+
+Optional controls include `--esm-model`, `--batch-size`, `--cpus`, `--e-value`,
+`--pfam` and `--tropism`. The default Pfam cache filename includes the requested
+release. A custom existing HMM needs its checksum-bound `.source.json` provenance;
+an unversioned cache is refused. Live SQLite sidecars and destinations changed
+during annotation also block publication.
 
 Atlas generation writes only the database named by `--database` (default `phage.db`).
 It verifies current CDS and embedding identities, records model revision, vector
