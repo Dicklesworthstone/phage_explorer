@@ -193,6 +193,20 @@ phage-explorer epistasis replay assay-evidence.json --format tsv --section pairs
 phage-explorer epistasis replay assay-evidence.json --format tsv --section observations --output observations.tsv
 ```
 
+Saved assay evidence also works with the shared standalone replay command:
+
+```sh
+phage-explorer workflow replay-experiment --input assay-evidence.json --output verified-evidence.json
+phage-explorer workflow replay-experiment --input assay-evidence.json --format tsv --output contrasts.tsv
+```
+
+This route recomputes the embedded observations and original sampling settings
+before reporting verification or writing a new file. Its JSON preserves the
+complete record; its TSV retains the assay source, units, scale, replicate
+design, missing controls and uncertainty. Existing paths are never overwritten.
+Use the dedicated `epistasis` command's `--section observations` option for the
+complete observation table.
+
 For a plain CSV or TSV, put all dataset fields except observations in a metadata
 JSON file. The command never derives assay scale, pairing or protein identity
 from a filename or column values:

@@ -6,6 +6,15 @@ All notable changes to [Phage Explorer](https://github.com/Dicklesworthstone/pha
 
 ## Unreleased
 
+### Measured assays in shared standalone replay
+
+- Accept measured epistasis evidence in `workflow replay-experiment`, using the
+  existing assay engine to recompute all saved results and sampling settings.
+- Export the complete verified JSON or contrast TSV with source declarations,
+  units, replicate design and unavailable evidence preserved. Reject changed
+  numerical evidence and unsupported exports before creating a destination.
+  [Assay replay commands](docs/EPISTASIS_ASSAY_WORKFLOW.md#native-command-and-table-input).
+
 ### Catalog topology through analysis and portable captures
 
 - Retain accession/version-matched source topology through native, browser and

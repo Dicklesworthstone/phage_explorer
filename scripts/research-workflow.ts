@@ -367,7 +367,9 @@ replay-experiment accepts self/pairwise dot-plot, restriction-digest, portable
 GC-skew v2, linear/circular exact-repeat-pairs, RNA maximum-pairing intervals,
 attachment integration, declared prophage excision, mosaic reference-similarity, annotation-order synteny, aligned-DNA site compatibility, sourced spacer-comparison, reference protein-structure,
 supplied protein-alignment diversity, aligned-codon dN/dS, abundance CLR/NMF,
-plaque-count-growth, corrected-PFU growth and measured inactivation JSON. Supplied
+plaque-count-growth, corrected-PFU growth, measured inactivation and measured
+epistasis-assay JSON. Measured epistasis TSV retains the supplied assay units,
+scale, replicate design, source declarations and unavailable contrasts. Supplied
 protein alignment TSV preserves every target residue, alignment column and missing
 observation; codon and abundance replay export complete JSON only. Abundance
 versions 1 and 2 retain their original complete-sample and missingness semantics.

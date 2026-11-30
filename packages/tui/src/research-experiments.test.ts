@@ -15,6 +15,7 @@ import { exportAttachmentProductsFasta, replayAttachmentExperiment, replayPropha
 import { createAnalysisRecord, parseAnalysisRecord, serializeAnalysisRecord, type AnalysisRecord } from '../../core/src/analysis-result';
 import { analyzeCodonSelection, createCodonSelectionRecord, type CodonAlignmentInput, type CodonSelectionResult } from '../../core/src/analysis/codon-selection';
 import { analyzeAbundanceDataset, createAbundanceAnalysisRecord, type AbundanceDataset, type AbundanceAssociation } from '../../core/src/analysis/abundance';
+import { createEpistasisAssayExperiment, type EpistasisAssayDataset, type EpistasisAssayResult } from '../../core/src/analysis/epistasis-evidence';
 import { parseWorkflowCommand, researchWorkflowMain, runTerminalResearchWorker,
   type TerminalWorker, type WorkflowRuntime } from '../../../scripts/research-workflow';
 import { executeTerminalResearchRequest, validateTerminalResearchRequest,
@@ -43,6 +44,76 @@ async function workspace() { return mkdtemp(join(tmpdir(), 'phage-experiment-tes
 async function absent(path: string) {
   await assert.rejects(lstat(path), (cause: NodeJS.ErrnoException) => cause.code === 'ENOENT');
 }
+
+async function measuredAssayRecord(): Promise<AnalysisRecord> {
+  const dataset: EpistasisAssayDataset = {
+    format: 'phage-explorer-epistasis-assay', version: 1, name: 'Independent four-genotype control',
+    source: { kind: 'demo', description: 'Hand-derived arithmetic, not biological measurements', reference: null, license: 'CC0-1.0' },
+    protein: { id: 'Private peptide source sentinel', accession: null, sequence: 'ACD' },
+    assay: { name: 'Declared synthetic response', units: 'response units', conditions: 'Two independent observations per genotype',
+      scale: 'identity', replicateDesign: 'independent' },
+    observations: ['WT', 'A1V', 'C2S', 'A1V:C2S'].flatMap((variant, index) => [-1, 1].map((delta, replicate) => ({
+      variant, replicateId: 'rep-' + replicate, value: [10, 12, 13, 18][index] + delta,
+    }))),
+  };
+  return (await createEpistasisAssayExperiment(dataset, { bootstrapSamples: 200, seed: 17 })).record;
+}
+
+describe('native measured epistasis experiment replay', () => {
+  it('recomputes supplied assay contrasts in the owned worker with exact source and sampling identities', async () => {
+    const record = await measuredAssayRecord(), content = serializeAnalysisRecord(record);
+    const replay = await runTerminalResearchWorker({ type: 'replay-experiment', content, outputFormat: 'json' }, signal());
+    assert(replay.type === 'experiment-replayed');
+    assert.equal(replay.exportText, content); assert.equal(replay.report.verified, true);
+    assert.equal(replay.report.method.id, 'measured-epistasis-assay'); assert.equal(replay.report.method.version, '1');
+    assert.equal(replay.report.inputRecordSha256, createHash('sha256').update(content).digest('hex'));
+    const restored = await parseAnalysisRecord(replay.exportText!);
+    const result = restored.fields.result.value as unknown as EpistasisAssayResult;
+    // Independently specified arithmetic: 18 - 12 - 13 + 10 = 3. Each mean
+    // has variance 1 from two observations at mean +/- 1, giving SE sqrt(4).
+    assert.equal(result.pairs.length, 1); assert.equal(result.pairs[0].contrast, 3);
+    assert.equal(result.pairs[0].standardError, 2); assert.equal(result.pairs[0].expectedDouble, 15);
+    assert.equal(result.options.bootstrapSamples, 200); assert.equal(result.options.seed, 17);
+    assert.equal(result.pairs[0].interval95, null); // Two units cannot support the method's bootstrap interval.
+    assert.deepEqual(restored.inputs, record.inputs); assert.deepEqual(restored.references, record.references);
+    assert(!JSON.stringify(replay.report).includes('Private peptide source sentinel'));
+  });
+
+  it('exports useful TSV through the CLI without overwriting inputs or existing results', async () => {
+    const dir = await workspace(), input = join(dir, 'assay.json'), output = join(dir, 'assay.tsv');
+    const content = serializeAnalysisRecord(await measuredAssayRecord()); await writeFile(input, content);
+    const replay = await invoke(['replay-experiment', '--input', input, '--format', 'tsv', '--output', output]);
+    assert.equal(replay.code, 0, replay.error); assert.equal(JSON.parse(replay.output).verified, true);
+    const table = await readFile(output, 'utf8');
+    assert.match(table, /# scale=identity; replicate_design=independent; contrast_units="response units"/);
+    const lines = table.trimEnd().split('\n').filter(line => !line.startsWith('#'));
+    const columns = lines[0].split('\t'), row = lines[1].split('\t');
+    assert.equal(row[columns.indexOf('double_variant')], 'A1V:C2S');
+    assert.equal(row[columns.indexOf('interaction_contrast')], '3');
+    assert.equal(row[columns.indexOf('standard_error')], '2');
+    const duplicate = await invoke(['replay-experiment', '--input', input, '--format', 'tsv', '--output', output]);
+    assert.equal(duplicate.code, 1); assert.equal(duplicate.output, ''); assert.equal(await readFile(output, 'utf8'), table);
+    const fasta = join(dir, 'assay.fasta');
+    const unsupported = await invoke(['replay-experiment', '--input', input, '--format', 'fasta', '--output', fasta]);
+    assert.equal(unsupported.code, 1); assert.equal(unsupported.output, ''); await absent(fasta);
+    assert.equal(await readFile(input, 'utf8'), content);
+  });
+
+  it('rejects rehashed false contrasts, sampling intervals, references and source labels', async () => {
+    const record = await measuredAssayRecord();
+    for (const change of [
+      (copy: AnalysisRecord) => { (copy.fields.result.value as unknown as EpistasisAssayResult).pairs[0].contrast = 0; },
+      (copy: AnalysisRecord) => { (copy.fields.result.value as unknown as EpistasisAssayResult).pairs[0].interval95 = [3, 3]; },
+      (copy: AnalysisRecord) => { copy.references[0].version = 'changed'; },
+      (copy: AnalysisRecord) => { copy.inputs[0].source = 'local'; },
+      (copy: AnalysisRecord) => { copy.method.version = '999'; },
+    ]) {
+      const content = await resign(record, change);
+      await parseAnalysisRecord(content); // A valid self-consistent hash is insufficient.
+      await assert.rejects(runTerminalResearchWorker({ type: 'replay-experiment', content, outputFormat: 'json' }, signal()));
+    }
+  });
+});
 
 async function codonRecord(): Promise<AnalysisRecord> {
   const input: CodonAlignmentInput = {
