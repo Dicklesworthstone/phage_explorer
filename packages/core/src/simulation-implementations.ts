@@ -66,12 +66,17 @@ export function capsidRadiusNm(morphology?: string | null): number {
 // ===========================================================================
 
 /** Constants for the simplified spherical-shell teaching model. */
-/** Thermal energy at 25 degrees C, in pN*nm. */
-const KBT_PN_NM = 4.11;
-/** DNA persistence length in nm (Hagerman 1988; Bustamante et al. 1994). */
-const PERSISTENCE_LENGTH_NM = 50;
-/** Rise per base pair for B-form DNA, in nm. */
-const RISE_PER_BP_NM = 0.34;
+export const PACKAGING_MODEL_CONSTANTS = {
+  referenceTemperatureK: 298.15,
+  thermalEnergyPnNm: 4.11,
+  persistenceLengthNm: 50,
+  risePerBpNm: 0.34,
+  interactionEnergyPerLengthPn: 380.84,
+  pascalsPerAtm: 101325,
+} as const;
+const KBT_PN_NM = PACKAGING_MODEL_CONSTANTS.thermalEnergyPnNm;
+const PERSISTENCE_LENGTH_NM = PACKAGING_MODEL_CONSTANTS.persistenceLengthNm;
+const RISE_PER_BP_NM = PACKAGING_MODEL_CONSTANTS.risePerBpNm;
 /** Minimum center-to-center spacing in the non-overlapping duplex teaching model. */
 export const PACKAGING_MIN_SPACING_NM = 2;
 /**
@@ -80,7 +85,7 @@ export const PACKAGING_MIN_SPACING_NM = 2;
  * from Purohit's minimized-spacing model. Its historical tuning is not a
  * biological calibration or a sourced solvent-specific interaction potential.
  */
-const REPULSION_PER_LENGTH_PN = 380.84;
+const REPULSION_PER_LENGTH_PN = PACKAGING_MODEL_CONSTANTS.interactionEnergyPerLengthPn;
 
 function packagingDomain(bpPackaged: number, genomeLengthBp: number, radius: number, ionicStrengthM: number): void {
   if (![bpPackaged, genomeLengthBp, radius, ionicStrengthM].every(Number.isFinite) ||
@@ -106,9 +111,27 @@ function interaxialSpacingNm(packedLengthNm: number, volumeNm3: number): number 
  * The 0.304 nm numerator is the standard result for water at 25 C with ionic
  * strength in mol/L, and is the figure the README quotes.
  */
-export function debyeLengthNm(ionicStrengthM: number): number {
+export function debyeLengthNm(ionicStrengthM: number, temperatureK: number = PACKAGING_MODEL_CONSTANTS.referenceTemperatureK): number {
   if (!Number.isFinite(ionicStrengthM) || ionicStrengthM <= 0) throw new Error('Ionic strength must be finite and positive in mol/L.');
-  return 0.304 / Math.sqrt(ionicStrengthM);
+  if (!Number.isFinite(temperatureK) || temperatureK <= 0) throw new Error('Temperature must be finite and positive in kelvin.');
+  // Temperature scaling holds water's dielectric constant at the reference
+  // value. It does not model temperature-dependent solvent chemistry.
+  return 0.304 / Math.sqrt(ionicStrengthM) * Math.sqrt(temperatureK / PACKAGING_MODEL_CONSTANTS.referenceTemperatureK);
+}
+
+/** Maximum contour length at the model's non-overlapping 2 nm lattice spacing. */
+export function packagingCapacityBp(radiusNm: number): number {
+  if (!Number.isFinite(radiusNm) || radiusNm <= 0) throw new Error('Capsid radius must be finite and positive in nm.');
+  return 2 * (4 * Math.PI * radiusNm ** 3 / 3) /
+    (Math.sqrt(3) * PACKAGING_MIN_SPACING_NM ** 2 * RISE_PER_BP_NM);
+}
+
+/** Declared linear load-speed approximation, shared by both packaging views. */
+export function packagingMotorVelocityBpPerSec(forcePn: number, motor: { velocity: number; stallForce: number }): number {
+  if (![forcePn, motor.velocity, motor.stallForce].every(Number.isFinite) || forcePn < 0 || motor.velocity <= 0 || motor.stallForce <= 0) {
+    throw new Error('Packaging motor requires a nonnegative load and positive finite unloaded velocity and stall force.');
+  }
+  return motor.velocity * Math.max(0, 1 - forcePn / motor.stallForce);
 }
 
 /**
@@ -140,28 +163,47 @@ function meanSpoolRadiusNm(capsidRadiusNm: number, fillFraction: number): number
  * uniform hexagonal spacing is derived from the spherical volume. No sequence,
  * measured per-phage geometry or solvent calibration is supplied.
  */
-export function packagingEnergyPnNm(
+export interface PackagingEnergyComponents {
+  bendingPnNm: number;
+  interactionPnNm: number;
+  totalPnNm: number;
+}
+
+export function packagingEnergyComponentsPnNm(
   bpPackaged: number,
   genomeLengthBp: number,
   capsidRadiusNm: number,
-  ionicStrengthM: number
-): number {
+  ionicStrengthM: number,
+  temperatureK: number = PACKAGING_MODEL_CONSTANTS.referenceTemperatureK
+): PackagingEnergyComponents {
   packagingDomain(bpPackaged, genomeLengthBp, capsidRadiusNm, ionicStrengthM);
-  if (bpPackaged <= 0 || genomeLengthBp <= 0) return 0;
+  const lambda = debyeLengthNm(ionicStrengthM, temperatureK);
+  if (bpPackaged <= 0 || genomeLengthBp <= 0) return { bendingPnNm: 0, interactionPnNm: 0, totalPnNm: 0 };
 
   const packedLengthNm = bpPackaged * RISE_PER_BP_NM;
   const volumeNm3 = (4 / 3) * Math.PI * Math.pow(capsidRadiusNm, 3);
   const fill = bpPackaged / genomeLengthBp;
 
   const rEff = meanSpoolRadiusNm(capsidRadiusNm, fill);
-  const bendingPerNm = (PERSISTENCE_LENGTH_NM * KBT_PN_NM) / (2 * rEff * rEff);
+  const thermalEnergy = KBT_PN_NM * (temperatureK / PACKAGING_MODEL_CONSTANTS.referenceTemperatureK);
+  const bendingPerNm = (PERSISTENCE_LENGTH_NM * thermalEnergy) / (2 * rEff * rEff);
 
   const ds = interaxialSpacingNm(packedLengthNm, volumeNm3);
-  const lambda = debyeLengthNm(ionicStrengthM);
   const elecPerNm = REPULSION_PER_LENGTH_PN * Math.exp(-ds / lambda);
-  const energy = packedLengthNm * (bendingPerNm + elecPerNm);
-  if (!Number.isFinite(energy)) throw new Error('Packaging inputs exceed the supported numerical domain.');
-  return energy;
+  const bendingPnNm = packedLengthNm * bendingPerNm, interactionPnNm = packedLengthNm * elecPerNm;
+  const totalPnNm = bendingPnNm + interactionPnNm;
+  if (!Number.isFinite(totalPnNm)) throw new Error('Packaging inputs exceed the supported numerical domain.');
+  return { bendingPnNm, interactionPnNm, totalPnNm };
+}
+
+export function packagingEnergyPnNm(
+  bpPackaged: number,
+  genomeLengthBp: number,
+  capsidRadiusNm: number,
+  ionicStrengthM: number,
+  temperatureK: number = PACKAGING_MODEL_CONSTANTS.referenceTemperatureK
+): number {
+  return packagingEnergyComponentsPnNm(bpPackaged, genomeLengthBp, capsidRadiusNm, ionicStrengthM, temperatureK).totalPnNm;
 }
 
 export interface PackagingState {
@@ -184,7 +226,7 @@ export interface PackagingState {
 }
 
 /** Pascals per atmosphere. */
-const PA_PER_ATM = 101325;
+const PA_PER_ATM = PACKAGING_MODEL_CONSTANTS.pascalsPerAtm;
 
 /**
  * Packaging force and pressure at a given fill.
@@ -203,7 +245,8 @@ export function packagingStateAt(
   genomeLengthBp: number,
   morphology?: string | null,
   ionicStrengthM = 0.1,
-  radiusOverrideNm?: number
+  radiusOverrideNm?: number,
+  temperatureK: number = PACKAGING_MODEL_CONSTANTS.referenceTemperatureK
 ): PackagingState {
   const radius = radiusOverrideNm ?? capsidRadiusNm(morphology);
   if (!Number.isFinite(bpPackaged)) throw new Error('Packaged length must be finite.');
@@ -213,9 +256,10 @@ export function packagingStateAt(
   const contourLengthNm = clamped * RISE_PER_BP_NM;
   const volumeNm3 = (4 / 3) * Math.PI * Math.pow(radius, 3);
   const rEff = meanSpoolRadiusNm(radius, fill);
-  const bendPerNm = PERSISTENCE_LENGTH_NM * KBT_PN_NM / (2 * rEff * rEff);
+  const thermalEnergy = KBT_PN_NM * (temperatureK / PACKAGING_MODEL_CONSTANTS.referenceTemperatureK);
+  const bendPerNm = PERSISTENCE_LENGTH_NM * thermalEnergy / (2 * rEff * rEff);
   const spacing = clamped > 0 ? interaxialSpacingNm(contourLengthNm, volumeNm3) : null;
-  const debye = debyeLengthNm(ionicStrengthM);
+  const debye = debyeLengthNm(ionicStrengthM, temperatureK);
   const interactionPerNm = spacing === null ? 0 : REPULSION_PER_LENGTH_PN * Math.exp(-spacing / debye);
   const spacingRatio = spacing === null ? 0 : spacing / (2 * debye);
   const forcePn = genomeLengthBp === 0 ? 0
@@ -838,13 +882,12 @@ function packagingInputs(params: Record<string, number | boolean | string>) {
   if (typeof params.mode !== 'string' || !Object.hasOwn(PACKAGING_MOTORS, params.mode)) throw new Error('Unsupported packaging motor preset.');
   const genomeLengthBp = Number(params.genomeKb) * 1000;
   const radius = Number(params.capsidRadius), ionicM = Number(params.ionic) / 1000;
-  const volume = 4 * Math.PI * radius ** 3 / 3;
   // Uniform hexagonal DNA cylinders may not overlap: d >= 2 nm.
-  const capacityBp = 2 * volume / (Math.sqrt(3) * PACKAGING_MIN_SPACING_NM ** 2 * RISE_PER_BP_NM);
+  const capacityBp = packagingCapacityBp(radius);
   const motor = PACKAGING_MOTORS[params.mode as keyof typeof PACKAGING_MOTORS];
   const physics = (bp: number) => packagingStateAt(bp, genomeLengthBp, null, ionicM, radius);
   // Declared linear load-speed approximation, not a fit to a motor assay.
-  const velocity = (force: number) => motor.velocity * Math.max(0, 1 - force / motor.stallForce);
+  const velocity = (force: number) => packagingMotorVelocityBpPerSec(force, motor);
   return { genomeLengthBp, capacityBp, motor, physics, velocity };
 }
 

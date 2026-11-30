@@ -6,6 +6,24 @@ All notable changes to [Phage Explorer](https://github.com/Dicklesworthstone/pha
 
 ## Unreleased
 
+### Consistent packaging energetics and force-driven ejection
+
+- Use the same two-term stored-energy model for the browser cursor, full-load
+  summary, force curve and ejection calculation. Shared geometry, salt and
+  temperature controls affect both browser views; temperature now changes the
+  stated thermal-energy and screening terms.
+- Compute osmotic opposition as pressure times an explicit excluded DNA area.
+  Expose assumed mobility and observation duration, report the actual terminal
+  sample, and distinguish completed ejection from force balance, elapsed-window
+  and numerical-budget limits. Unfinished trajectories have no completion time.
+- Replace unsupported viability and rupture scores with quantitative motor-stall
+  and non-overlap-capacity outcomes. The supported curve remains available when
+  the requested full genome cannot fit. Geometry and motor presets remain
+  explicit teaching assumptions.
+- Download complete versioned JSON with every numerical input, model equation,
+  constant, force-curve row and recorded ejection sample for direct recomputation.
+  [Model, controls and limits](README.md#6-packaging-motor-pressure-gauge).
+
 ### Combined local protein alignment and coordinate evidence
 
 - Attach an already aligned protein FASTA to ordinary mmCIF coordinates, with
@@ -21,6 +39,7 @@ All notable changes to [Phage Explorer](https://github.com/Dicklesworthstone/pha
   combined evidence uses version 2. Geometry and diversity do not infer binding,
   evolutionary constraint or mutation effects.
   [Workflow and commands](README.md#analyze-local-protein-coordinates).
+  [Implementation](https://github.com/Dicklesworthstone/phage_explorer/commit/24f8bffdc94ec23be698f47ba11e6dbcff028ce2).
 
 ### Standalone reopening and local saving of CDS/protein exports
 

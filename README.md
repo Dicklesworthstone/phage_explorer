@@ -883,14 +883,33 @@ The display shows actual trajectory history, packaged bases, velocity, load,
 pressure, nominal ATP and the stop reason. Parameter edits restart the model;
 terminal controls include parameter selection/editing, pause, step and reset.
 
-**Cursor and saved experiments:** The browser cursor-state tab, terminal `V`
-overlay and live motor share this energy law. Cursor views withhold force and
-pressure beyond the non-overlap limit. The separate capsid-energetics tab has its
-own model and assumptions. Version-2 motor exports preserve exact inputs,
-parameters and accepted steps for fresh replay; older motor records require a new
-run. Controls allow 0.001–5,000 kb, 10–60 nm radius and 1–200 mM ionic strength.
-Using a selected genome's exact length does not establish that a spherical dsDNA
-packaging model applies to its virion.
+**Cursor and complete scenarios:** The browser cursor-state tab, packaging/ejection
+tab, terminal `V` overlay and live motor share this energy law. The browser tabs
+share spherical geometry, monovalent salt, magnesium chloride and temperature
+controls. Ideal MgCl2 contributes `3c` to ionic strength. Temperature scales
+thermal energy and Debye length while the model holds persistence length,
+dielectric constant and interaction amplitude fixed. These are declared modeling
+assumptions. Loads beyond the 2 nm non-overlap limit are unavailable; the supported
+portion of the force curve remains visible.
+
+**Ejection:** The complete scenario uses the stored-energy force against external
+osmotic pressure times an explicitly assumed excluded DNA area, following the
+force-balance relationship in [Purohit et al. (2005)](https://pmc.ncbi.nlm.nih.gov/articles/PMC1305160/).
+Constant mobility is a user-controlled assumption. Motor stall, geometric
+capacity, osmotic force balance, observation-window expiry and numerical step
+limits have separate outcomes. Completion time is unavailable when completion
+has not occurred; elapsed time and the actual terminal trajectory sample remain
+visible. These calculations do not infer viability, rupture pressure or infection.
+
+**Exports:** Download the complete scenario as JSON, including model identity
+`spherical-dsdna-packaging` version `2.0.0`, equations, constants, assumptions,
+exact inputs, all force-curve rows and every recorded ejection sample.
+`calculatePackagingEnergetics(saved.inputs)` recomputes the numerical scenario
+without a catalog. The separate version-2 live-motor experiment format preserves
+exact inputs, parameters and accepted steps for verified replay; older motor
+records require a new run. Live-motor controls allow 0.001–5,000 kb, 10–60 nm
+radius and 1–200 mM ionic strength. Using a selected genome's exact length does
+not establish that a spherical dsDNA packaging model applies to its virion.
 
 ### 7. Evolution Replay
 **Model:** Molecular clock with mutations and genetic drift

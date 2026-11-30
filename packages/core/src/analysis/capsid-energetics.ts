@@ -1,620 +1,333 @@
 /**
- * capsid-energetics.ts
- *
- * Roadmap #32: Capsid Packaging & Ejection Energetics Simulator
- *
- * Simulates the complete biophysical thermodynamics of DNA packaging and ejection:
- * 1. Worm-Like Chain (WLC) model for DNA elasticity under high confinement.
- * 2. Three competing free energy components:
- *    - Bending energy in concentric inverse-spool geometries
- *    - Entropic confinement free energy in the Odijk regime
- *    - Electrostatic phosphate backbone repulsion using Debye-Hückel screening
- *      (modulated by ionic strength and divalent Mg2+ cations).
- * 3. Pressure calculations (reaching 30-60 atm inside the capsid).
- * 4. Force-extension curves across packaging fill fraction.
- * 5. Time-resolved ejection dynamics into host cytoplasm against counter-osmotic pressure.
- * 6. Viability and capsid burst pressure limits.
+ * A versioned, uncalibrated dsDNA teaching scenario built on the same spherical
+ * energy law as the cursor and packaging motor. No viability, rupture pressure,
+ * measured geometry, or host-cell injection outcome is inferred from a name.
  */
-
 import type { PhageFull } from '../types';
+import {
+  capsidRadiusNm, debyeLengthNm, packagingCapacityBp, packagingEnergyComponentsPnNm,
+  packagingMotorVelocityBpPerSec, packagingStateAt, PACKAGING_MIN_SPACING_NM,
+  PACKAGING_MODEL_CONSTANTS,
+} from '../simulation-implementations';
 
-export type CapsidMorphology = 'icosahedral' | 'prolate' | 'filamentous';
-export type PackagingStrategy = 'headful' | 'cos-site' | 'pac-site' | 'protein-primed';
+export const PACKAGING_ENERGETICS_MODEL = {
+  id: 'spherical-dsdna-packaging',
+  version: '2.0.0',
+  energy: 'E = L [lp kBT / (2 Reff²) + A exp(-d/lambda)]',
+  geometry: 'L = 0.34 N; phi = N/G; V = 4 pi R³/3; Reff = 3 R [1-(1-phi)^(4/3)]/(4 phi); d = sqrt(2 V/(sqrt(3) L))',
+  force: 'F = dE/dL at fixed V, G; P = -dE/dV at fixed L, G',
+  screening: 'I = monovalentM + 3 magnesiumMm/1000; lambda = 0.304 sqrt(T/298.15)/sqrt(I) nm',
+  motor: 'v = v0 max(0, 1-F/Fstall); nominal ATP = packedBp * atpPerBp',
+  ejection: 'dN/dt = -mobility max(0, F(N)-Pexternal pi Rexcluded²); 1 atm = 101325 Pa',
+  constants: PACKAGING_MODEL_CONSTANTS,
+  minimumSpacingNm: PACKAGING_MIN_SPACING_NM,
+  assumptions: [
+    'Spherical dsDNA shell with uniform hexagonal spacing; genome length sets shell fill, not a measured capsid occupancy.',
+    'Geometry and motor presets are illustrative assumptions, never selected by phage name or gene annotation.',
+    'The interaction amplitude is an uncalibrated energy per length in pN, not the published Purohit pressure amplitude F0.',
+    'Ideal MgCl2 contributes 3c to ionic strength. Divalent binding, condensation and solvent-specific interactions are not modeled.',
+    'Temperature scales kBT and Debye length while persistence length, dielectric constant and interaction amplitude stay fixed.',
+    'External osmotic pressure acts on an assumed excluded DNA area. Mobility is an explicit constant, not a fitted ejection rate.',
+    'Ejection starts from an assumed fully loaded capsid; motor feasibility is reported separately. No host cell, receptor or active injection mechanism is modeled.',
+    'No viability, capsid rupture, or infectivity prediction is supplied.',
+  ],
+  references: [
+    'https://doi.org/10.1073/pnas.0737893100',
+    'https://doi.org/10.1529/biophysj.104.047134',
+  ],
+} as const;
 
-/**
- * Physical constants for polymer and capsid biophysics
- */
-export const CONSTANTS = {
-  k_B: 1.380649e-23,        // Boltzmann constant (J/K)
-  T_ref: 298.15,            // 25 °C reference temperature (K)
-  k_BT_pN_nm: 4.114,        // k_B * T at 25°C in pN*nm
-  L_p: 50.0,                // dsDNA persistence length in nm (Bustamante et al. 1994)
-  DNA_rise_nm: 0.34,        // nm per base pair (B-form DNA)
-  DNA_radius_nm: 1.0,       // Effective duplex radius (nm)
-  charge_per_bp: -2.0,      // Formal phosphate charges per bp
-  F0_repulsion: 380.84,     // Interstrand repulsion amplitude in pN/nm^2
-  atm_per_pN_per_nm2: 9.8692e-2, // 1 pN/nm^2 = 1 MPa = 9.8692 atm
-  k_BT_per_nm3_to_atm: 40.61, // 1 k_BT/nm^3 = 4.114 pN/nm^2 = 40.61 atm
-};
-
-export interface CapsidGeometry {
-  name: string;
-  innerRadius: number;       // nm
-  portalRadius: number;      // nm
-  volume: number;            // nm^3
-  morphology: CapsidMorphology;
-  burstPressureThresholdAtm: number; // Maximum sustainable pressure
-}
-
-export interface MotorProperties {
-  name: string;
-  stallForce: number;        // pN (e.g. 50-65 pN)
-  velocity: number;          // bp/s at zero load
-  atpPerBp: number;          // ATP molecules per bp packaged (e.g. 0.5)
-  stepSize: number;          // bp per power stroke (e.g. 2.0)
-  efficiency: number;        // Mechanical efficiency fraction (0.25 - 0.50)
-}
-
+export interface CapsidGeometry { name: string; innerRadius: number }
+export interface MotorProperties { name: string; stallForce: number; velocity: number; atpPerBp: number }
+/** Historical preset keys retained for the UI; every geometry is a sphere. */
 export const CANONICAL_CAPSIDS: Record<string, CapsidGeometry> = {
-  T4: {
-    name: 'T4 (prolate)',
-    innerRadius: 43,
-    portalRadius: 3.5,
-    volume: 333000,
-    morphology: 'prolate',
-    burstPressureThresholdAtm: 85,
-  },
-  Lambda: {
-    name: 'Lambda (icosahedral)',
-    innerRadius: 29,
-    portalRadius: 3.0,
-    volume: 102000,
-    morphology: 'icosahedral',
-    burstPressureThresholdAtm: 65,
-  },
-  T7: {
-    name: 'T7 (icosahedral)',
-    innerRadius: 28,
-    portalRadius: 3.2,
-    volume: 92000,
-    morphology: 'icosahedral',
-    burstPressureThresholdAtm: 60,
-  },
-  Phi29: {
-    name: 'Phi29 (prolate)',
-    innerRadius: 21,
-    portalRadius: 1.8,
-    volume: 38800,
-    morphology: 'prolate',
-    burstPressureThresholdAtm: 75,
-  },
-  PhiX174: {
-    name: 'PhiX174 (icosahedral)',
-    innerRadius: 13,
-    portalRadius: 2.0,
-    volume: 9200,
-    morphology: 'icosahedral',
-    burstPressureThresholdAtm: 50,
-  },
+  T4: { name: 'T4-inspired sphere (43 nm)', innerRadius: 43 },
+  Lambda: { name: 'Lambda-inspired sphere (29 nm)', innerRadius: 29 },
+  T7: { name: 'T7-inspired sphere (28 nm)', innerRadius: 28 },
+  Phi29: { name: 'Phi29-inspired sphere (21 nm)', innerRadius: 21 },
 };
-
 export const CANONICAL_MOTORS: Record<string, MotorProperties> = {
-  'T4-terminase': {
-    name: 'T4 gp17 Packaging Motor',
-    stallForce: 60,
-    velocity: 700,
-    atpPerBp: 0.5,
-    stepSize: 2.0,
-    efficiency: 0.40,
-  },
-  'Lambda-terminase': {
-    name: 'Lambda TerL Motor',
-    stallForce: 52,
-    velocity: 600,
-    atpPerBp: 0.5,
-    stepSize: 2.0,
-    efficiency: 0.35,
-  },
-  'Phi29-portal': {
-    name: 'Phi29 Connector Motor',
-    stallForce: 57,
-    velocity: 120,
-    atpPerBp: 0.25,
-    stepSize: 2.5,
-    efficiency: 0.50,
-  },
-  'T7-terminase': {
-    name: 'T7 gp19 Motor',
-    stallForce: 55,
-    velocity: 500,
-    atpPerBp: 0.5,
-    stepSize: 2.0,
-    efficiency: 0.38,
-  },
+  'T4-terminase': { name: 'Headful teaching preset', stallForce: 60, velocity: 700, atpPerBp: 0.5 },
+  'Lambda-terminase': { name: 'Cos teaching preset', stallForce: 52, velocity: 600, atpPerBp: 0.5 },
+  'Phi29-portal': { name: 'Phi29 teaching preset', stallForce: 57, velocity: 120, atpPerBp: 0.25 },
+  'T7-terminase': { name: 'T7 teaching preset', stallForce: 55, velocity: 500, atpPerBp: 0.5 },
 };
-
-export interface ForceStep {
-  fillFraction: number; // 0..1
-  packedBp: number;
-  forcePn: number;
-  pressureAtm: number;
-  totalEnergyKbt: number;
-  bendingEnergyKbt: number;
-  confinementEnergyKbt: number;
-  electrostaticEnergyKbt: number;
-}
-
-export interface EjectionTrajectoryStep {
-  timeMs: number;
-  fractionEjected: number;
-  bpEjected: number;
-  velocityBpPerSec: number;
-  internalPressureAtm: number;
-  counterOsmoticPressureAtm: number;
-  netDrivingPressureAtm: number;
-}
 
 export interface PackagingEnergeticsOptions {
-  ionicStrengthM?: number;    // Monovalent salt (mol/L), default 0.15
-  magnesiumMm?: number;       // Divalent Mg2+ (mmol/L), default 10.0
-  temperatureK?: number;      // Absolute temperature (K), default 298.15
+  /** Monovalent salt concentration, not total ionic strength. */
+  ionicStrengthM?: number;
+  magnesiumMm?: number;
+  temperatureK?: number;
   capsidOverride?: CapsidGeometry;
   motorOverride?: MotorProperties;
-  targetOsmoticAtm?: number;  // Cytoplasmic counter-pressure (atm), default 3.5
+  targetOsmoticAtm?: number;
+  excludedDnaRadiusNm?: number;
+  ejectionMobilityBpPerSecPn?: number;
+  observationTimeSec?: number;
+  integrationStepSec?: number;
+  integrationMaxSteps?: number;
 }
-
-export interface CapsidPackagingEnergetics {
-  phageId: number;
-  phageName: string;
+/** All numerical inputs required to reproduce a scenario without a catalog. */
+export interface PackagingModelInputs {
   genomeLengthBp: number;
   capsid: CapsidGeometry;
   motor: MotorProperties;
-  strategy: PackagingStrategy;
-  ionicStrengthM: number;
+  monovalentM: number;
   magnesiumMm: number;
   temperatureK: number;
-
-  // Energetics at 100% full packaging (k_BT units)
-  bendingEnergyKbt: number;
-  confinementEntropyKbt: number;
-  electrostaticRepulsionKbt: number;
-  totalFreeEnergyKbt: number;
-
-  // Physical quantities at full packaging
-  internalPressureAtm: number;
+  targetOsmoticAtm: number;
+  excludedDnaRadiusNm: number;
+  ejectionMobilityBpPerSecPn: number;
+  observationTimeSec: number;
+  integrationStepSec: number;
+  integrationMaxSteps: number;
+}
+export interface ForceStep {
   fillFraction: number;
-  dnaPackingDensityMgMl: number;
-  interhelixDistanceNm: number;
+  packedBp: number;
+  spacingNm: number | null;
+  forcePn: number | null;
+  pressureAtm: number | null;
+  totalEnergyKbt: number | null;
+  bendingEnergyKbt: number | null;
+  interactionEnergyKbt: number | null;
+  status: 'below-stall' | 'motor-stall' | 'packing-limit';
+}
+export interface EjectionTrajectoryStep {
+  timeSec: number;
+  fractionEjected: number;
+  bpEjected: number;
+  bpRemaining: number;
+  velocityBpPerSec: number;
+  internalPressureAtm: number;
+  drivingForcePn: number;
+  opposingForcePn: number;
+  netForcePn: number;
+}
+export interface EjectionResult {
+  status: 'complete' | 'force-balance' | 'time-limit' | 'packing-limit' | 'integration-limit';
+  trajectory: EjectionTrajectoryStep[];
+  elapsedTimeSec: number;
+  completionTimeSec: number | null;
+  equilibriumRemainingBp: number | null;
+  remainingBp: number;
+  /** Force balance is approached to this numerical length tolerance, never claimed exact at finite time. */
+  balanceToleranceBp: number;
+}
+export interface PackagingEnergeticsResult {
+  model: typeof PACKAGING_ENERGETICS_MODEL;
+  inputs: PackagingModelInputs;
+  effectiveIonicStrengthM: number;
   debyeLengthNm: number;
-
-  // Motor work & ATP
-  totalMotorWorkKbt: number;
-  atpRequired: number;
-  packagingTimeSec: number;
-  stallLimitReached: boolean;
-
-  // Viability & burst limits
-  burstPressureThresholdAtm: number;
-  isViable: boolean;
-  stabilityScore: number; // 0..100
-  viabilitySummary: string;
-
-  // Trajectories
+  capsidVolumeNm3: number;
+  capacityBp: number;
+  dnaPackingDensityMgMl: number;
+  full: ForceStep;
+  packaging: {
+    status: 'complete-under-model' | 'motor-stall' | 'packing-limit';
+    reachableBp: number;
+    completionTimeSec: number | null;
+    nominalAtpToReachableLength: number;
+  };
   forceCurve: ForceStep[];
-  ejectionTrajectory: EjectionTrajectoryStep[];
-  ejectionDurationMs: number;
-  ejectionInitialVelocityBpPerSec: number;
-
-  summary: string;
+  ejection: EjectionResult;
+}
+export interface CapsidPackagingEnergetics extends PackagingEnergeticsResult {
+  source: { phageId: number; phageName: string; genomeType: string | null; morphology: string | null };
 }
 
-/**
- * Calculate effective Debye screening length / interaction decay parameter
- * including divalent Mg2+ screening. In the dense DNA regime (d < 3 nm),
- * Manning counterion condensation and divalent Mg2+ cations govern the decay
- * length c (Rau & Parsegian 1992, Purohit et al. 2005):
- * Baseline ~0.60 nm at pure monovalent low salt, decreasing to ~0.47-0.51 nm in 10-20 mM Mg2+.
- */
-export function calculateEffectiveDebyeLength(
-  monovalentM: number,
-  magnesiumMm: number
-): number {
-  const mgFactor = Math.min(1.0, Math.max(0, magnesiumMm) / 15.0);
-  const saltFactor = Math.min(1.0, Math.max(0, monovalentM) / 0.3);
-  const c = 0.60 - 0.11 * mgFactor - 0.04 * saltFactor;
-  return Math.round(c * 1000) / 1000;
+function bounded(value: number, name: string, min: number, max: number): void {
+  if (!Number.isFinite(value) || value < min || value > max) throw new Error(`${name} must be finite and between ${min} and ${max}.`);
+}
+function validateInputs(input: PackagingModelInputs): void {
+  bounded(input.genomeLengthBp, 'Genome length (bp)', 0, 5_000_000);
+  if (!Number.isInteger(input.genomeLengthBp)) throw new Error('Genome length must be an integer number of base pairs.');
+  bounded(input.capsid.innerRadius, 'Spherical inner radius (nm)', 10, 100);
+  bounded(input.motor.stallForce, 'Motor stall force (pN)', 0.01, 1000);
+  bounded(input.motor.velocity, 'Unloaded motor velocity (bp/s)', 0.01, 100_000);
+  bounded(input.motor.atpPerBp, 'Nominal ATP per bp', 0, 100);
+  bounded(input.monovalentM, 'Monovalent salt (M)', 0, 1);
+  bounded(input.magnesiumMm, 'Magnesium chloride (mM)', 0, 100);
+  if (input.monovalentM + 3 * input.magnesiumMm / 1000 <= 0) throw new Error('Total ionic strength must be positive.');
+  bounded(input.temperatureK, 'Temperature (K)', 273.15, 333.15);
+  bounded(input.targetOsmoticAtm, 'External osmotic pressure (atm)', 0, 1000);
+  bounded(input.excludedDnaRadiusNm, 'Excluded DNA radius (nm)', 0.5, 10);
+  bounded(input.ejectionMobilityBpPerSecPn, 'Ejection mobility (bp/s/pN)', 0.01, 100_000);
+  bounded(input.observationTimeSec, 'Observation duration (s)', 0, 600);
+  bounded(input.integrationStepSec, 'Integration step (s)', 0.001, 0.1);
+  bounded(input.integrationMaxSteps, 'Integration step budget', 1, 200_000);
+  if (!Number.isInteger(input.integrationMaxSteps)) throw new Error('Integration step budget must be an integer.');
+  if (input.observationTimeSec / input.integrationStepSec > 200_000) throw new Error('Ejection integration exceeds the 200000 step budget.');
 }
 
-/**
- * Interaxial spacing in hexagonally packed spool
- */
-export function calculateInteraxialSpacing(
-  packedLengthNm: number,
-  volumeNm3: number
-): number {
-  if (packedLengthNm <= 0 || volumeNm3 <= 0) return 10.0;
-  // Volume of hexagonal prism: (sqrt(3)/2) * d^2 * L = V
-  const d = Math.sqrt((2 * volumeNm3) / (Math.sqrt(3) * packedLengthNm));
-  return Math.round(d * 100) / 100;
+export function calculateEffectiveDebyeLength(monovalentM: number, magnesiumMm: number, temperatureK = 298.15): number {
+  bounded(monovalentM, 'Monovalent salt (M)', 0, 1);
+  bounded(magnesiumMm, 'Magnesium chloride (mM)', 0, 100);
+  return debyeLengthNm(monovalentM + 3 * magnesiumMm / 1000, temperatureK);
 }
 
-/**
- * Estimate or choose capsid geometry matching phage genome length and morphology
- */
-export function estimateCapsidGeometry(
-  genomeLengthBp: number,
-  morphology?: string | null,
-  phageName?: string | null
-): CapsidGeometry {
-  const normName = (phageName ?? '').toLowerCase();
-  if (normName.includes('t4')) return CANONICAL_CAPSIDS.T4;
-  if (normName.includes('lambda')) return CANONICAL_CAPSIDS.Lambda;
-  if (normName.includes('t7')) return CANONICAL_CAPSIDS.T7;
-  if (normName.includes('phi29') || normName.includes('φ29')) return CANONICAL_CAPSIDS.Phi29;
-  if (normName.includes('phix174') || normName.includes('φx174')) return CANONICAL_CAPSIDS.PhiX174;
-
-  const isProlate = (morphology ?? '').toLowerCase().includes('prolate') || genomeLengthBp > 120000;
-  // Empirical capsid volume scaling: ~2.1 nm^3 per base pair (typical for tailed phages)
-  const volume = Math.max(8000, genomeLengthBp * 2.15);
-  const radius = Math.cbrt((3 * volume) / (4 * Math.PI));
-
+function evaluator(input: PackagingModelInputs) {
+  const ionic = input.monovalentM + 3 * input.magnesiumMm / 1000;
+  return (bp: number) => packagingStateAt(bp, input.genomeLengthBp, null, ionic, input.capsid.innerRadius, input.temperatureK);
+}
+function forceStep(input: PackagingModelInputs, packedBp: number): ForceStep {
+  const state = evaluator(input)(packedBp);
+  const beyondCapacity = packedBp > packagingCapacityBp(input.capsid.innerRadius) * (1 + 1e-12);
+  const energies = beyondCapacity ? null : packagingEnergyComponentsPnNm(packedBp, input.genomeLengthBp,
+    input.capsid.innerRadius, input.monovalentM + 3 * input.magnesiumMm / 1000, input.temperatureK);
+  const kbt = PACKAGING_MODEL_CONSTANTS.thermalEnergyPnNm * (input.temperatureK / PACKAGING_MODEL_CONSTANTS.referenceTemperatureK);
   return {
-    name: isProlate ? 'Scaled Prolate Capsid' : 'Scaled Icosahedral Capsid',
-    innerRadius: Math.round(radius * 10) / 10,
-    portalRadius: Math.max(1.8, Math.round(radius * 0.1 * 10) / 10),
-    volume: Math.round(volume),
-    morphology: isProlate ? 'prolate' : 'icosahedral',
-    burstPressureThresholdAtm: genomeLengthBp > 100000 ? 80 : 65,
+    fillFraction: state.fillFraction, packedBp, spacingNm: state.spacingNm,
+    forcePn: beyondCapacity ? null : state.forcePn, pressureAtm: beyondCapacity ? null : state.pressureAtm,
+    totalEnergyKbt: energies === null ? null : energies.totalPnNm / kbt,
+    bendingEnergyKbt: energies === null ? null : energies.bendingPnNm / kbt,
+    interactionEnergyKbt: energies === null ? null : energies.interactionPnNm / kbt,
+    status: beyondCapacity ? 'packing-limit' : state.forcePn >= input.motor.stallForce ? 'motor-stall' : 'below-stall',
   };
 }
 
-/**
- * Infer packaging strategy from genes or genome size
- */
-export function inferPackagingStrategy(phage: PhageFull): PackagingStrategy {
-  const text = `${phage.name} ${phage.genes.map((g) => `${g.name} ${g.product}`).join(' ')}`.toLowerCase();
-  if (text.includes('cos') || text.includes('lambda') || (text.includes('terl') && text.includes('terminase'))) {
-    if (text.includes('pac') || text.includes('headful')) return 'headful';
-    return 'cos-site';
+/** Includes empty/full endpoints and the exact geometric packing boundary. */
+export function generateForceCurve(input: PackagingModelInputs, intervals = 20): ForceStep[] {
+  validateInputs(input);
+  bounded(intervals, 'Curve intervals', 1, 1000);
+  if (!Number.isInteger(intervals)) throw new Error('Curve intervals must be an integer.');
+  if (input.genomeLengthBp === 0) return [forceStep(input, 0)];
+  const points = Array.from({ length: intervals + 1 }, (_, i) => input.genomeLengthBp * (i / intervals));
+  const capacity = packagingCapacityBp(input.capsid.innerRadius);
+  if (capacity < input.genomeLengthBp) points.push(capacity);
+  return [...new Set(points)].sort((a, b) => a - b).map(bp => forceStep(input, bp));
+}
+
+/** Monotone force root with a length bracket; endpoint values handled by caller. */
+function forceRoot(force: (bp: number) => number, target: number, maximumBp: number): number {
+  let low = 0, high = maximumBp;
+  for (let i = 0; i < 70; i++) {
+    const mid = (low + high) / 2;
+    if (force(mid) < target) low = mid; else high = mid;
   }
-  if (text.includes('headful') || text.includes('concatemer') || text.includes('gp17') || text.includes('t4')) {
-    return 'headful';
+  return (low + high) / 2;
+}
+
+function packagingOutcome(input: PackagingModelInputs): PackagingEnergeticsResult['packaging'] {
+  const force = (bp: number) => evaluator(input)(bp).forcePn;
+  const limit = Math.min(input.genomeLengthBp, packagingCapacityBp(input.capsid.innerRadius));
+  let status: PackagingEnergeticsResult['packaging']['status'] = limit < input.genomeLengthBp ? 'packing-limit' : 'complete-under-model';
+  let reachableBp = limit;
+  if (input.genomeLengthBp > 0 && force(limit) >= input.motor.stallForce) {
+    status = 'motor-stall';
+    reachableBp = force(0) >= input.motor.stallForce ? 0 : forceRoot(force, input.motor.stallForce, limit);
   }
-  if (text.includes('protein-primed') || text.includes('terminal protein') || text.includes('phi29')) {
-    return 'protein-primed';
-  }
-  if (text.includes('p22') || text.includes('pac')) {
-    return 'pac-site';
-  }
-  return phage.genomeLength && phage.genomeLength > 100000 ? 'headful' : 'cos-site';
-}
-
-/**
- * Worm-Like Chain (WLC) Marko-Siggia interpolation formula for force
- */
-export function calculateWlcForce(
-  extensionNm: number,
-  contourLengthNm: number
-): number {
-  if (contourLengthNm <= 0 || extensionNm <= 0) return 0.0;
-  const x = Math.min(0.98, Math.max(0.0, extensionNm / contourLengthNm));
-
-  // Marko-Siggia: F = (k_BT / L_p) * [1 / (4*(1-x)^2) - 1/4 + x]
-  const term1 = 1.0 / (4.0 * Math.pow(1.0 - x, 2));
-  const term2 = -0.25;
-  const term3 = x;
-
-  const force = (CONSTANTS.k_BT_pN_nm / CONSTANTS.L_p) * (term1 + term2 + term3);
-  return Math.round(force * 100) / 100;
-}
-
-/**
- * Concentric spool bending energy in k_BT units
- */
-export function calculateBendingEnergy(
-  packedBp: number,
-  capsid: CapsidGeometry,
-  fillFraction: number
-): number {
-  if (packedBp <= 0) return 0.0;
-  const contourLength = packedBp * CONSTANTS.DNA_rise_nm;
-
-  // Mean radius of concentric spooling shell from outer wall inwards
-  const phi = Math.min(1.0, Math.max(0.05, fillFraction));
-  const rIn = capsid.innerRadius * Math.cbrt(Math.max(0.01, 1.0 - phi));
-  const num = Math.pow(capsid.innerRadius, 4) - Math.pow(rIn, 4);
-  const den = Math.pow(capsid.innerRadius, 3) - Math.pow(rIn, 3);
-  const avgRadius = den > 0 ? 0.75 * (num / den) : capsid.innerRadius * 0.7;
-
-  // E_bend = (L_p * L) / (2 * R^2) in k_BT units
-  const energy = (CONSTANTS.L_p * contourLength) / (2.0 * Math.pow(avgRadius, 2));
-  return Math.round(energy * 10) / 10;
-}
-
-/**
- * Entropic confinement free energy in the Odijk deflection regime
- */
-export function calculateConfinementEntropy(
-  packedBp: number,
-  capsid: CapsidGeometry,
-  fillFraction: number
-): number {
-  if (packedBp <= 0) return 0.0;
-  const contourLength = packedBp * CONSTANTS.DNA_rise_nm;
-  const D = capsid.innerRadius * 2.0;
-
-  // Odijk deflection length: lambda_d = (L_p * D^2)^(1/3)
-  const deflectionLength = Math.cbrt(CONSTANTS.L_p * Math.pow(D, 2));
-  // Entropy loss scaled with fill density
-  const baseEntropy = (contourLength / deflectionLength) * 1.1;
-  const scaledEntropy = baseEntropy * (1.0 + 1.8 * Math.pow(fillFraction, 1.5));
-
-  return Math.round(scaledEntropy * 10) / 10;
-}
-
-/**
- * Debye-Hückel electrostatic repulsion between hexagonally packed duplexes (k_BT units)
- */
-export function calculateElectrostaticRepulsion(
-  packedBp: number,
-  capsid: CapsidGeometry,
-  debyeLengthNm: number,
-  fillFraction: number
-): number {
-  if (packedBp <= 0 || fillFraction <= 0) return 0.0;
-  const contourLength = packedBp * CONSTANTS.DNA_rise_nm;
-  const interhelix = calculateInteraxialSpacing(contourLength, capsid.volume);
-
-  // Screened exponential potential: E_elec = (F0 / k_BT) * exp(-d / lambda_D) * L * phi^2
-  const screenedTerm = Math.exp(-interhelix / Math.max(0.1, debyeLengthNm));
-  const energy = (CONSTANTS.F0_repulsion / CONSTANTS.k_BT_pN_nm) * screenedTerm * contourLength * Math.pow(fillFraction, 1.4);
-
-  return Math.round(energy * 10) / 10;
-}
-
-/**
- * Internal pressure in atmospheres derived from osmotic equation of state (Purohit et al. 2005)
- */
-export function calculateInternalPressureAtm(
-  capsid: CapsidGeometry,
-  packedBp: number,
-  debyeLengthNm: number,
-  fillFraction: number
-): number {
-  if (packedBp <= 0 || fillFraction <= 0) return 0.0;
-  const contourLength = packedBp * CONSTANTS.DNA_rise_nm;
-  const dH = calculateInteraxialSpacing(contourLength, capsid.volume);
-  const c = Math.max(0.1, debyeLengthNm);
-
-  // Electrostatic osmotic pressure (Parsegian/Purohit relation):
-  // P_elec = F0_atm * (c / dH + 1) * exp(-dH / c)
-  const F0_atm = CONSTANTS.F0_repulsion * CONSTANTS.atm_per_pN_per_nm2 * 100; // 3758.6 atm
-  const pElec = F0_atm * (c / dH + 1.0) * Math.exp(-dH / c);
-
-  // Bending pressure component:
-  // P_bend = (k_BT * L_p) / (4 * pi * R_capsid^2 * dH^2) converted to atm
-  const pBendKbtNm3 = (CONSTANTS.L_p) / (4 * Math.PI * Math.pow(capsid.innerRadius, 2) * Math.pow(dH, 2));
-  const pBendAtm = pBendKbtNm3 * CONSTANTS.k_BT_per_nm3_to_atm;
-
-  // Confinement entropic pressure:
-  const pConfAtm = 1.8 * Math.pow(fillFraction, 2.5);
-
-  const totalPressure = Math.min(250, pElec + pBendAtm + pConfAtm);
-  return Math.round(totalPressure * 10) / 10;
-}
-
-/**
- * Time-resolved ejection trajectory simulation
- */
-export function simulateEjectionTrajectory(
-  initialPressureAtm: number,
-  portalRadiusNm: number,
-  genomeLengthBp: number,
-  counterOsmoticAtm: number = 3.5,
-  steps: number = 30
-): EjectionTrajectoryStep[] {
-  const trajectory: EjectionTrajectoryStep[] = [];
-  const estimatedDurationMs = Math.max(600, Math.round((genomeLengthBp / 20000) * 1000));
-  const dtMs = Math.max(15, Math.round(estimatedDurationMs / steps));
-
-  let fractionEjected = 0.0;
-  let currentPressure = Math.max(0.0, initialPressureAtm);
-
-  for (let i = 0; i <= steps; i++) {
-    const timeMs = i * dtMs;
-    const netPressure = Math.max(0.0, currentPressure - counterOsmoticAtm);
-
-    // Initial ejection velocity scales with net driving pressure
-    // In vitro single-molecule experiments observe ~20,000 to 60,000 bp/s initially
-    const velocityBpPerSec = Math.round(netPressure * 750);
-    const bpEjected = Math.round(fractionEjected * genomeLengthBp);
-
-    trajectory.push({
-      timeMs,
-      fractionEjected: Math.round(fractionEjected * 1000) / 1000,
-      bpEjected,
-      velocityBpPerSec,
-      internalPressureAtm: Math.round(currentPressure * 10) / 10,
-      counterOsmoticPressureAtm: counterOsmoticAtm,
-      netDrivingPressureAtm: Math.round(netPressure * 10) / 10,
-    });
-
-    if (fractionEjected >= 0.999 || netPressure <= 0.01) {
-      break;
+  let completionTimeSec: number | null = null;
+  if (status === 'complete-under-model') {
+    // bp = G(1-u^3) regularizes the shell's endpoint cube root. Simpson's
+    // quadrature integrates dt = dbp/v(F), with an explicit convergence check.
+    const integrand = (u: number) => u === 0 ? 0 : 3 * input.genomeLengthBp * u * u /
+      packagingMotorVelocityBpPerSec(force(input.genomeLengthBp * (1 - u ** 3)), input.motor);
+    let previous = NaN;
+    for (let n = 64; n <= 32768; n *= 2) {
+      let sum = integrand(0) + integrand(1);
+      for (let j = 1; j < n; j++) sum += (j % 2 === 0 ? 2 : 4) * integrand(j / n);
+      const value = sum / (3 * n);
+      if (Number.isFinite(previous) && Math.abs(value - previous) <= 1e-6 * Math.max(1, value)) {
+        completionTimeSec = value;
+        break;
+      }
+      previous = value;
     }
-
-    // Advance fraction ejected
-    const bpThisStep = (velocityBpPerSec * dtMs) / 1000;
-    fractionEjected = Math.min(1.0, fractionEjected + bpThisStep / Math.max(1, genomeLengthBp));
-
-    // Internal pressure relaxes quadratically as genome unspools
-    currentPressure = initialPressureAtm * Math.pow(1.0 - fractionEjected, 2.2);
+    if (completionTimeSec === null) throw new Error('Packaging time did not converge within the numerical budget.');
   }
-
-  return trajectory;
+  return { status, reachableBp, completionTimeSec, nominalAtpToReachableLength: reachableBp * input.motor.atpPerBp };
 }
 
 /**
- * Generate full force-extension packaging curve
+ * Constant-mobility ejection under the same stored-energy derivative as loading.
+ * Osmotic resistance is FORCE = external pressure * excluded DNA cross-section,
+ * not a subtraction from the internal thermodynamic pressure (Purohit 2005,
+ * equations 35-36). The trajectory never starts outside the spacing domain.
  */
-export function generateForceCurve(
-  genomeLengthBp: number,
-  capsid: CapsidGeometry,
-  motor: MotorProperties,
-  debyeLengthNm: number,
-  steps: number = 20
-): ForceStep[] {
-  const curve: ForceStep[] = [];
-
-  for (let i = 0; i <= steps; i++) {
-    const fill = i / steps;
-    const packedBp = Math.round(genomeLengthBp * fill);
-
-    const bending = calculateBendingEnergy(packedBp, capsid, fill);
-    const confinement = calculateConfinementEntropy(packedBp, capsid, fill);
-    const electrostatic = calculateElectrostaticRepulsion(packedBp, capsid, debyeLengthNm, fill);
-    const totalEnergy = Math.round((bending + confinement + electrostatic) * 10) / 10;
-
-    const pressure = calculateInternalPressureAtm(capsid, packedBp, debyeLengthNm, fill);
-
-    // Force from pressure against DNA portal cross-section (effective area ~6.8 nm^2)
-    // 1 atm = 0.0001013 pN/nm^2
-    const effectiveDnaAreaNm2 = 6.8;
-    const pressureForcePn = pressure * (1.0 / CONSTANTS.atm_per_pN_per_nm2) * 0.01 * effectiveDnaAreaNm2;
-    const wlcTerm = calculateWlcForce(packedBp * CONSTANTS.DNA_rise_nm, genomeLengthBp * CONSTANTS.DNA_rise_nm);
-
-    let forcePn = Math.max(1.5, pressureForcePn + wlcTerm * 0.05);
-    // Motor stall limit clamp
-    if (forcePn > motor.stallForce) {
-      forcePn = motor.stallForce + (forcePn - motor.stallForce) * 0.05;
+export function simulateEjectionTrajectory(input: PackagingModelInputs): EjectionResult {
+  validateInputs(input);
+  const genome = input.genomeLengthBp, tolerance = 0.01;
+  if (genome > packagingCapacityBp(input.capsid.innerRadius) * (1 + 1e-12)) {
+    return { status: 'packing-limit', trajectory: [], elapsedTimeSec: 0, completionTimeSec: null,
+      equilibriumRemainingBp: null, remainingBp: genome, balanceToleranceBp: tolerance };
+  }
+  const stateAt = evaluator(input);
+  const opposing = input.targetOsmoticAtm * PACKAGING_MODEL_CONSTANTS.pascalsPerAtm / 1e6 * Math.PI * input.excludedDnaRadiusNm ** 2;
+  const velocity = (bp: number) => bp <= 0 ? 0 : input.ejectionMobilityBpPerSecPn * Math.max(0, stateAt(bp).forcePn - opposing);
+  const startForce = stateAt(genome).forcePn;
+  const equilibrium = genome === 0 ? 0 : startForce <= opposing ? genome : stateAt(0).forcePn >= opposing ? 0
+    : forceRoot(bp => stateAt(bp).forcePn, opposing, genome);
+  let remaining = genome, time = 0;
+  const point = (): EjectionTrajectoryStep => {
+    const state = stateAt(remaining);
+    return { timeSec: time, fractionEjected: genome > 0 ? (genome - remaining) / genome : 0,
+      bpEjected: genome - remaining, bpRemaining: remaining, velocityBpPerSec: velocity(remaining),
+      internalPressureAtm: state.pressureAtm, drivingForcePn: remaining > 0 ? state.forcePn : 0,
+      opposingForcePn: opposing, netForcePn: remaining > 0 ? Math.max(0, state.forcePn - opposing) : 0 };
+  };
+  const trajectory = [point()];
+  let status: EjectionResult['status'] = genome === 0 ? 'complete' : equilibrium === genome ? 'force-balance' : 'time-limit';
+  for (let i = 0; status === 'time-limit' && time < input.observationTimeSec && i < input.integrationMaxSteps; i++) {
+    const speed = velocity(remaining);
+    if ((equilibrium > 0 || stateAt(0).forcePn <= opposing) && remaining - equilibrium <= tolerance) {
+      status = 'force-balance'; break;
     }
-
-    curve.push({
-      fillFraction: Math.round(fill * 100) / 100,
-      packedBp,
-      forcePn: Math.round(forcePn * 10) / 10,
-      pressureAtm: pressure,
-      totalEnergyKbt: totalEnergy,
-      bendingEnergyKbt: bending,
-      confinementEnergyKbt: confinement,
-      electrostaticEnergyKbt: electrostatic,
-    });
+    if (speed <= 0) { status = 'force-balance'; break; }
+    let dt = Math.min(input.integrationStepSec, input.observationTimeSec - time);
+    // Resolve the final fraction of a base pair with a partial time step; a
+    // zero-speed empty limit is an asymptotic force balance, not completion.
+    if (equilibrium === 0 && remaining <= tolerance && stateAt(0).forcePn > opposing) {
+      const finishTime = remaining / velocity(remaining / 2);
+      if (finishTime <= dt) { time += finishTime; remaining = 0; status = 'complete'; trajectory.push(point()); break; }
+    }
+    // Keep every midpoint inside the length bracket, including tiny genomes
+    // with a high assumed mobility. Never step past a force-balance root.
+    dt = Math.min(dt, (remaining - equilibrium) / (2 * speed));
+    const midpoint = Math.max(equilibrium, remaining - speed * dt / 2);
+    const midpointSpeed = velocity(midpoint);
+    const displacement = midpointSpeed * dt;
+    remaining = Math.max(equilibrium, remaining - displacement); time += dt;
+    if (i % 20 === 19) trajectory.push(point());
   }
-
-  return curve;
+  if (status === 'time-limit' && equilibrium > 0 && remaining - equilibrium <= tolerance) status = 'force-balance';
+  if (status === 'time-limit' && time < input.observationTimeSec) status = 'integration-limit';
+  const last = trajectory[trajectory.length - 1];
+  if (last.timeSec !== time || last.bpRemaining !== remaining) trajectory.push(point());
+  return { status, trajectory, elapsedTimeSec: time, completionTimeSec: status === 'complete' ? time : null,
+    equilibriumRemainingBp: equilibrium, remainingBp: remaining, balanceToleranceBp: tolerance };
 }
 
-
-/**
- * Comprehensive Capsid Packaging & Ejection Energetics Analysis
- */
-export function analyzeCapsidPackagingEnergetics(
-  phage: PhageFull,
-  options: PackagingEnergeticsOptions = {}
-): CapsidPackagingEnergetics {
-  const genomeLengthBp = phage.genomeLength ?? 48502;
-  const ionicStrengthM = options.ionicStrengthM ?? 0.15;
-  const magnesiumMm = options.magnesiumMm ?? 10.0;
-  const temperatureK = options.temperatureK ?? 298.15;
-
-  const capsid = options.capsidOverride ?? estimateCapsidGeometry(genomeLengthBp, phage.morphology, phage.name);
-  const motor = options.motorOverride ?? CANONICAL_MOTORS['Lambda-terminase'];
-  const strategy = inferPackagingStrategy(phage);
-
-  const debyeLengthNm = calculateEffectiveDebyeLength(ionicStrengthM, magnesiumMm);
-
-  // Geometric fill fraction: DNA cylinder volume / capsid volume
-  const dnaVolumeNm3 = Math.PI * Math.pow(CONSTANTS.DNA_radius_nm, 2) * (genomeLengthBp * CONSTANTS.DNA_rise_nm);
-  const fillFraction = Math.min(0.65, Math.round((dnaVolumeNm3 / capsid.volume) * 1000) / 1000);
-
-  // DNA packing density in mg/mL (1 Dalton/nm^3 = 1.66 mg/mL)
-  const dnaMassDaltons = genomeLengthBp * 660; // 660 Da per bp
-  const dnaPackingDensityMgMl = Math.round((dnaMassDaltons / (capsid.volume * 1e-21 * 6.022e23)) * 1000);
-
-  const interhelixDistanceNm = calculateInteraxialSpacing(genomeLengthBp * CONSTANTS.DNA_rise_nm, capsid.volume);
-
-  // 100% full packaging energy components
-  const bendingEnergyKbt = calculateBendingEnergy(genomeLengthBp, capsid, fillFraction);
-  const confinementEntropyKbt = calculateConfinementEntropy(genomeLengthBp, capsid, fillFraction);
-  const electrostaticRepulsionKbt = calculateElectrostaticRepulsion(genomeLengthBp, capsid, debyeLengthNm, fillFraction);
-  const totalFreeEnergyKbt = Math.round((bendingEnergyKbt + confinementEntropyKbt + electrostaticRepulsionKbt) * 10) / 10;
-
-  const internalPressureAtm = calculateInternalPressureAtm(capsid, genomeLengthBp, debyeLengthNm, fillFraction);
-
-  // Motor work & ATP
-  const totalMotorWorkKbt = Math.round(totalFreeEnergyKbt / motor.efficiency);
-  const atpRequired = Math.round(genomeLengthBp * motor.atpPerBp);
-  const packagingTimeSec = Math.round((genomeLengthBp / motor.velocity) * 10) / 10;
-
-  // Force curve & ejection trajectory
-  const forceCurve = generateForceCurve(genomeLengthBp, capsid, motor, debyeLengthNm, 20);
-  const finalForce = forceCurve[forceCurve.length - 1]?.forcePn ?? 50;
-  const stallLimitReached = finalForce >= motor.stallForce;
-
-  const counterOsmoticAtm = options.targetOsmoticAtm ?? 3.5;
-  const ejectionTrajectory = simulateEjectionTrajectory(internalPressureAtm, capsid.portalRadius, genomeLengthBp, counterOsmoticAtm, 25);
-  const ejectionDurationMs = ejectionTrajectory[ejectionTrajectory.length - 1]?.timeMs ?? 300;
-  const ejectionInitialVelocityBpPerSec = ejectionTrajectory[0]?.velocityBpPerSec ?? 20000;
-
-  // Viability & Stability scoring
-  const burstPressureThresholdAtm = capsid.burstPressureThresholdAtm;
-  const pressureRatio = internalPressureAtm / burstPressureThresholdAtm;
-  const isViable = pressureRatio <= 1.0 && !stallLimitReached;
-
-  let stabilityScore = 85;
-  if (pressureRatio > 0.85) stabilityScore -= 30;
-  else if (pressureRatio > 0.70) stabilityScore -= 15;
-  if (fillFraction > 0.50) stabilityScore -= 20;
-  if (magnesiumMm < 2.0) stabilityScore -= 15; // Low magnesium increases electrostatic repulsion
-  stabilityScore = Math.max(10, Math.min(98, stabilityScore));
-
-  let viabilitySummary = 'Viable wild-type packaging parameters.';
-  if (pressureRatio > 1.0) {
-    viabilitySummary = `Exceeds capsid tensile burst pressure (${internalPressureAtm.toFixed(1)} atm > ${burstPressureThresholdAtm} atm limit). Genome will rupture capsid.`;
-  } else if (stallLimitReached) {
-    viabilitySummary = `Exceeds motor stall force limit (${finalForce.toFixed(1)} pN >= ${motor.stallForce} pN). Packaging will abort prematurely.`;
-  } else if (stabilityScore < 60) {
-    viabilitySummary = 'High packaging tension; vulnerable to heat and osmotic shock during storage.';
-  }
-
-  const summary =
-    `Capsid Packaging Energetics for ${phage.name}: ` +
-    `Internal pressure reaches ${internalPressureAtm.toFixed(1)} atm at ${(fillFraction * 100).toFixed(1)}% fill ` +
-    `(Bending: ${bendingEnergyKbt} k_BT, Confinement: ${confinementEntropyKbt} k_BT, Electrostatic: ${electrostaticRepulsionKbt} k_BT). ` +
-    `Motor consumes ~${atpRequired.toLocaleString()} ATP over ${packagingTimeSec}s. ` +
-    `Ejection delivers initial velocity of ${ejectionInitialVelocityBpPerSec.toLocaleString()} bp/s into host cytoplasm.`;
-
+/** Recompute directly from the exact numerical inputs included in JSON exports. */
+export function calculatePackagingEnergetics(input: PackagingModelInputs): PackagingEnergeticsResult {
+  validateInputs(input);
+  const inputs = { ...input, capsid: { ...input.capsid }, motor: { ...input.motor } };
+  const volume = 4 * Math.PI * inputs.capsid.innerRadius ** 3 / 3;
   return {
-    phageId: phage.id,
-    phageName: phage.name,
-    genomeLengthBp,
-    capsid,
-    motor,
-    strategy,
-    ionicStrengthM,
-    magnesiumMm,
-    temperatureK,
-    bendingEnergyKbt,
-    confinementEntropyKbt,
-    electrostaticRepulsionKbt,
-    totalFreeEnergyKbt,
-    internalPressureAtm,
-    fillFraction,
-    dnaPackingDensityMgMl,
-    interhelixDistanceNm,
-    debyeLengthNm,
-    totalMotorWorkKbt,
-    atpRequired,
-    packagingTimeSec,
-    stallLimitReached,
-    burstPressureThresholdAtm,
-    isViable,
-    stabilityScore,
-    viabilitySummary,
-    forceCurve,
-    ejectionTrajectory,
-    ejectionDurationMs,
-    ejectionInitialVelocityBpPerSec,
-    summary,
+    model: PACKAGING_ENERGETICS_MODEL, inputs,
+    effectiveIonicStrengthM: inputs.monovalentM + 3 * inputs.magnesiumMm / 1000,
+    debyeLengthNm: calculateEffectiveDebyeLength(inputs.monovalentM, inputs.magnesiumMm, inputs.temperatureK),
+    capsidVolumeNm3: volume, capacityBp: packagingCapacityBp(inputs.capsid.innerRadius),
+    // 660 g/mol per bp, Avogadro molecules/mol, 1 nm^3 = 1e-21 mL.
+    dnaPackingDensityMgMl: inputs.genomeLengthBp * 660 / 6.02214076e23 * 1000 / (volume * 1e-21),
+    full: forceStep(inputs, inputs.genomeLengthBp), packaging: packagingOutcome(inputs),
+    forceCurve: generateForceCurve(inputs), ejection: simulateEjectionTrajectory(inputs),
+  };
+}
+
+export function analyzeCapsidPackagingEnergetics(phage: PhageFull, options: PackagingEnergeticsOptions = {}): CapsidPackagingEnergetics {
+  if (phage.genomeLength === null) throw new Error('A known genome length is required for the packaging scenario.');
+  return {
+    source: { phageId: phage.id, phageName: phage.name, genomeType: phage.genomeType ?? null, morphology: phage.morphology ?? null },
+    ...calculatePackagingEnergetics({
+      genomeLengthBp: phage.genomeLength,
+      capsid: options.capsidOverride ?? { name: 'Morphology teaching sphere', innerRadius: capsidRadiusNm(phage.morphology) },
+      motor: options.motorOverride ?? CANONICAL_MOTORS['T4-terminase'],
+      monovalentM: options.ionicStrengthM ?? 0.1, magnesiumMm: options.magnesiumMm ?? 0,
+      temperatureK: options.temperatureK ?? 298.15, targetOsmoticAtm: options.targetOsmoticAtm ?? 3.5,
+      excludedDnaRadiusNm: options.excludedDnaRadiusNm ?? 1, ejectionMobilityBpPerSecPn: options.ejectionMobilityBpPerSecPn ?? 500,
+      observationTimeSec: options.observationTimeSec ?? 60, integrationStepSec: options.integrationStepSec ?? 0.05,
+      integrationMaxSteps: options.integrationMaxSteps ?? 200_000,
+    }),
   };
 }
