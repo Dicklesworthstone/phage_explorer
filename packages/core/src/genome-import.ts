@@ -172,7 +172,13 @@ export function getGeneMapSegments(gene: GeneInfo): { start: number; end: number
 
 /** Completeness follows the biological strand, not increasing genomic coordinates. */
 interface Segment { start: number; end: number; strand: '+' | '-'; partial5Prime?: true; partial3Prime?: true }
-interface Feature { type: string; location: string; qualifiers: Record<string, string>; segments?: Segment[] }
+export interface GenBankFeature {
+  type: string;
+  location: string;
+  /** Repeated values retain source order; valueless flags retain an empty string. */
+  qualifiers: Record<string, string | string[]>;
+}
+interface Feature extends GenBankFeature { segments?: Segment[] }
 interface ParsedRecord {
   name: string; accession: string; sequence: string; topology: 'linear' | 'circular' | 'unknown';
   format: 'fasta' | 'genbank' | 'catalog-snapshot'; features: Feature[]; warnings: string[]; original: GenomeInput;
@@ -260,6 +266,81 @@ function parseFastaRecords(input: GenomeInput): ParsedRecord[] {
   });
 }
 
+/** Shared INSDC feature reader for private imports and catalog acquisition.
+ * Location assembly and qualifier parsing must agree before either consumer
+ * derives coordinates or proteins. Quoted slashes are text, doubled quotes are
+ * literal quotes, and repeated semantic qualifiers must reach CDS validation.
+ * https://www.insdc.org/submitting-standards/feature-table/ sections 3.3 and 3.4.
+ */
+export function parseGenBankFeatures(lines: readonly string[], accession: string): GenBankFeature[] {
+  const features: GenBankFeature[] = [];
+  let feature: GenBankFeature | undefined;
+  const cursor: { qualifier?: { key: string; parts: string[]; quoted: boolean; closed: boolean; flag: boolean } } = {};
+  const finishQualifier = (): void => {
+    const qualifier = cursor.qualifier;
+    if (!qualifier || !feature) return;
+    if (!qualifier.closed) throw new Error(accession + ': unterminated quoted /' + qualifier.key);
+    const value = qualifier.parts.join(['translation', 'rpt_unit_seq'].includes(qualifier.key) ? '' : ' ');
+    const previous = feature.qualifiers[qualifier.key];
+    if (!Object.hasOwn(feature.qualifiers, qualifier.key)) feature.qualifiers[qualifier.key] = value;
+    else if (Array.isArray(previous)) previous.push(value);
+    else feature.qualifiers[qualifier.key] = [previous, value];
+    cursor.qualifier = undefined;
+  };
+  const appendValue = (text: string): void => {
+    const qualifier = cursor.qualifier;
+    if (!qualifier) return;
+    if (qualifier.flag || qualifier.quoted && qualifier.closed) throw new Error(accession + ': unexpected continuation after /' + qualifier.key);
+    if (!qualifier.quoted) { qualifier.parts.push(text); return; }
+    let value = '';
+    for (let i = 0; i < text.length; i++) {
+      if (text[i] !== '"') value += text[i];
+      else if (text[i + 1] === '"') { value += '"'; i++; }
+      else {
+        if (text.slice(i + 1).trim()) throw new Error(accession + ': text after closing quote in /' + qualifier.key);
+        qualifier.closed = true;
+        break;
+      }
+    }
+    qualifier.parts.push(value);
+  };
+  const startQualifier = (text: string): void => {
+    finishQualifier();
+    const match = /^\/([A-Za-z][A-Za-z0-9_'-]*)(?:=(.*))?$/.exec(text);
+    if (!match) throw new Error(accession + ': malformed feature qualifier');
+    const value = match[2] ?? '';
+    const quoted = value.startsWith('"');
+    cursor.qualifier = { key: match[1], parts: [], quoted, closed: !quoted, flag: match[2] === undefined };
+    if (!cursor.qualifier.flag) appendValue(quoted ? value.slice(1) : value);
+  };
+  const appendLocation = (text: string): void => {
+    // A first qualifier may follow the last line of a wrapped location.
+    const slash = text.indexOf('/');
+    feature!.location += (slash < 0 ? text : text.slice(0, slash)).trim();
+    if (slash >= 0) startQualifier(text.slice(slash));
+  };
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    if (/^\S/.test(line)) break; // e.g. the optional BASE COUNT header before ORIGIN
+    if (/^ {5}\S/.test(line)) {
+      finishQualifier();
+      feature = { type: line.slice(5, 21).trim(), location: '', qualifiers: Object.create(null) as GenBankFeature['qualifiers'] };
+      features.push(feature);
+      if (features.length > GENOME_IMPORT_LIMITS.features) throw new Error('Too many annotated features');
+      appendLocation(line.slice(21).trim());
+    } else {
+      if (!feature || !/^ {21}/.test(line)) throw new Error(accession + ': malformed feature continuation');
+      const text = line.slice(21).trim();
+      const qualifier = cursor.qualifier;
+      if (text.startsWith('/') && !(qualifier?.quoted && !qualifier.closed)) startQualifier(text);
+      else if (qualifier) appendValue(text);
+      else appendLocation(text);
+    }
+  }
+  finishQualifier();
+  return features;
+}
+
 function parseGenbankRecord(raw: string, inputName: string): ParsedRecord {
   const lines = raw.split('\n');
   const locus = /^LOCUS\s+(\S+)\s+(\d+)\s+bp\b(.*)$/i.exec(lines[0]);
@@ -274,45 +355,14 @@ function parseGenbankRecord(raw: string, inputName: string): ParsedRecord {
     return line.replace(/^\s*\d+/, '');
   }).join(''), accession);
   if (sequence.length !== Number(locus[2])) throw new Error(`${accession}: LOCUS declares ${locus[2]} bases but ORIGIN contains ${sequence.length}`);
-  const features: Feature[] = [];
-  const warnings: string[] = [];
-  let feature: Feature | undefined;
-  let qualifier = '';
-  let skipQualifier = false;
-  let quoted = false;
   const featureStart = lines.findIndex(line => /^FEATURES\b/.test(line));
-  for (const line of featureStart < 0 ? [] : lines.slice(featureStart + 1, origin)) {
-    if (/^ {5}\S/.test(line)) {
-      if (quoted) throw new Error(`${accession}: unterminated quoted qualifier`);
-      feature = { type: line.slice(5, 21).trim(), location: line.slice(21).trim(), qualifiers: Object.create(null) as Record<string, string> };
-      features.push(feature);
-      if (features.length > GENOME_IMPORT_LIMITS.features) throw new Error('Too many annotated features');
-      qualifier = '';
-      skipQualifier = false;
-    } else if (feature && line.trim()) {
-      const text = line.slice(21).trim();
-      if (text.startsWith('/') && !quoted) {
-        const match = /^\/([A-Za-z][A-Za-z0-9_]*)(?:=(.*))?$/.exec(text);
-        if (!match) throw new Error(`${accession}: malformed feature qualifier`);
-        qualifier = match[1];
-        skipQualifier = false;
-        let value = match[2] ?? '';
-        quoted = value.startsWith('"') && !value.slice(1).endsWith('"');
-        value = value.replace(/^"/, '').replace(/"$/, '').replace(/""/g, '"');
-        if (Object.hasOwn(feature.qualifiers, qualifier)) {
-          warnings.push(`${feature.type}: repeated /${qualifier} retained in original source; first value used in the viewer.`);
-          skipQualifier = true;
-        } else feature.qualifiers[qualifier] = value;
-      } else if (qualifier) {
-        quoted = quoted && !text.endsWith('"');
-        if (!skipQualifier) feature.qualifiers[qualifier] += (qualifier === 'translation' ? '' : ' ') + text.replace(/"$/, '').replace(/""/g, '"');
-      } else if (!text.startsWith('/')) {
-        feature.location += text;
-      }
-    }
-  }
-  if (quoted) throw new Error(`${accession}: unterminated quoted qualifier`);
+  const features: Feature[] = featureStart >= 0 && featureStart < origin
+    ? parseGenBankFeatures(lines.slice(featureStart + 1, origin), accession) : [];
+  const warnings: string[] = [];
   for (const item of features) {
+    for (const [key, value] of Object.entries(item.qualifiers)) {
+      if (Array.isArray(value)) warnings.push(`${item.type}: repeated /${key} retained in source order; scientific consumers must handle every value. Only display labels use the first value.`);
+    }
     try {
       item.segments = parseLocalFeatureLocation(item.location, sequence.length);
       if (item.segments.some(segment => segment.partial5Prime || segment.partial3Prime)) {
@@ -416,9 +466,13 @@ export async function importLocalGenomes(input: GenomeInput, onProgress?: (compl
     const genes: GeneInfo[] = record.catalog ? catalogMappedGenes(record) : record.features.filter(feature => feature.segments && feature.type !== 'source').map((feature, index) => {
       const segments = feature.segments!;
       const strands = new Set(segments.map(segment => segment.strand));
+      const label = (key: string): string | null => {
+        const value = feature.qualifiers[key];
+        return Array.isArray(value) ? value[0] : value ?? null;
+      };
       return {
-        id: index + 1, name: feature.qualifiers.gene ?? null, locusTag: feature.qualifiers.locus_tag ?? null,
-        type: feature.type, product: feature.qualifiers.product ?? null,
+        id: index + 1, name: label('gene'), locusTag: label('locus_tag'),
+        type: feature.type, product: label('product'),
         startPos: Math.min(...segments.map(segment => segment.start)), endPos: Math.max(...segments.map(segment => segment.end)),
         strand: strands.size === 1 ? segments[0].strand : null,
         qualifiers: { ...feature.qualifiers, _location: feature.location, ...(segments.length > 1 || segments.some(segment => segment.partial5Prime || segment.partial3Prime) ? { _segments: segments } : {}) },

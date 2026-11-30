@@ -150,8 +150,11 @@ absent `transl_table` means 1; the builder does not silently override that annot
 with the user-entered code. A conflicting table, unresolved coding base, internal
 stop, incomplete annotated CDS boundary or codon, unsupported recoding/pseudogene qualifier, or inconsistent
 deposited translation excludes the **entire** CDS. Such exclusion fails a strict
-build. Repeated CDS qualifiers require source correction even with exclusion enabled,
-because parser warnings cannot reliably assign them to one mapped feature.
+build. Repeated qualifiers are retained on their exact CDS in source order.
+Repeated descriptive metadata such as `db_xref`, `note` and `product` does not
+prevent counting. Repeated coding-semantic qualifiers such as `codon_start`,
+`transl_table` or `translation` are conservatively refused by the CDS validator;
+the explicit exclusion policy can omit that gene while counting other valid CDS.
 
 Repeated transcript-coordinate signatures within one record count once; subsequent
 selected duplicates are excluded and audited. Distinct loci and overlapping CDS

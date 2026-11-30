@@ -95,8 +95,43 @@ describe('source-derived codon reference corpus', () => {
     assert.equal(result.summary.countedCds, 1); assert.equal(result.sources[0].warnings.length, 1);
     assert.equal((await createCodonReferenceCorpus(source, { ...metadata, geneIds: [1] })).summary.codons, 3);
     const repeated = input(gb('ATGAAATAA', undefined, ['                     /codon_start=1\n                     /codon_start=2\n']));
-    await assert.rejects(createCodonReferenceCorpus(repeated, { ...metadata, unavailable: 'exclude' }), /Repeated CDS qualifiers/);
+    await assert.rejects(createCodonReferenceCorpus(repeated, metadata), /Unsupported codon_start/);
+    await assert.rejects(createCodonReferenceCorpus(repeated, { ...metadata, unavailable: 'exclude' }), /No valid selected CDS/);
   });
+  it('counts CDS with repeated descriptive qualifiers and replays every retained source value', async () => {
+    const source = input(gb('ATGAAATAA', undefined, [
+      '                     /db_xref="GeneID:1"\n                     /db_xref="RefSeq:2"\n' +
+      '                     /product="capsid"\n                     /product="assembly protein"\n' +
+      '                     /note="first"\n                     /note="second"\n                     /translation="MK"\n',
+    ]));
+    const result = await createCodonReferenceCorpus(source, metadata);
+    assert.deepEqual(nonzero(result.reference.counts), { AAA: 1, ATG: 1, TAA: 1 });
+    assert.equal(result.summary.countedCds, 1); assert.equal(result.summary.excludedMappedCds, 0);
+    assert(result.sources[0].warnings.some(warning => warning.includes('repeated /db_xref')));
+    assert.deepEqual(await replayCodonReferenceCorpus(serializeAnalysisRecord(result.record)), result);
+  });
+  for (const [key, first, second, expectedReason] of [
+    ['translation', 'MK', 'M', 'translation differs'],
+    ['codon_start', '1', '2', 'Unsupported codon_start'],
+    ['transl_table', '11', '4', 'Unsupported translation table'],
+  ]) {
+    it('rejects or explicitly excludes only the CDS with repeated /' + key, async () => {
+      const source = input(gb('ATGAAATAA', undefined, [], 'GOOD') +
+        gb('ATGAAATAA', undefined, [
+          (key === 'transl_table' ? '' : '                     /' + key + '="' + first + '"\n') +
+          '                     /' + key + '="' + second + '"\n',
+        ], 'CONFLICT'));
+      await assert.rejects(createCodonReferenceCorpus(source, metadata), new RegExp(expectedReason));
+      const result = await createCodonReferenceCorpus(source, { ...metadata, unavailable: 'exclude' });
+      assert.equal(result.summary.countedCds, 1); assert.equal(result.summary.excludedMappedCds, 1);
+      assert.deepEqual(nonzero(result.reference.counts), { AAA: 1, ATG: 1, TAA: 1 });
+      const excluded = result.genes.filter(gene => gene.status === 'excluded');
+      assert.equal(excluded.length, 1);
+      assert(excluded[0].reasons.some(reason => reason.includes(expectedReason)));
+      assert.equal(excluded[0].codons, 0);
+      assert.deepEqual(await replayCodonReferenceCorpus(serializeAnalysisRecord(result.record)), result);
+    });
+  }
   it('keeps partial CDS as mapped exclusions and never counts a fragment as a complete reference gene', async () => {
     const source = input(gb('ATGAAATAAATGAAATAA', ['1..9', '<10..18']));
     await assert.rejects(createCodonReferenceCorpus(source, metadata), /cannot be counted/);

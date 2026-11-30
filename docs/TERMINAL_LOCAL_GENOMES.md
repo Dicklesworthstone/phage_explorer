@@ -21,6 +21,13 @@ pages through records. Long names and warning summaries are truncated for displa
 the parser's original sources and annotations remain in the accepted session.
 Nothing is added during review.
 
+Private imports and catalog acquisition share the same GenBank feature reader.
+Repeated qualifiers retain every value in source order; display names use the first
+label, while scientific consumers receive the complete annotations. Wrapped locations,
+multiline sequences, valueless flags and doubled quotes inside quoted values are
+preserved. Conflicting coding qualifiers cannot silently become a valid protein
+because a later value was discarded. Original source text remains in exported bundles.
+
 Press Enter to add the reviewed records and select the bundle's saved genome/view,
 or its first record in DNA view. Matching accessions do **not** authorize replacing
 anything. The default rejects collisions. **C** explicitly permits keeping different

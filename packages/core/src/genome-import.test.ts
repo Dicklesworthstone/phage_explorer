@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { exportCatalogGenomeSnapshot, exportLocalGenomeBundle, getGeneMapSegments, importLocalGenomes, parseLocalFeatureLocation, type CatalogGenomeSnapshot } from './genome-import';
+import { exportCatalogGenomeSnapshot, exportLocalGenomeBundle, getGeneMapSegments, importLocalGenomes, parseGenBankFeatures, parseLocalFeatureLocation, type CatalogGenomeSnapshot } from './genome-import';
+import { prepareSelectedCds, selectedCdsExport } from './selected-cds';
 import type { PhageFull } from './types';
 
 const genbank = `LOCUS       LOCAL1                    24 bp    DNA     circular
@@ -27,6 +28,16 @@ ORIGIN
         1 atgaaacccgggtttaaaccctag
 //
 `;
+
+function codingInput(qualifiers: string[], location = '1..9') {
+  return { name: 'coding.gb', text: [
+    'LOCUS       CODING 9 bp DNA linear', 'ACCESSION   CODING',
+    'FEATURES             Location/Qualifiers',
+    '     CDS             ' + location.replaceAll('\n', '\n' + ' '.repeat(21)),
+    ...qualifiers.flatMap(value => value.split('\n').map(line => ' '.repeat(21) + line)),
+    'ORIGIN', '        1 atgaaataa', '//', '',
+  ].join('\n') };
+}
 
 describe('private genome import', () => {
   test('multiple FASTA records preserve bases, ambiguity, metadata, exact input and independent SHA', async () => {
@@ -109,6 +120,90 @@ describe('private genome import', () => {
     expect(forward).toMatchObject({ startPos: 6, endPos: 18, strand: '+', locusTag: 'forward' });
     expect(genome.warnings.join(' ')).toContain('REMOTE.1:1..9');
     expect(genome.original.text).toBe(genbank);
+  });
+
+  test('shared feature parsing retains repeated values, flags, sequence continuations and exact quoted text', () => {
+    const parsed = parseGenBankFeatures([
+      '     CDS             join(1..3,',
+      '                     4..9) /transl_table=11',
+      '                     /db_xref="GeneID:1"',
+      '                     /db_xref="RefSeq:2"',
+      '                     /translation="M',
+      '                     K"',
+      '                     /rpt_unit_seq="AC',
+      '                     GT"',
+      '                     /note="The ""tail""',
+      '                     /pseudo is literal text"',
+      '                     /pseudo',
+      'BASE COUNT 3 a 0 c 1 g 5 t',
+    ], 'CODING');
+    expect(parsed).toEqual([{ type: 'CDS', location: 'join(1..3,4..9)', qualifiers: {
+      transl_table: '11', db_xref: ['GeneID:1', 'RefSeq:2'], translation: 'MK', rpt_unit_seq: 'ACGT',
+      note: 'The "tail" /pseudo is literal text', pseudo: '',
+    } }]);
+  });
+
+  test('private CDS inspection uses shared wrapped-location and escaped-quote semantics', async () => {
+    const input = codingInput([
+      '/gene="first label"', '/gene="alternative label"',
+      '/product="assembly\nprotein"', '/product="alternative product"',
+      '/db_xref="GeneID:1"', '/db_xref="RefSeq:2"', '/translation="M\nK"',
+      '/note="The ""tail""\n/pseudo is literal text"',
+    ], 'join(1..3,\n4..9) /transl_table=11');
+    const parsed = await importLocalGenomes(input);
+    const genome = parsed.genomes[0], gene = genome.phage.genes[0];
+    expect(gene.name).toBe('first label');
+    expect(gene.product).toBe('assembly protein');
+    expect(gene.qualifiers).toMatchObject({
+      gene: ['first label', 'alternative label'], product: ['assembly protein', 'alternative product'],
+      db_xref: ['GeneID:1', 'RefSeq:2'], note: 'The "tail" /pseudo is literal text',
+      translation: 'MK', transl_table: '11', _location: 'join(1..3,4..9)',
+    });
+    expect(gene.qualifiers).not.toHaveProperty('pseudo');
+    const selected = await prepareSelectedCds({ owner: {}, phage: genome.phage, sequence: genome.sequence }, gene);
+    expect(selected).toMatchObject({ cds: 'ATGAAATAA', protein: 'MK*', geneticCode: 11, translationReasons: [] });
+    expect(selectedCdsExport(selected, 'protein')?.content).toContain('\nMK*\n');
+    expect(genome.original).toEqual(input);
+    expect(await importLocalGenomes({ name: 'restored.json', text: exportLocalGenomeBundle(parsed.genomes) })).toEqual(parsed);
+  });
+
+  for (const [key, values] of [
+    ['translation', ['MK', 'M']], ['transl_table', ['11', '4']], ['codon_start', ['1', '2']],
+  ] as const) {
+    test('conflicting repeated /' + key + ' stays unavailable through selected-CDS export and restore', async () => {
+      const input = codingInput(values.map(value => '/' + key + '="' + value + '"'));
+      const parsed = await importLocalGenomes(input);
+      const genome = parsed.genomes[0], gene = genome.phage.genes[0];
+      expect(gene.qualifiers?.[key]).toEqual([...values]);
+      const selected = await prepareSelectedCds({ owner: {}, phage: genome.phage, sequence: genome.sequence }, gene);
+      expect(selected.protein).toBeNull();
+      expect(selected.proteinSha256).toBeNull();
+      expect(selected.translationReasons.length).toBeGreaterThan(0);
+      expect(selectedCdsExport(selected, 'protein')).toBeNull();
+      expect(JSON.parse(selectedCdsExport(selected, 'json')!.content).gene.qualifiers[key]).toEqual([...values]);
+      const restored = await importLocalGenomes({ name: 'restored.json', text: exportLocalGenomeBundle(parsed.genomes) });
+      expect(restored).toEqual(parsed);
+      const changed = await importLocalGenomes(codingInput(['/' + key + '="' + values[0] + '"', '/' + key + '="changed"']));
+      expect(changed.genomes[0].phage.localGenome!.contentId).not.toBe(genome.phage.localGenome!.contentId);
+    });
+  }
+
+  for (const qualifier of ['pseudo', 'ribosomal_slippage', 'trans_splicing', 'artificial_location']) {
+    test('final /' + qualifier + ' flag survives private parsing and prevents an unsupported protein', async () => {
+      const { genomes: [genome] } = await importLocalGenomes(codingInput(['/translation="MK"', '/' + qualifier]));
+      const gene = genome.phage.genes[0];
+      expect(gene.qualifiers?.[qualifier]).toBe('');
+      const selected = await prepareSelectedCds({ owner: {}, phage: genome.phage, sequence: genome.sequence }, gene);
+      expect(selected.protein).toBeNull();
+      expect(selected.translationReasons).toContain('Unsupported /' + qualifier + ' qualifier.');
+    });
+  }
+
+  for (const qualifiers of [
+    ['/note="unfinished'], ['/note="finished"trailing'], ['/note="finished"', 'unexpected continuation'],
+    ['/pseudo', 'unexpected continuation'],
+  ]) test('malformed qualifier syntax cannot produce a partially accepted private genome: ' + qualifiers.join(' / '), async () => {
+    await expect(importLocalGenomes(codingInput(qualifiers))).rejects.toThrow();
   });
 
   test('stable IDs survive whitespace transport and round-trip original files with selected view', async () => {

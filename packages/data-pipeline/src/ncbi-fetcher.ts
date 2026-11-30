@@ -1,7 +1,7 @@
 // NCBI E-utilities fetcher for phage sequences
 // API documentation: https://www.ncbi.nlm.nih.gov/books/NBK25499/
 
-import { parseLocalFeatureLocation } from '@phage-explorer/core';
+import { parseGenBankFeatures, parseLocalFeatureLocation } from '@phage-explorer/core';
 
 const NCBI_BASE_URL = 'https://eutils.ncbi.nlm.nih.gov/entrez/eutils';
 const RATE_LIMIT_MS = 350; // ~3 requests per second without API key
@@ -76,84 +76,6 @@ export function parseFasta(fasta: string): { header: string; sequence: string } 
   return { header, sequence };
 }
 
-interface RawFeature {
-  type: string;
-  location: string;
-  qualifiers: NCBIFeature['qualifiers'];
-}
-
-/** Read feature values before deriving labels or geometry. INSDC permits repeated
- * qualifiers, valueless flags and doubled quotes within a quoted value.
- * https://www.insdc.org/submitting-standards/feature-table/ sections 3.3 and 3.4.
- */
-function parseFeatures(lines: string[], accession: string): RawFeature[] {
-  const features: RawFeature[] = [];
-  let feature: RawFeature | undefined;
-  const cursor: { qualifier?: { key: string; parts: string[]; quoted: boolean; closed: boolean; flag: boolean } } = {};
-  const finishQualifier = (): void => {
-    const qualifier = cursor.qualifier;
-    if (!qualifier || !feature) return;
-    if (!qualifier.closed) throw new Error(accession + ': unterminated quoted /' + qualifier.key);
-    const value = qualifier.parts.join(['translation', 'rpt_unit_seq'].includes(qualifier.key) ? '' : ' ');
-    const previous = feature.qualifiers[qualifier.key];
-    if (!Object.hasOwn(feature.qualifiers, qualifier.key)) feature.qualifiers[qualifier.key] = value;
-    else if (Array.isArray(previous)) previous.push(value);
-    else feature.qualifiers[qualifier.key] = [previous, value];
-    cursor.qualifier = undefined;
-  };
-  const appendValue = (text: string): void => {
-    const qualifier = cursor.qualifier;
-    if (!qualifier) return;
-    if (qualifier.flag || qualifier.quoted && qualifier.closed) throw new Error(accession + ': unexpected continuation after /' + qualifier.key);
-    if (!qualifier.quoted) { qualifier.parts.push(text); return; }
-    let value = '';
-    for (let i = 0; i < text.length; i++) {
-      if (text[i] !== '"') value += text[i];
-      else if (text[i + 1] === '"') { value += '"'; i++; }
-      else {
-        if (text.slice(i + 1).trim()) throw new Error(accession + ': text after closing quote in /' + qualifier.key);
-        qualifier.closed = true;
-        break;
-      }
-    }
-    qualifier.parts.push(value);
-  };
-  const startQualifier = (text: string): void => {
-    finishQualifier();
-    const match = /^\/([A-Za-z][A-Za-z0-9_'-]*)(?:=(.*))?$/.exec(text);
-    if (!match) throw new Error(accession + ': malformed feature qualifier');
-    const value = match[2] ?? '';
-    const quoted = value.startsWith('"');
-    cursor.qualifier = { key: match[1], parts: [], quoted, closed: !quoted, flag: match[2] === undefined };
-    if (!cursor.qualifier.flag) appendValue(quoted ? value.slice(1) : value);
-  };
-  const appendLocation = (text: string): void => {
-    // A first qualifier may follow the last line of a wrapped location.
-    const slash = text.indexOf('/');
-    feature!.location += (slash < 0 ? text : text.slice(0, slash)).trim();
-    if (slash >= 0) startQualifier(text.slice(slash));
-  };
-  for (const line of lines) {
-    if (!line.trim()) continue;
-    if (/^\S/.test(line)) break; // e.g. the optional BASE COUNT header before ORIGIN
-    if (/^ {5}\S/.test(line)) {
-      finishQualifier();
-      feature = { type: line.slice(5, 21).trim(), location: '', qualifiers: Object.create(null) as NCBIFeature['qualifiers'] };
-      features.push(feature);
-      appendLocation(line.slice(21).trim());
-    } else {
-      if (!feature || !/^ {21}/.test(line)) throw new Error(accession + ': malformed feature continuation');
-      const text = line.slice(21).trim();
-      const qualifier = cursor.qualifier;
-      if (text.startsWith('/') && !(qualifier?.quoted && !qualifier.closed)) startQualifier(text);
-      else if (qualifier) appendValue(text);
-      else appendLocation(text);
-    }
-  }
-  finishQualifier();
-  return features;
-}
-
 /** Parse one catalog record, retaining unsupported annotations instead of shortening
  * joins or treating remote coordinates as local. The private genome importer is DNA
  * only; this catalog path also supports declared RNA, whose INSDC base notation uses T.
@@ -210,7 +132,7 @@ export function parseGenBank(genbank: string): NCBISequenceResult {
   }
 
   const featureStart = lines.findIndex(line => /^FEATURES\b/.test(line));
-  const rawFeatures = featureStart >= 0 && featureStart < origin ? parseFeatures(lines.slice(featureStart + 1, origin), accession) : [];
+  const rawFeatures = featureStart >= 0 && featureStart < origin ? parseGenBankFeatures(lines.slice(featureStart + 1, origin), accession) : [];
   const features = rawFeatures.map((feature): NCBIFeature => {
     let segments: NCBIFeature['segments'] = [];
     try { segments = parseLocalFeatureLocation(feature.location, sequence.length); }

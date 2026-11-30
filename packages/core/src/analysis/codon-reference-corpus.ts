@@ -91,9 +91,9 @@ export async function createCodonReferenceCorpus(input: GenomeInput, settings: C
   let extractedBases = 0, terminalStops = 0;
   for (const genome of selected) {
     const contentId = genome.phage.localGenome!.contentId;
-    // Repeated semantic qualifiers cannot be attributed safely to mapped gene IDs
-    // by the current parser. Do not silently use its viewer-first-value convention.
-    if (genome.warnings.some(w => w.startsWith('CDS: repeated /'))) throw new Error('Repeated CDS qualifiers need source correction before building a count reference.');
+    // The shared importer retains repeated values on their exact gene. Ordinary
+    // db_xref/note/product repeats are valid metadata; reconstructCdsReference
+    // below rejects conflicting coding semantics per gene under the chosen policy.
     const unmappedCds = genome.warnings.filter(w => w.startsWith('CDS ') && w.includes('excluded from the gene map')).length;
     if (unmappedCds && options.geneIds === null && options.unavailable === 'reject') {
       throw new Error('The source has unmapped CDS. Select mapped CDS explicitly or choose exclusion with an audited report.');

@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { importLocalGenomes } from '@phage-explorer/core';
+import { prepareSelectedCds, selectedCdsExport } from '../../core/src/selected-cds';
 import { reconstructCdsReference } from '../../core/src/analysis/cds-consequences';
 import { parseGenBank, type NCBISequenceResult } from './ncbi-fetcher';
 
@@ -142,7 +143,7 @@ describe('catalog GenBank parser', () => {
   });
 
   for (const location of [
-    'join(1..3,<7..9)', 'join(1..3,REMOTE.1:7..9)', 'REMOTE:1..3',
+    'join(1..3,REMOTE.1:7..9)', 'REMOTE:1..3',
     'join(1..3,order(4..6,7..9))', '1^2', '3..2', '0..3', '1..10',
     'join(1..3,)', 'join(1..3,4..6', 'join(1..3,4..6))', 'one-of(1,3)..9',
   ]) {
@@ -158,6 +159,62 @@ describe('catalog GenBank parser', () => {
       expect(reference(record).reasons.length).toBeGreaterThan(0);
     });
   }
+
+  test('retains stated partial internal spans while refusing an invented DNA transcript or protein', async () => {
+    const text = fixture('ATGAAATAA', feature('join(1..3,<7..9)', ['/product="partial annotation"']));
+    const record = parseGenBank(text);
+    expect(record.features[0]).toMatchObject({
+      location: 'join(1..3,<7..9)', start: 0, end: 9, strand: '+',
+      segments: [{ start: 0, end: 3, strand: '+' }, { start: 6, end: 9, strand: '+', partial5Prime: true }],
+      product: 'partial annotation',
+    });
+    const coding = reference(record);
+    expect(coding.cds).toBeNull();
+    expect(coding.protein).toBeNull();
+    expect(coding.reasons).toContain('Partial internal CDS boundaries prevent exact transcript reconstruction.');
+    const { genomes: [local] } = await importLocalGenomes({ name: 'partial.gb', text });
+    expect(local.phage.genes[0].qualifiers?._segments).toEqual(record.features[0].segments);
+    const selected = await prepareSelectedCds({ owner: {}, phage: local.phage, sequence: local.sequence }, local.phage.genes[0]);
+    expect(selected.cds).toBeNull();
+    expect(selected.protein).toBeNull();
+    expect(selectedCdsExport(selected, 'cds')).toBeNull();
+    expect(selectedCdsExport(selected, 'protein')).toBeNull();
+  });
+
+  for (const [key, first, second] of [
+    ['translation', 'MK', 'M'], ['transl_table', '11', '4'], ['codon_start', '1', '2'],
+  ]) {
+    test('private and catalog /' + key + ' conflicts reach the same CDS refusal', async () => {
+      const text = fixture('ATGAAATAA', feature('1..9', ['/' + key + '="' + first + '"', '/' + key + '="' + second + '"']));
+      const catalog = parseGenBank(text);
+      const { genomes: [local] } = await importLocalGenomes({ name: 'conflict.gb', text });
+      expect(catalog.features[0].qualifiers[key]).toEqual([first, second]);
+      expect(local.phage.genes[0].qualifiers?.[key]).toEqual([first, second]);
+      const coding = reference(catalog);
+      const selected = await prepareSelectedCds({ owner: {}, phage: local.phage, sequence: local.sequence }, local.phage.genes[0]);
+      expect(coding.reasons.length).toBeGreaterThan(0);
+      expect(selected.translationReasons).toEqual(coding.reasons);
+      expect(selected.protein).toBeNull();
+      expect(selectedCdsExport(selected, 'protein')).toBeNull();
+    });
+  }
+
+  test('catalog and private inputs agree on escaped quotes ending a continuation line', async () => {
+    const text = fixture('ATGAAATAA', feature('join(1..3,\n4..9) /transl_table=11', [
+      '/translation="M\nK"', '/note="The ""tail""\n/pseudo is literal text"',
+      '/db_xref="GeneID:1"', '/db_xref="RefSeq:2"',
+    ]));
+    const catalog = parseGenBank(text);
+    const { genomes: [local] } = await importLocalGenomes({ name: 'quoted.gb', text });
+    expect(catalog.features[0].qualifiers).toEqual({
+      transl_table: '11', translation: 'MK', note: 'The "tail" /pseudo is literal text', db_xref: ['GeneID:1', 'RefSeq:2'],
+    });
+    expect(local.phage.genes[0].qualifiers).toMatchObject(catalog.features[0].qualifiers);
+    expect(local.phage.genes[0].qualifiers).not.toHaveProperty('pseudo');
+    expect(reference(catalog)).toMatchObject({ cds: 'ATGAAATAA', protein: 'MK*', reasons: [] });
+    const selected = await prepareSelectedCds({ owner: {}, phage: local.phage, sequence: local.sequence }, local.phage.genes[0]);
+    expect(selected).toMatchObject({ cds: 'ATGAAATAA', protein: 'MK*', translationReasons: [] });
+  });
 
   test('retains repeated qualifiers, full display labels and escaped quotes', () => {
     const record = parseGenBank(fixture('ATGAAATAA', feature('1..9', [
