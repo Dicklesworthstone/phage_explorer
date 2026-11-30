@@ -55,6 +55,8 @@ const fixtureSource = String.raw`
       return { scrollPosition, zoomScale, viewMode, readingFrame };
     },
     setNavigation(value) { flushSync(() => usePhageStore.setState(value)); },
+    nextTab() { flushSync(() => usePhageStore.getState().nextComparisonTab()); },
+    previousTab() { flushSync(() => usePhageStore.getState().prevComparisonTab()); },
     replaceSummaries() {
       flushSync(() => usePhageStore.setState({ phages: usePhageStore.getState().phages.map(p => ({ ...p })) }));
     },
@@ -123,6 +125,7 @@ const fixtureSource = String.raw`
     replaced: await entry('replaced', 'AC'.repeat(60), 'AC'.repeat(60)),
     truncated: await entry('truncated', 'A'.repeat(120), 'A'.repeat(120)),
     long: await entry('long', 'G'.repeat(4000), 'G'.repeat(3999) + 'C'),
+    indel: await entry('indel', 'CCGG', 'CC' + 'A'.repeat(60) + 'GG'),
   };
   function Fixture() {
     const [name, setName] = useState('a');
@@ -145,7 +148,7 @@ const fixtureSource = String.raw`
   );
 `;
 
-for (const scenario of ['source-and-reads', 'cancel-and-recover', 'saved-experiment', 'saved-diff-navigation'] as const) test(
+for (const scenario of ['source-and-reads', 'cancel-and-recover', 'saved-experiment', 'saved-diff-navigation', 'structural-navigation'] as const) test(
   'comparison owns its ' + scenario, async ({ page }, info) => {
     const root = process.cwd(), fixtureId = resolve(root, 'src/comparison-identity-fixture.tsx');
     if (!fixtureConfig) {
@@ -261,6 +264,24 @@ for (const scenario of ['source-and-reads', 'cancel-and-recover', 'saved-experim
         await expectGC(overlay, '0.00', '0.00');
         await overlay.getByRole('button', { name: 'Close', exact: true }).click();
         await expect(overlay).toHaveCount(0);
+      } else if (scenario === 'structural-navigation') {
+        await page.evaluate(() => window.comparisonIdentityFixture.select('indel'));
+        await expectGC(overlay, '100.00', '6.25');
+        await overlay.getByRole('button', { name: 'Genes', exact: true }).click();
+        await page.evaluate(() => window.comparisonIdentityFixture.nextTab());
+        await expect(overlay.getByRole('button', { name: 'Structural', exact: true })).toHaveAttribute('aria-pressed', 'true');
+        const evidence = overlay.getByRole('region', { name: 'Aligned insertions and deletions', exact: true });
+        await expect(evidence).toBeVisible();
+        await expect(evidence).toContainText('A after base 2');
+        await expect(evidence).toContainText('B 3–62');
+        await expect(overlay.getByText(/not yet implemented/)).toHaveCount(0);
+        await page.evaluate(() => window.comparisonIdentityFixture.nextTab());
+        await expect(overlay.getByText(/Edit distance:/)).toContainText('Edit distance: 60.');
+        await page.evaluate(() => window.comparisonIdentityFixture.previousTab());
+        await expect(evidence).toBeVisible();
+        await overlay.getByRole('button', { name: 'Summary', exact: true }).click();
+        await overlay.getByRole('button', { name: 'Structural', exact: true }).click();
+        await expect(evidence).toContainText('B 3–62');
       } else if (scenario === 'saved-experiment') {
         const evidence = overlay.locator('section[aria-label="Portable comparison experiment"]');
         const initialId = await evidence.getAttribute('data-result-id');
@@ -276,7 +297,8 @@ for (const scenario of ['source-and-reads', 'cancel-and-recover', 'saved-experim
         await expect(evidence).not.toHaveAttribute('data-result-id', initialId!);
         await expect(evidence).toContainText('Accepted settings: k = 2, 4');
         for (const [tab, heading] of [['Summary', 'Overall Similarity'], ['K-mer', 'K-mer comparison'], ['Info', 'Information theory'],
-          ['Correlation', 'Rank correlation'], ['Biological', 'Biological metrics'], ['Genes', 'Gene content']]) {
+          ['Correlation', 'Rank correlation'], ['Biological', 'Biological metrics'], ['Genes', 'Gene content'],
+          ['Structural', 'Aligned insertions and deletions']]) {
           await overlay.getByRole('button', { name: tab, exact: true }).click();
           await expect(overlay.getByRole('heading', { name: heading, exact: true })).toBeVisible();
         }

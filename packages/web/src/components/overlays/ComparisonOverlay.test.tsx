@@ -110,6 +110,13 @@ describe('comparison diff result rendering', () => {
 });
 
 describe('comparison aligned indel rendering', () => {
+  it('keeps missing evidence distinct from a completed alignment with no indels', () => {
+    const html = renderToStaticMarkup(<ComparisonStructuralVariants report={null} />);
+    expect(html).toContain('was not computed');
+    expect(html).not.toContain('insertion runs');
+    expect(html).not.toContain('No resolved insertion');
+  });
+
   it('shows actual sequence-only indels, correctly converted coordinates and no invented confidence', async () => {
     const result = await compareGenomes({ id: 1, name: 'Reference', accession: 'A' },
       { id: 2, name: 'Query', accession: 'B' }, 'CCGG', 'CC' + 'A'.repeat(60) + 'GG');
@@ -215,8 +222,10 @@ describe('owned browser comparison worker', () => {
   it('keeps other metrics when the exact diff explicitly reports unavailable', async () => {
     const worker = new ControlledComparisonWorker();
     const job = { ...comparisonJob, sequenceA: 'A'.repeat(3000), sequenceB: 'C'.repeat(3001) };
-    const pending = runWebComparison(job, [], undefined, 1000, factory(worker));
+    // Compute the real fixture before the controlled worker's deadline starts.
+    // Production computation budgets and the silent-worker timeout test stay unchanged.
     const message = await actualComparisonReply(job);
+    const pending = runWebComparison(job, [], undefined, 1000, factory(worker));
     worker.reply(message);
     const result = await pending;
     expect(result.result.sequenceDiff?.status).toBe('unavailable');

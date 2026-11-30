@@ -8,7 +8,7 @@ import { serializeAnalysisRecord, type PhageSummary } from '@phage-explorer/core
 import type { CodonUsageComparison, ComparisonSummary, GenomeComparisonResult, KmerIdentityEstimate, SequenceDiffResult, StructuralVariantCall, StructuralVariantReport } from '@phage-explorer/comparison';
 import { DEFAULT_GENOME_COMPARISON_OPTIONS, GENOME_COMPARISON_LIMITS, formatSimilarity, resolveGenomeComparisonOptions,
   type GenomeComparisonExperiment, type GenomeComparisonOptions } from '@phage-explorer/comparison';
-import { usePhageStore } from '@phage-explorer/state';
+import { usePhageStore, type ComparisonTab } from '@phage-explorer/state';
 import DiffHighlighter from '../DiffHighlighter';
 import { OverlayEmptyState, OverlayErrorState, OverlayLoadingState, OverlayStack } from './primitives';
 import { SharedSequencePool } from '../../workers/SharedSequencePool';
@@ -45,8 +45,12 @@ export function ComparisonCodonAdaptation({ codon }: { codon: CodonUsageComparis
   </div>;
 }
 
-/** The actual Genes-tab indel view, also exercised with sequence-derived reports. */
-export function ComparisonStructuralVariants({ report }: { report: StructuralVariantReport }): React.ReactElement {
+/** Shared sequence-derived evidence in the Genes and Structural tabs. */
+export function ComparisonStructuralVariants({ report }: { report: StructuralVariantReport | null | undefined }): React.ReactElement {
+  if (!report) return <section className="panel" aria-label="Aligned insertions and deletions">
+    <div className="panel-header"><h4>Aligned insertions and deletions</h4></div>
+    <p role="status">Aligned indel evidence was not computed for this comparison. Run a new comparison to request an exact alignment.</p>
+  </section>;
   return <section className="panel" aria-label="Aligned insertions and deletions" style={{ marginTop: '0.75rem' }}>
     <div className="panel-header"><h4>Aligned insertions and deletions</h4></div>
     <p className="text-dim">{report.method}. Minimum reported indel: {report.minGapBp.toLocaleString()} bp.</p>
@@ -443,8 +447,9 @@ export const ComparisonOverlay: React.FC<ComparisonOverlayProps> = ({ repository
       { id: 'correlation', label: 'Correlation' },
       { id: 'biological', label: 'Biological' },
       { id: 'genes', label: 'Genes' },
+      { id: 'structural', label: 'Structural' },
       { id: 'diff', label: 'Diff' },
-    ],
+    ] satisfies { id: ComparisonTab; label: string }[],
     []
   );
 
@@ -738,6 +743,9 @@ export const ComparisonOverlay: React.FC<ComparisonOverlayProps> = ({ repository
         </div>
       );
     }
+    if (comparisonTab === 'structural') {
+      return <ComparisonStructuralVariants report={comparisonResult.structuralVariants} />;
+    }
     if (comparisonTab === 'diff') {
       return <ComparisonDiffView diff={diff} sequenceA={sequenceA} sequenceB={sequenceB} />;
     }
@@ -805,7 +813,8 @@ export const ComparisonOverlay: React.FC<ComparisonOverlayProps> = ({ repository
               key={t.id}
               className={`chip ${comparisonTab === t.id ? 'chip-active' : ''}`}
               type="button"
-              onClick={() => setComparisonTab(t.id as typeof comparisonTab)}
+              aria-pressed={comparisonTab === t.id}
+              onClick={() => setComparisonTab(t.id)}
             >
               {t.label}
             </button>
