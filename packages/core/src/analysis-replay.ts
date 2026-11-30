@@ -1,0 +1,172 @@
+/** Standalone experiment verification shared by browser and native workers.
+ * Parsing establishes content integrity. Only the original method's recomputation
+ * and a complete canonical comparison establish numerical replay.
+ */
+import { parseAnalysisRecord, serializeAnalysisRecord, type AnalysisRecord } from './analysis-result';
+import { GC_SKEW_METHOD } from './analysis/gc-skew';
+import { EXACT_REPEAT_METHOD } from './analysis/exact-repeat-pairs';
+import { MOSAIC_METHOD } from './analysis/recombination-radar';
+import { PROTEIN_ALIGNMENT_METHOD, PROTEIN_COORDINATE_METHOD, PROTEIN_STRUCTURE_METHOD } from './analysis/tail-fiber-structure';
+import { SPACER_METHOD } from './analysis/spacer-reference';
+
+export type AnalysisReplayFormat = 'json' | 'tsv' | 'fasta';
+export interface AnalysisReplayResult {
+  record: AnalysisRecord;
+  /** Binds the exact submitted text, including its original whitespace. */
+  inputSha256: string;
+  exportText: string | null;
+  formats: AnalysisReplayFormat[];
+}
+
+/** This boundary accepts text, never filenames, URLs or executable commands.
+ * Call it in an owned worker so cancellation also terminates synchronous work.
+ * Unknown methods remain inspectable through parseAnalysisRecord, but cannot
+ * acquire a verified status through this dispatcher.
+ */
+export async function replayAnalysisRecord(
+  content: string, format: AnalysisReplayFormat | 'none' = 'json',
+): Promise<AnalysisReplayResult> {
+  if (!['none', 'json', 'tsv', 'fasta'].includes(format)) throw new Error('Unsupported experiment export format.');
+  if (typeof content !== 'string' || content.length > 10 * 1024 * 1024
+    || new TextEncoder().encode(content).length > 10 * 1024 * 1024) throw new Error('Analysis record exceeds the 10 MiB limit.');
+  const submitted = content;
+  content = content.replace(/^\uFEFF/, '');
+  const saved = await parseAnalysisRecord(content);
+  let fresh: AnalysisRecord;
+  let table: ((record: AnalysisRecord) => string) | undefined;
+  let fasta: ((record: AnalysisRecord) => string) | undefined;
+  if (saved.method.id === 'sequence-dot-plot') {
+    const { replayDotPlotExperiment, exportDotPlotExperimentTsv } = await import('./analysis/dot-plot');
+    const source = saved.inputs[0];
+    if (saved.inputs.length !== 1 || typeof source.data !== 'string' || (source.source !== 'local' && source.source !== 'catalog')) {
+      throw new Error('Dot plot replay requires an embedded exact local or catalog sequence.');
+    }
+    fresh = (await replayDotPlotExperiment(content, {
+      sequence: source.data, accession: source.accession, source: source.source,
+    })).record;
+    table = exportDotPlotExperimentTsv;
+  } else if (saved.method.id === 'sequence-pairwise-dot-plot') {
+    const { replayPairwiseDotPlotExperiment, exportPairwiseDotPlotExperimentTsv } = await import('./analysis/dot-plot');
+    const row = saved.inputs[0], column = saved.inputs[1];
+    if (saved.inputs.length !== 2 || row.id !== 'rowSequence' || column.id !== 'columnSequence'
+      || typeof row.data !== 'string' || typeof column.data !== 'string'
+      || (row.source !== 'local' && row.source !== 'catalog')
+      || (column.source !== 'local' && column.source !== 'catalog')) {
+      throw new Error('Pairwise replay requires ordered row/Y and column/X local or catalog sequences.');
+    }
+    fresh = (await replayPairwiseDotPlotExperiment(content,
+      { sequence: row.data, accession: row.accession, source: row.source },
+      { sequence: column.data, accession: column.accession, source: column.source })).record;
+    table = exportPairwiseDotPlotExperimentTsv;
+  } else if (saved.method.id === 'attachment-reconstruction') {
+    const { replayAttachmentExperiment, exportAttachmentProductsFasta } = await import('./analysis/prophage-excision');
+    fresh = (await replayAttachmentExperiment(content)).record;
+    fasta = exportAttachmentProductsFasta;
+  } else if (saved.method.id === 'prophage-excision-reconstruction') {
+    const { replayProphageExcisionRecord, exportAttachmentProductsFasta } = await import('./analysis/prophage-excision');
+    fresh = (await replayProphageExcisionRecord(content)).record;
+    fasta = exportAttachmentProductsFasta;
+  } else if (saved.method.id === 'rna-maximum-pairing') {
+    const { replayRNAStructureRecord, exportRNAStructureTsv } = await import('./analysis/rna-structure-experiment');
+    fresh = (await replayRNAStructureRecord(content)).record;
+    table = exportRNAStructureTsv;
+  } else if (saved.method.id === 'extracellular-pfu-growth') {
+    const { replayGrowthCurveRecord, exportGrowthCurveTsv } = await import('./analysis/one-step-growth');
+    fresh = await replayGrowthCurveRecord(content); table = exportGrowthCurveTsv;
+  } else if (saved.method.id === 'plaque-count-growth') {
+    const { replayPlaqueGrowthRecord, exportPlaqueGrowthTsv } = await import('./analysis/plaque-growth');
+    fresh = await replayPlaqueGrowthRecord(content); table = exportPlaqueGrowthTsv;
+  } else if (saved.method.id === 'plaque-count-inactivation') {
+    const { replayInactivationRecord, exportInactivationTsv } = await import('./analysis/virion-stability');
+    fresh = await replayInactivationRecord(content); table = exportInactivationTsv;
+  } else if (saved.method.id === 'measured-epistasis-assay') {
+    const { replayEpistasisAssayExperiment, exportEpistasisAssayTsv } = await import('./analysis/epistasis-evidence');
+    fresh = (await replayEpistasisAssayExperiment(content)).record;
+    table = record => exportEpistasisAssayTsv(record, record.method.version === '2' ? 'interactions' : 'pairs');
+  } else if (saved.method.id === 'restriction-digest') {
+    const { replayRestrictionDigestRecord, exportRestrictionDigestTsv } = await import('./analysis/restriction-digest');
+    fresh = await replayRestrictionDigestRecord(content);
+    table = exportRestrictionDigestTsv;
+  } else if (saved.method.id === GC_SKEW_METHOD.id) {
+    const { replayGCSkewRecord, exportGCSkewTsv } = await import('./analysis/gc-skew');
+    fresh = await replayGCSkewRecord(content);
+    table = exportGCSkewTsv;
+  } else if (saved.method.id === EXACT_REPEAT_METHOD.id) {
+    const { replayExactRepeatRecord, exportExactRepeatPairsTsv } = await import('./analysis/exact-repeat-pairs');
+    fresh = await replayExactRepeatRecord(content);
+    table = exportExactRepeatPairsTsv;
+  } else if (saved.method.id === MOSAIC_METHOD.id) {
+    const { replayMosaicExperiment, exportMosaicTsv } = await import('./analysis/recombination-radar');
+    fresh = (await replayMosaicExperiment(content)).record;
+    table = exportMosaicTsv;
+  } else if (saved.method.id === 'annotation-order-synteny') {
+    const { replaySyntenyExperiment, exportSyntenyTsv } = await import('../../comparison/src/synteny-experiment');
+    const experiment = await replaySyntenyExperiment(content);
+    fresh = experiment.record;
+    table = () => exportSyntenyTsv(experiment, 'blocks');
+  } else if (saved.method.id === 'aligned-dna-site-compatibility') {
+    const { replayCompatibilityExperiment, exportCompatibilityPairsTsv } = await import('./analysis/alignment-compatibility');
+    const experiment = await replayCompatibilityExperiment(content);
+    fresh = experiment.record;
+    table = () => exportCompatibilityPairsTsv(experiment);
+  } else if (saved.method.id === 'aligned-codon-dnds') {
+    const { replayCodonSelectionRecord } = await import('./analysis/codon-selection');
+    fresh = (await replayCodonSelectionRecord(content)).record;
+  } else if (saved.method.id === 'abundance-clr-nmf') {
+    const { replayAbundanceAnalysis } = await import('./analysis/abundance');
+    fresh = (await replayAbundanceAnalysis(content)).record;
+  } else if (saved.method.id === PROTEIN_ALIGNMENT_METHOD.id) {
+    const { replayProteinAlignmentExperiment, exportProteinAlignmentTsv } = await import('./analysis/tail-fiber-structure');
+    fresh = (await replayProteinAlignmentExperiment(content)).record;
+    table = exportProteinAlignmentTsv;
+  } else if (saved.method.id === PROTEIN_COORDINATE_METHOD.id) {
+    const { replayProteinCoordinateExperiment, exportProteinCoordinateTsv } = await import('./analysis/tail-fiber-structure');
+    fresh = (await replayProteinCoordinateExperiment(content)).record;
+    table = exportProteinCoordinateTsv;
+  } else if (saved.method.id === PROTEIN_STRUCTURE_METHOD.id) {
+    const { replayProteinStructureExperiment, exportProteinStructureTsv } = await import('./analysis/tail-fiber-structure');
+    fresh = (await replayProteinStructureExperiment(content)).record;
+    table = exportProteinStructureTsv;
+  } else if (saved.method.id === SPACER_METHOD.id) {
+    const { replayStandaloneSpacerRecord, exportSpacerHitsTsv } = await import('./analysis/spacer-reference');
+    const experiment = await replayStandaloneSpacerRecord(content);
+    fresh = experiment.record;
+    table = () => exportSpacerHitsTsv(experiment);
+  } else if (saved.method.id === 'genome-comparison') {
+    const { replayGenomeComparisonExperiment } = await import('../../comparison/src/comparison-experiment');
+    fresh = (await replayGenomeComparisonExperiment(content)).record;
+  } else if (saved.method.id === 'alignment-pangenome') {
+    const { replayAlignmentPangenome } = await import('./analysis/alignment-pangenome');
+    fresh = (await replayAlignmentPangenome(content)).record;
+  } else if (saved.method.id === 'aligned-dna-neighbor-joining') {
+    const { replayAlignedPhylogenyExperiment } = await import('./analysis/aligned-phylogeny');
+    fresh = (await replayAlignedPhylogenyExperiment(content)).record;
+  } else if (saved.method.id === 'non-b-dna-motifs') {
+    const { replayNonBDNARecord, exportNonBDNATsv } = await import('./analysis/non-b-dna');
+    fresh = (await replayNonBDNARecord(content)).record;
+    table = exportNonBDNATsv;
+  } else {
+    throw new Error('Unsupported experiment method: ' + saved.method.id
+      + '. The original record can be inspected, but this workspace cannot numerically replay it.');
+  }
+  // The generic parser permits additional properties outside the hashed
+  // contract. Compare every canonical field so unsupported record content
+  // cannot acquire a verified status alongside an otherwise valid payload.
+  if (serializeAnalysisRecord(fresh) !== serializeAnalysisRecord(saved)) {
+    throw new Error('Recomputed experiment identity or complete record differs from the saved record.');
+  }
+  if (format === 'tsv' && !table) {
+    throw new Error('TSV export is not defined for ' + saved.method.id + '; use --format json to retain the complete verified experiment.');
+  }
+  if (format === 'fasta' && !fasta) {
+    throw new Error('FASTA output is defined only for attachment integration and prophage excision; use --format json for the complete experiment.');
+  }
+  const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(submitted));
+  return {
+    record: fresh,
+    inputSha256: Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, '0')).join(''),
+    formats: ['json', ...(table ? ['tsv' as const] : []), ...(fasta ? ['fasta' as const] : [])],
+    exportText: format === 'json' ? serializeAnalysisRecord(fresh)
+      : format === 'tsv' ? table!(fresh) : format === 'fasta' ? fasta!(fresh) : null,
+  };
+}

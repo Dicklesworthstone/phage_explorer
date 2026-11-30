@@ -407,10 +407,10 @@ export class TerminalResearchSession {
     try {
       path(filePath);
       const content = await readInput(filePath, signal, WORKFLOW_RESULTS_LIMITS.bytes);
-      const envelope: unknown = JSON.parse(content);
+      const envelope: unknown = JSON.parse(content.replace(/^\uFEFF/, ''));
       if (envelope && typeof envelope === 'object' && 'format' in envelope
         && envelope.format === 'phage-explorer-analysis') {
-        const record = await cancellable(parseAnalysisRecord(content), signal);
+        const record = await cancellable(parseAnalysisRecord(content.replace(/^\uFEFF/, '')), signal);
         check(signal);
         if (!this.current(operation)) return false;
         this.publish({ experiment: { record, json: content, verified: null },

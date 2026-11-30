@@ -21,6 +21,12 @@ import { parseWorkflowCommand, researchWorkflowMain, runTerminalResearchWorker,
 import { executeTerminalResearchRequest, validateTerminalResearchRequest,
   type TerminalResearchRequest, type TerminalResearchResult } from './research-replay.worker';
 
+import { replayAnalysisRecord } from '../../core/src/analysis-replay';
+import { createGenomeComparisonExperiment, type ComparisonGenomeInput } from '../../comparison/src/comparison-experiment';
+import { buildAlignmentPangenome, createAlignmentPangenomeRecord, type PangenomeInput, type AlignmentPangenome } from '../../core/src/analysis/alignment-pangenome';
+import { createAlignedPhylogenyExperiment, createPangenomePhylogenyExperiment } from '../../core/src/analysis/aligned-phylogeny';
+import { executeNonBDNARequest, DEFAULT_NON_B_DNA_OPTIONS, exportNonBDNATsv } from '../../core/src/analysis/non-b-dna';
+
 const signal = () => new AbortController().signal;
 async function fixtures() {
   const dot = (await createDotPlotExperiment({ sequence: 'anNt', accession: 'PRIVATE.1', source: 'local' }, { bins: 2, window: 2 })).record;
@@ -58,6 +64,155 @@ async function measuredAssayRecord(): Promise<AnalysisRecord> {
   };
   return (await createEpistasisAssayExperiment(dataset, { bootstrapSamples: 200, seed: 17 })).record;
 }
+
+
+describe('shared standalone scientific replay', () => {
+  async function replayBoth(record: AnalysisRecord, content = serializeAnalysisRecord(record)): Promise<AnalysisRecord> {
+    const shared = await replayAnalysisRecord(content);
+    const native = await runTerminalResearchWorker({ type: 'replay-experiment', content, outputFormat: 'json' }, signal());
+    assert(native.type === 'experiment-replayed');
+    assert.equal(shared.exportText, serializeAnalysisRecord(record));
+    assert.equal(native.exportText, shared.exportText);
+    assert.equal(shared.inputSha256, createHash('sha256').update(content, 'utf8').digest('hex'));
+    assert.equal(native.report.inputRecordSha256, shared.inputSha256);
+    assert.deepEqual(shared.record, record);
+    return shared.record;
+  }
+
+  it('opens complete ordered comparisons through the generic worker and preserves raw input identity', async () => {
+    const genome = (sequence: string, name: string): ComparisonGenomeInput => ({
+      phage: { id: -1, name, accession: name }, source: 'local', sequence, genes: [], codonUsage: null,
+    });
+    const experiment = await createGenomeComparisonExperiment(genome('AAAACCCC', 'reference'), genome('AAAAGCCCC', 'inserted'),
+      { kmerSizes: [2], maxEditDistanceLength: 100, editDistanceWindowSize: 2, editDistanceWindowCount: 2 });
+    const content = '\uFEFF\n' + JSON.stringify(experiment.record) + '\n ';
+    const fresh = await replayBoth(experiment.record, content);
+    const result = fresh.fields.comparison.value as unknown as typeof experiment.result;
+    assert.equal(result.biological.lengthA, 8); assert.equal(result.biological.lengthB, 9);
+    assert.equal(result.biological.gcContentA, 50);
+    assert.equal(result.sequenceDiff?.status, 'complete');
+    if (result.sequenceDiff?.status !== 'complete') throw new Error('Exact alignment was not produced.');
+    assert.deepEqual(result.sequenceDiff.runs.filter(run => run.operation === 'insertion'),
+      [{ operation: 'insertion', startA: 4, endA: 4, startB: 4, endB: 5 }]);
+    const canonical = await replayAnalysisRecord(serializeAnalysisRecord(experiment.record));
+    assert.notEqual(canonical.inputSha256, createHash('sha256').update(content).digest('hex'));
+    assert.equal(canonical.exportText, serializeAnalysisRecord(fresh));
+
+    const dir = await workspace(), input = join(dir, 'comparison.json'), output = join(dir, 'comparison.tsv');
+    await writeFile(input, content);
+    const unsupported = await invoke(['replay-experiment', '--input', input, '--format', 'tsv', '--output', output]);
+    assert.equal(unsupported.code, 1); await absent(output);
+    assert.equal(await readFile(input, 'utf8'), content);
+  });
+
+  it('reconstructs each original pangenome path and the literal insertion through generic replay', async () => {
+    const input: PangenomeInput = { format: 'phage-explorer-pangenome', version: 1, name: 'Literal inserted base',
+      source: 'demo', sequences: [
+        { id: 'reference', description: 'Synthetic reference', sequence: 'AAAACCCC' },
+        { id: 'inserted', description: 'One synthetic G insertion', sequence: 'AAAAGCCCC' },
+      ] };
+    const graph = buildAlignmentPangenome(input, { referenceId: 'reference', alignment: 'wavefront', terminalGaps: 'alleles' });
+    const record = await createAlignmentPangenomeRecord(input, graph);
+    const fresh = await replayBoth(record);
+    const actual = fresh.fields.graph.value as unknown as Pick<AlignmentPangenome, 'nodes' | 'edges' | 'paths'>;
+    for (const path of actual.paths) {
+      const sequence = path.nodes.map(id => actual.nodes.find(node => node.id === id)!.sequence).join('');
+      assert.equal(sequence, input.sequences.find(row => row.id === path.sequenceId)!.sequence);
+    }
+    const variants = fresh.fields.variants.value as unknown as AlignmentPangenome['variants'];
+    assert.deepEqual(variants.map(({ type, referenceStart, referenceEnd, reference, alternate }) =>
+      ({ type, referenceStart, referenceEnd, reference, alternate })),
+    [{ type: 'insertion', referenceStart: 4, referenceEnd: 4, reference: '', alternate: 'G' }]);
+    const forged = await resign(record, copy => {
+      (copy.fields.variants.value as unknown as AlignmentPangenome['variants'])[0].alternate = 'T';
+    });
+    await parseAnalysisRecord(forged);
+    await assert.rejects(replayAnalysisRecord(forged));
+  });
+
+  it('verifies both supplied alignments and linked pangenome phylogenies using the declared source columns', async () => {
+    const sequences = [
+      { id: 'A', description: 'Synthetic A', sequence: 'AAAAAAAA' },
+      { id: 'B', description: 'Synthetic B', sequence: 'CAAAAAAA' },
+      { id: 'C', description: 'Synthetic C', sequence: 'GAAAAAAA' },
+      { id: 'D', description: 'Synthetic D', sequence: 'GAAAAAAA' },
+    ];
+    const source = { name: 'Explicit synthetic alignment', kind: 'demo' as const,
+      fasta: sequences.map(row => '>' + row.id + '\n' + row.sequence).join('\n'),
+      reference: 'Hand-specified homologous columns for arithmetic only.' };
+    const direct = await createAlignedPhylogenyExperiment(source, { distance: 'p-distance', bootstrap: 0, seed: 7 });
+    const input: PangenomeInput = { format: 'phage-explorer-pangenome', version: 1,
+      name: source.name, source: 'demo', sequences };
+    const parent = await createAlignmentPangenomeRecord(input, buildAlignmentPangenome(input,
+      { referenceId: 'A', alignment: 'provided', terminalGaps: 'missing' }));
+    const linked = await createPangenomePhylogenyExperiment({
+      name: source.name, reference: source.reference, experiment: serializeAnalysisRecord(parent),
+    }, { distance: 'p-distance', bootstrap: 0, seed: 7 });
+    assert.equal(linked.record.method.version, '2.0.0');
+    for (const experiment of [direct, linked]) {
+      const fresh = await replayBoth(experiment.record);
+      const result = fresh.fields.phylogeny.value as unknown as typeof experiment.result;
+      assert.equal(result.usedSites, 8); assert.equal(result.variableSites, 1);
+      assert.deepEqual(result.distances, [
+        [0, 1 / 8, 1 / 8, 1 / 8],
+        [1 / 8, 0, 1 / 8, 1 / 8],
+        [1 / 8, 1 / 8, 0, 0],
+        [1 / 8, 1 / 8, 0, 0],
+      ]);
+      const forged = await resign(experiment.record, copy => {
+        (copy.fields.phylogeny.value as unknown as typeof experiment.result).distances[0][1] = 0;
+      });
+      await parseAnalysisRecord(forged);
+      await assert.rejects(replayAnalysisRecord(forged));
+    }
+    assert.equal((linked.record.fields.pangenome.value as { parentResultId: string }).parentResultId, parent.resultId);
+  });
+
+  it('replays Non-B motif candidates and exposes exact inclusive coordinates in TSV', async () => {
+    const experiment = await executeNonBDNARequest({
+      sequence: 'G'.repeat(30), source: { name: 'motif', accession: 'MOTIF.1', source: 'local' },
+      options: { ...DEFAULT_NON_B_DNA_OPTIONS },
+    });
+    const fresh = await replayBoth(experiment.record);
+    const result = fresh.fields.analysis.value as unknown as typeof experiment.analysis;
+    assert.deepEqual(result.structures, [{
+      type: 'G4', start: 0, end: 29, strand: '+', score: 4, sequence: 'G'.repeat(30),
+    }]);
+    assert.deepEqual(result.windows.g4, { total: 6, valid: 6 });
+    const content = serializeAnalysisRecord(fresh);
+    const shared = await replayAnalysisRecord(content, 'tsv');
+    const native = await runTerminalResearchWorker({ type: 'replay-experiment', content, outputFormat: 'tsv' }, signal());
+    assert(native.type === 'experiment-replayed');
+    assert.deepEqual(shared.formats, ['json', 'tsv']);
+    assert.equal(shared.exportText, exportNonBDNATsv(fresh));
+    assert.equal(native.exportText, shared.exportText);
+    assert.match(shared.exportText!, /\nmotif\tMOTIF\.1\tG4\t0\t29\t\+\t4\t/);
+  });
+
+  it('does not certify unrecognized content or unsupported methods even with valid checksums', async () => {
+    const record = (await fixtures())[1];
+    const extra = JSON.stringify({ ...record, unverifiedClaim: 'An arbitrary extra property is not replay evidence.' });
+    await parseAnalysisRecord(extra);
+    await assert.rejects(replayAnalysisRecord(extra), /complete record/);
+    const unknown = await resign(record, copy => { copy.method.id = 'unknown-future-experiment'; });
+    await parseAnalysisRecord(unknown);
+    await assert.rejects(replayAnalysisRecord(unknown), /Unsupported experiment method/);
+    await assert.rejects(replayAnalysisRecord(serializeAnalysisRecord(record), 'fasta'), /FASTA output/);
+  });
+
+  it('rejects a worker projection that retains valid report identities but changes complete JSON', async () => {
+    const content = serializeAnalysisRecord((await fixtures())[1]);
+    const valid = await executeTerminalResearchRequest({ type: 'replay-experiment', content, outputFormat: 'json' });
+    assert(valid.type === 'experiment-replayed');
+    const altered = JSON.parse(valid.exportText!);
+    altered.inputs[0].description = 'Unrequested replacement source label';
+    const worker = new EventEmitter() as EventEmitter & TerminalWorker;
+    worker.postMessage = () => { queueMicrotask(() => worker.emit('message', { ...valid, exportText: JSON.stringify(altered) })); };
+    worker.terminate = async () => 0;
+    await assert.rejects(runTerminalResearchWorker({ type: 'replay-experiment', content, outputFormat: 'json' },
+      signal(), undefined, () => worker), /complete verified experiment/);
+  });
+});
 
 describe('native measured epistasis experiment replay', () => {
   it('replays third-order assays and exports both measured orders, including missing subsets', async () => {

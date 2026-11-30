@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import { COMMAND_LIMITS } from '../../core/src/command-session';
 import { WORKFLOW_RESULTS_LIMITS, parseWorkflowResults, workflowResultIndex, workflowAnalysisAt,
   type WorkflowResults, type WorkflowResultEntry } from '../../core/src/workflow-results';
-import { analysisJson, parseAnalysisRecord, serializeAnalysisRecord, type AnalysisRecord } from '../../core/src/analysis-result';
+import { analysisJson, serializeAnalysisRecord, type AnalysisRecord } from '../../core/src/analysis-result';
 import type { ReplayProgress, ResearchTapeInspection, ResearchReplayResult, ResearchRecordingResult } from './research-replay';
 import { GENOME_IMPORT_LIMITS, type LocalGenome } from '../../core/src/genome-import';
 import { resolveRestrictionDigestOptions, type RestrictionDigestOptions } from '../../core/src/analysis/restriction-digest';
@@ -15,9 +15,8 @@ import { EXACT_REPEAT_METHOD, CIRCULAR_EXACT_REPEAT_METHOD, resolveExactRepeatOp
 import { MOSAIC_METHOD, parseMosaicDataset, resolveMosaicRadarConfig,
   type MosaicDataset, type MosaicRadarConfig } from '../../core/src/analysis/recombination-radar';
 import { parseProteinReferenceBundle, type ProteinReferenceBundle } from '../../core/src/protein-reference';
-import { PROTEIN_ALIGNMENT_METHOD, PROTEIN_STRUCTURE_METHOD, PROTEIN_COORDINATE_METHOD, PROTEIN_STRUCTURE_LIMITS, resolveProteinStructureOptions,
+import { PROTEIN_STRUCTURE_LIMITS, resolveProteinStructureOptions,
   type ProteinStructureOptions, type ResolvedProteinStructureOptions } from '../../core/src/analysis/tail-fiber-structure';
-import { SPACER_METHOD } from '../../core/src/analysis/spacer-reference';
 import { parseRNAInterval, type RNAStructureRequest } from '../../core/src/analysis/rna-structure-experiment';
 import { resolveRNAStructureOptions, type RNAStructureOptions } from '../../core/src/analysis/rna-structure';
 import { ATTACHMENT_LIMITS, ATTACHMENT_RECONSTRUCTION_METHOD, PROPHAGE_EXCISION_METHOD,
@@ -646,130 +645,15 @@ export async function executeTerminalResearchRequest(request: TerminalResearchRe
       : request.outputFormat === 'tsv' ? table(record) : null };
   }
   if (request.type === 'replay-experiment') {
-    const saved = await parseAnalysisRecord(request.content);
-    let fresh: AnalysisRecord;
-    let table = (_record: AnalysisRecord): string => {
-      throw new Error('TSV export is not defined for ' + saved.method.id + '; use --format json to retain the complete verified experiment.');
-    };
-    let fasta = (_record: AnalysisRecord): string => {
-      throw new Error('FASTA output is defined only for attachment integration and prophage excision; use --format json for the complete experiment.');
-    };
-    if (saved.method.id === 'sequence-dot-plot') {
-      const { replayDotPlotExperiment, exportDotPlotExperimentTsv } = await import('../../core/src/analysis/dot-plot');
-      const source = saved.inputs[0];
-      if (typeof source.data !== 'string' || (source.source !== 'local' && source.source !== 'catalog')) {
-        throw new Error('Dot plot replay requires an embedded exact local or catalog sequence.');
-      }
-      fresh = (await replayDotPlotExperiment(request.content, {
-        sequence: source.data, accession: source.accession, source: source.source,
-      })).record;
-      table = exportDotPlotExperimentTsv;
-    } else if (saved.method.id === 'sequence-pairwise-dot-plot') {
-      const { replayPairwiseDotPlotExperiment, exportPairwiseDotPlotExperimentTsv } = await import('../../core/src/analysis/dot-plot');
-      const row = saved.inputs[0], column = saved.inputs[1];
-      if (saved.inputs.length !== 2 || row.id !== 'rowSequence' || column.id !== 'columnSequence'
-        || typeof row.data !== 'string' || typeof column.data !== 'string'
-        || (row.source !== 'local' && row.source !== 'catalog')
-        || (column.source !== 'local' && column.source !== 'catalog')) {
-        throw new Error('Pairwise replay requires ordered row/Y and column/X local or catalog sequences.');
-      }
-      fresh = (await replayPairwiseDotPlotExperiment(request.content,
-        { sequence: row.data, accession: row.accession, source: row.source },
-        { sequence: column.data, accession: column.accession, source: column.source })).record;
-      table = exportPairwiseDotPlotExperimentTsv;
-    } else if (saved.method.id === 'attachment-reconstruction') {
-      const { replayAttachmentExperiment, exportAttachmentProductsFasta } = await import('../../core/src/analysis/prophage-excision');
-      fresh = (await replayAttachmentExperiment(request.content)).record;
-      fasta = exportAttachmentProductsFasta;
-    } else if (saved.method.id === 'prophage-excision-reconstruction') {
-      const { replayProphageExcisionRecord, exportAttachmentProductsFasta } = await import('../../core/src/analysis/prophage-excision');
-      fresh = (await replayProphageExcisionRecord(request.content)).record;
-      fasta = exportAttachmentProductsFasta;
-    } else if (saved.method.id === 'rna-maximum-pairing') {
-      const { replayRNAStructureRecord, exportRNAStructureTsv } = await import('../../core/src/analysis/rna-structure-experiment');
-      fresh = (await replayRNAStructureRecord(request.content)).record;
-      table = exportRNAStructureTsv;
-    } else if (saved.method.id === 'extracellular-pfu-growth') {
-      const { replayGrowthCurveRecord, exportGrowthCurveTsv } = await import('../../core/src/analysis/one-step-growth');
-      fresh = await replayGrowthCurveRecord(request.content); table = exportGrowthCurveTsv;
-    } else if (saved.method.id === 'plaque-count-growth') {
-      const { replayPlaqueGrowthRecord, exportPlaqueGrowthTsv } = await import('../../core/src/analysis/plaque-growth');
-      fresh = await replayPlaqueGrowthRecord(request.content); table = exportPlaqueGrowthTsv;
-    } else if (saved.method.id === 'plaque-count-inactivation') {
-      const { replayInactivationRecord, exportInactivationTsv } = await import('../../core/src/analysis/virion-stability');
-      fresh = await replayInactivationRecord(request.content); table = exportInactivationTsv;
-    } else if (saved.method.id === 'measured-epistasis-assay') {
-      const { replayEpistasisAssayExperiment, exportEpistasisAssayTsv } = await import('../../core/src/analysis/epistasis-evidence');
-      fresh = (await replayEpistasisAssayExperiment(request.content)).record;
-      table = record => exportEpistasisAssayTsv(record, record.method.version === '2' ? 'interactions' : 'pairs');
-    } else if (saved.method.id === 'restriction-digest') {
-      const { replayRestrictionDigestRecord, exportRestrictionDigestTsv } = await import('../../core/src/analysis/restriction-digest');
-      fresh = await replayRestrictionDigestRecord(request.content);
-      table = exportRestrictionDigestTsv;
-    } else if (saved.method.id === GC_SKEW_METHOD.id) {
-      const { replayGCSkewRecord, exportGCSkewTsv } = await import('../../core/src/analysis/gc-skew');
-      fresh = await replayGCSkewRecord(request.content);
-      table = exportGCSkewTsv;
-    } else if (saved.method.id === EXACT_REPEAT_METHOD.id) {
-      const { replayExactRepeatRecord, exportExactRepeatPairsTsv } = await import('../../core/src/analysis/exact-repeat-pairs');
-      fresh = await replayExactRepeatRecord(request.content);
-      table = exportExactRepeatPairsTsv;
-    } else if (saved.method.id === MOSAIC_METHOD.id) {
-      const { replayMosaicExperiment, exportMosaicTsv } = await import('../../core/src/analysis/recombination-radar');
-      fresh = (await replayMosaicExperiment(request.content)).record;
-      table = exportMosaicTsv;
-    } else if (saved.method.id === 'annotation-order-synteny') {
-      const { replaySyntenyExperiment, exportSyntenyTsv } = await import('../../comparison/src/synteny-experiment');
-      const experiment = await replaySyntenyExperiment(request.content);
-      fresh = experiment.record;
-      table = () => exportSyntenyTsv(experiment, 'blocks');
-    } else if (saved.method.id === 'aligned-dna-site-compatibility') {
-      const { replayCompatibilityExperiment, exportCompatibilityPairsTsv } = await import('../../core/src/analysis/alignment-compatibility');
-      const experiment = await replayCompatibilityExperiment(request.content);
-      fresh = experiment.record;
-      table = () => exportCompatibilityPairsTsv(experiment);
-    } else if (saved.method.id === 'aligned-codon-dnds') {
-      const { replayCodonSelectionRecord } = await import('../../core/src/analysis/codon-selection');
-      fresh = (await replayCodonSelectionRecord(request.content)).record;
-    } else if (saved.method.id === 'abundance-clr-nmf') {
-      const { replayAbundanceAnalysis } = await import('../../core/src/analysis/abundance');
-      fresh = (await replayAbundanceAnalysis(request.content)).record;
-    } else if (saved.method.id === PROTEIN_ALIGNMENT_METHOD.id) {
-      const { replayProteinAlignmentExperiment, exportProteinAlignmentTsv } = await import('../../core/src/analysis/tail-fiber-structure');
-      fresh = (await replayProteinAlignmentExperiment(request.content)).record;
-      table = exportProteinAlignmentTsv;
-    } else if (saved.method.id === PROTEIN_COORDINATE_METHOD.id) {
-      const { replayProteinCoordinateExperiment, exportProteinCoordinateTsv } = await import('../../core/src/analysis/tail-fiber-structure');
-      fresh = (await replayProteinCoordinateExperiment(request.content)).record;
-      table = exportProteinCoordinateTsv;
-    } else if (saved.method.id === PROTEIN_STRUCTURE_METHOD.id) {
-      const { replayProteinStructureExperiment, exportProteinStructureTsv } = await import('../../core/src/analysis/tail-fiber-structure');
-      fresh = (await replayProteinStructureExperiment(request.content)).record;
-      table = exportProteinStructureTsv;
-    } else if (saved.method.id === SPACER_METHOD.id) {
-      const { replaySpacerRecord, validateSpacerGenome } = await import('../../core/src/analysis/spacer-reference');
-      const { terminalSpacerHitsTsv } = await import('./commands/spacer-reference');
-      const source = saved.inputs.find(input => input.id === 'genome');
-      const genome = validateSpacerGenome(source?.data);
-      const experiment = await replaySpacerRecord(request.content, genome);
-      fresh = experiment.record;
-      table = () => terminalSpacerHitsTsv({ ...experiment, verified: true });
-    } else {
-      throw new Error('Unsupported experiment method. Supported: self/pairwise dot plots, restriction digests, portable GC skew, exact repeat pairs, RNA interval pairing, attachment integration, prophage excision, mosaic reference similarity, annotation-order synteny, aligned-DNA site compatibility, aligned-codon dN/dS, abundance CLR/NMF, sourced spacer comparisons, supplied protein alignment diversity, supplied mmCIF protein geometry, reference protein structure, plaque-count and corrected-PFU growth, measured inactivation, and measured epistasis assays.');
-    }
-    // The native path reuses embedded metadata too, so a complete match is
-    // required. Never call a merely valid checksum a numerical verification.
-    if (fresh.resultId !== saved.resultId || fresh.cacheKey !== saved.cacheKey) {
-      throw new Error('Recomputed experiment identity differs from the saved record.');
-    }
+    const { replayAnalysisRecord } = await import('../../core/src/analysis-replay');
+    const { record: fresh, inputSha256, exportText } = await replayAnalysisRecord(request.content, request.outputFormat);
     return { type: 'experiment-replayed', report: {
       format: 'phage-explorer-experiment-replay', version: 1, verified: true, headless: true,
-      inputRecordSha256: createHash('sha256').update(request.content, 'utf8').digest('hex'),
+      inputRecordSha256: inputSha256,
       method: fresh.method, cacheKey: fresh.cacheKey, resultId: fresh.resultId,
       inputs: fresh.inputs.map(({ id, accession, source, sha256 }) => ({ id, accession, source, sha256 })),
       interpretation: 'Fresh numerical replay of the embedded inputs, parameters and reference definitions; not independent source authentication or biological validation.',
-    }, exportText: request.outputFormat === 'json' ? serializeAnalysisRecord(fresh)
-      : request.outputFormat === 'tsv' ? table(fresh) : request.outputFormat === 'fasta' ? fasta(fresh) : null };
+    }, exportText };
   }
   // A standalone sequence experiment does not initialize command adapters,
   // genome imports or unrelated scientific methods.

@@ -6,7 +6,7 @@ import { lstat, open, writeFile } from 'node:fs/promises';
 import { parseArgs, stripVTControlCharacters } from 'node:util';
 import { executeSpacerRequest, type SpacerWorker, type SpacerMessage, type SpacerWorkResult,
   type SpacerRequest } from '../../../web/src/workers/SpacerReferenceSession';
-import { SPACER_LIMITS, validateSpacerGenome, type SpacerGenome, type SpacerSearchOptions } from '../../../core/src/analysis/spacer-reference';
+import { SPACER_LIMITS, validateSpacerGenome, exportSpacerHitsTsv, type SpacerGenome, type SpacerSearchOptions } from '../../../core/src/analysis/spacer-reference';
 import { serializeAnalysisRecord } from '../../../core/src/analysis-result';
 import { readAbundanceStdin } from './abundance';
 import type { Readable, Writable } from 'node:stream';
@@ -97,22 +97,7 @@ export const spacerTerminalLabel = (value: string): string => stripVTControlChar
 /** Complete hit coordinates, oriented mismatches and rule outcomes. JSON remains the replay format. */
 export function terminalSpacerHitsTsv(value: SpacerWorkResult): string {
   if (!value.record || !value.result || !value.genome) throw new Error('Run a spacer comparison before exporting hits.');
-  const text = (input: unknown) => JSON.stringify(input);
-  const metadata = { format: 'phage-explorer-spacer-hits', version: 1, method: value.record.method,
-    resultId: value.record.resultId, cacheKey: value.record.cacheKey, genome: value.genome.name,
-    accession: value.genome.accession, topology: value.genome.topology, source: value.library.source,
-    parameters: value.result.options, status: value.result.status, selectedRecords: value.result.selectedRecords,
-    searchedRecords: value.result.searchedRecords, complete: value.result.complete,
-    coordinates: '0-based half-open forward-genome intervals; wrapped hits have traversal-ordered segments; mismatch offsets are guide-equivalent',
-    limitations: value.result.warnings };
-  const lines = ['# ' + text(metadata),
-    'spacer_id\thost_id\tstart\tend\tstrand\twraps_origin\tsegments\tprotospacer\tidentity\tmismatch_offsets\tpam_status\tpam_sequence\tpam_segments\tpam_reason\tseed_status\tseed_mismatches'];
-  for (const hit of value.result.hits) lines.push([
-    text(hit.spacerId), text(hit.hostId), hit.start, hit.end, hit.strand, hit.wrapsOrigin,
-    text(hit.segments), hit.protospacer, hit.identity, text(hit.mismatchPositions), hit.pam.status,
-    hit.pam.sequence ?? '', text(hit.pam.segments), text(hit.pam.reason), hit.seed.status, hit.seed.mismatches ?? '',
-  ].join('\t'));
-  return lines.join('\n') + '\n';
+  return exportSpacerHitsTsv({ record: value.record, result: value.result, genome: value.genome, library: value.library });
 }
 
 

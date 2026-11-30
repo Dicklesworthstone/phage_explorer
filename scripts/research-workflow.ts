@@ -5,7 +5,7 @@ import { open } from 'node:fs/promises';
 import { Worker } from 'node:worker_threads';
 import { createHash } from 'node:crypto';
 import { COMMAND_LIMITS, parseCommandTape, parseCommandPlan, commandValuesEqual, type CommandPlan } from '../packages/core/src/command-session';
-import { analysisJson, parseAnalysisRecord } from '../packages/core/src/analysis-result';
+import { analysisJson, parseAnalysisRecord, serializeAnalysisRecord } from '../packages/core/src/analysis-result';
 import { WORKFLOW_RESULTS_LIMITS, parseWorkflowResults, workflowResultIndex, type WorkflowResults } from '../packages/core/src/workflow-results';
 import { resolveGCSkewOptions } from '../packages/core/src/analysis/gc-skew';
 import { resolveExactRepeatOptions } from '../packages/core/src/analysis/exact-repeat-pairs';
@@ -367,13 +367,18 @@ replay-experiment accepts self/pairwise dot-plot, restriction-digest, portable
 GC-skew v2, linear/circular exact-repeat-pairs, RNA maximum-pairing intervals,
 attachment integration, declared prophage excision, mosaic reference-similarity, annotation-order synteny, aligned-DNA site compatibility, sourced spacer-comparison, reference protein-structure,
 supplied protein-alignment diversity, aligned-codon dN/dS, abundance CLR/NMF,
+complete genome comparisons, alignment pangenomes (including captured CDS),
+aligned-DNA and pangenome-backed neighbor-joining phylogenies, Non-B DNA motifs,
 plaque-count-growth, corrected-PFU growth, measured inactivation and measured
 epistasis-assay JSON. Measured epistasis TSV retains the supplied assay units,
 scale, replicate design, source declarations and unavailable contrasts. Method-2
 assays export both pairwise and third-order contrasts with an explicit order
 column; the original method-1 pairwise table remains unchanged. Supplied
 protein alignment TSV preserves every target residue, alignment column and missing
-observation; codon and abundance replay export complete JSON only. Abundance
+observation; codon, abundance, genome comparison, pangenome and phylogeny replay
+export complete JSON only. Non-B DNA TSV retains all candidates and their exact
+inclusive coordinates. A leading UTF-8 BOM is accepted while the report hashes
+the submitted input text. Abundance
 versions 1 and 2 retain their original complete-sample and missingness semantics.
 Legacy accelerated GC-skew
 v1 and sampled-repeat overview records are not relabeled as portable methods.
@@ -758,7 +763,7 @@ export async function runTerminalResearchWorker(request: TerminalResearchRequest
   validateTerminalResearchRequest(request);
   const submitted = structuredClone(request);
   const plan = submitted.type === 'record' ? parseCommandPlan(submitted.content) : null;
-  const saved = submitted.type === 'replay-experiment' ? await parseAnalysisRecord(submitted.content) : null;
+  const saved = submitted.type === 'replay-experiment' ? await parseAnalysisRecord(submitted.content.replace(/^\uFEFF/, '')) : null;
   const rnaPrepared = submitted.type === 'inspect-rna' || submitted.type === 'analyze-rna' ? await prepareTerminalRNA(submitted, signal) : null;
   const stabilityInput = submitted.type === 'fit-stability' ? parseInactivationInput(submitted.content) : null;
   const attachmentInput = submitted.type === 'analyze-attachment' || submitted.type === 'analyze-excision'
@@ -945,6 +950,9 @@ export async function runTerminalResearchWorker(request: TerminalResearchRequest
             ({ id, accession, source, sha256 }) => ({ id, accession, source, sha256 }))))
           && (submitted.outputFormat === 'none' ? value.exportText === null
             : typeof value.exportText === 'string' && new TextEncoder().encode(value.exportText).length <= COMMAND_LIMITS.bytes)) {
+          if (submitted.outputFormat === 'json' && value.exportText !== serializeAnalysisRecord(saved)) {
+            throw new Error('JSON output differs from the complete verified experiment.');
+          }
           if (submitted.outputFormat === 'fasta' && value.exportText !== exportAttachmentProductsFasta(saved)) {
             throw new Error('FASTA output differs from the verified experiment products.');
           }
