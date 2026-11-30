@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { usePhageStore } from '@phage-explorer/state';
-import { analysisJson, exportLocalGenomeBundle, serializeAnalysisRecord, type GenomeImportResult } from '@phage-explorer/core';
+import { analysisJson, exportLocalGenomeBundle, serializeAnalysisRecord, type AnalysisRecord, type GenomeImportResult } from '@phage-explorer/core';
 import { useLocalGenomes } from '../../db/local-genomes';
 import { ActionIds, ActionRegistry } from '../../keyboard/actionRegistry';
 import { ResearchWorkflow, researchPangenomeParameters, researchPhylogenyParameters, researchReferenceCodonParameters, validateResearchDotPlot,
@@ -8,7 +8,7 @@ import { ResearchWorkflow, researchPangenomeParameters, researchPhylogenyParamet
   researchRNAParameters, researchRNARequest, researchRNASource, researchNonBParameters, researchNonBRequest,
   researchComparisonParameters, researchSyntenyParameters, researchSyntenyInput,
   readWorkflowResultsFile, type ResearchView } from '../../keyboard/ResearchWorkflow';
-import { workflowResultIndex } from '../../../../core/src/workflow-results';
+import { workflowResultIndex, type WorkflowResults } from '../../../../core/src/workflow-results';
 import { COMMAND_LIMITS, parseCommandTape, serializeCommandPlan } from '../../../../core/src/command-session';
 import { CODON_REFERENCE_METHOD, inspectCodonReferenceInput, referenceCodonMethod,
   type ReferenceCodonAnalysis, type ZeroCountReplacement } from '../../../../core/src/analysis/codon-reference';
@@ -63,6 +63,35 @@ const SPACER_STATUS: Record<SpacerSearchResult['status'], string> = {
 interface ReviewedResearchPlan {
   content: string;
   review: Extract<ResearchWorkerResult, { type: 'plan-reviewed' }>;
+}
+
+/** Loaded records have generic field validation, not producer-specific numerical
+ * validation. Inspect their captured JSON without invoking trusted result renderers. */
+function LoadedWorkflowAnalysis({ record, disabled, onExport }: {
+  record: AnalysisRecord; disabled: boolean; onExport: () => void;
+}): React.ReactElement {
+  const [fieldId, setFieldId] = useState('');
+  const selected = fieldId || Object.keys(record.fields)[0] || '';
+  const field = record.fields[selected];
+  const preview = useMemo(() => {
+    const text = field ? JSON.stringify(field.value, null, 2) : '';
+    return { text: text.slice(0, 20_000), truncated: text.length > 20_000 };
+  }, [field]);
+  return <div data-testid="workflow-loaded-analysis" data-result-id={record.resultId} style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
+    <h5>Loaded analysis: {record.method.id} · version {record.method.version}</h5>
+    <p>Integrity checked; numerical results not recomputed. Field kinds and limitations below are claims stored in the original record.</p>
+    <p>Result identity: <code>{record.resultId}</code></p>
+    <AnalysisRecordDetails record={record} />
+    {field ? <>
+      <label>Inspect loaded analysis field <select value={selected} disabled={disabled} onChange={event => setFieldId(event.target.value)}>
+        {Object.entries(record.fields).map(([id, value]) => <option key={id} value={id}>{id}: {value.label} · {value.kind}</option>)}
+      </select></label>
+      <p>{field.label} · {field.kind}{field.units && ` · ${field.units}`}. Coverage: {field.coverage.available}/{field.coverage.total} {field.coverage.unit}.</p>
+      <pre data-testid="workflow-loaded-field" style={{ whiteSpace: 'pre-wrap', maxHeight: '24rem', overflow: 'auto' }}>{preview.text}</pre>
+      {preview.truncated && <p>Showing the first 20,000 characters of this field. Export the original analysis JSON for the complete value.</p>}
+    </> : <p>This analysis has no captured result fields.</p>}
+    <button type="button" disabled={disabled} onClick={onExport}>Export loaded execution analysis JSON</button>
+  </div>;
 }
 
 export function runResearchWorker(request: ResearchWorkerRequest, signal: AbortSignal): Promise<ResearchWorkerResult> {
@@ -244,7 +273,9 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
   const state = useSyncExternalStore(workflow.commands.subscribe, workflow.commands.getSnapshot, workflow.commands.getSnapshot);
   const research = useSyncExternalStore(workflow.subscribe, workflow.getSnapshot, workflow.getSnapshot);
   const [resultExecution, setResultExecution] = useState('');
-  const [archiveReview, setArchiveReview] = useState<{ content: string; repetitions: number; records: number } | null>(null);
+  const [archiveReview, setArchiveReview] = useState<{ content: string; archive: WorkflowResults; repetitions: number; records: number } | null>(null);
+  const [archiveExecution, setArchiveExecution] = useState('');
+  const [archiveSaveSource, setArchiveSaveSource] = useState<'' | 'loaded' | 'verified'>('');
   const [planReview, setPlanReview] = useState<ReviewedResearchPlan | null>(null);
   const [planReplacement, setPlanReplacement] = useState<ReviewedResearchPlan | null>(null);
   const [planName, setPlanName] = useState('');
@@ -254,6 +285,13 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
   const [planNotice, setPlanNotice] = useState('');
   const [resultNotice, setResultNotice] = useState('');
   const completedRun = research.completeResults;
+  const loadedArchiveDetails = useMemo(() => archiveReview ? {
+    name: parseCommandTape(archiveReview.archive.tapeJson).name,
+    entries: workflowResultIndex(archiveReview.archive.tapeJson, archiveReview.archive.repetitions),
+  } : null, [archiveReview]);
+  const loadedExecution = loadedArchiveDetails?.entries.find(entry => String(entry.execution) === archiveExecution);
+  const loadedAnalysis = loadedExecution?.analysis
+    ? archiveReview?.archive.records.find(record => record.resultId === loadedExecution.analysis!.resultId) ?? null : null;
   const runDetails = useMemo(() => completedRun ? {
     name: parseCommandTape(completedRun.tapeJson).name,
     entries: workflowResultIndex(completedRun.tapeJson, completedRun.repetitions),
@@ -686,7 +724,8 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
       const reviewed = await workflow.loadResultsAndReview(planRun.allResultsJson, controller.signal);
       if (inputOperation.current !== controller || controller.signal.aborted) return;
       setName(workflow.commands.getSnapshot().tape.name); setReview(reviewed.inputs); setCollisions(false);
-      setArchiveReview({ content: planRun.allResultsJson, repetitions: reviewed.repetitions, records: reviewed.records });
+      setArchiveReview({ content: planRun.allResultsJson, archive: reviewed.archive, repetitions: reviewed.repetitions, records: reviewed.records });
+      setArchiveExecution(''); setArchiveSaveSource('loaded');
       setResultNotice('Fresh plan outputs loaded for review. Add the bundled genomes, then replay and verify all results.');
     } catch (cause) {
       if (inputOperation.current === controller && !controller.signal.aborted) setError(cause instanceof Error ? cause.message : 'Computed workflow could not be loaded.');
@@ -704,7 +743,8 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
       const reviewed = await workflow.loadResultsAndReview(content, controller.signal);
       if (inputOperation.current !== controller || controller.signal.aborted) return;
       setName(workflow.commands.getSnapshot().tape.name); setReview(reviewed.inputs); setCollisions(false);
-      setArchiveReview({ content, repetitions: reviewed.repetitions, records: reviewed.records });
+      setArchiveReview({ content, archive: reviewed.archive, repetitions: reviewed.repetitions, records: reviewed.records });
+      setArchiveExecution(''); setArchiveSaveSource('loaded');
       setResultNotice('Archive integrity and source parsing passed. No commands ran; numerical verification is still required.');
     } catch (cause) {
       if (inputOperation.current === controller && !controller.signal.aborted) setError(cause instanceof Error ? cause.message : 'Complete results could not be read.');
@@ -776,10 +816,27 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
       if (inputOperation.current === controller) { inputOperation.current = null; setInputBusy(false); }
     }
   };
+  const restoreLocalResults = async (content: string, signal: AbortSignal) => {
+    if (signal.aborted) throw new DOMException('Cancelled', 'AbortError');
+    inputOperation.current?.abort(); const controller = new AbortController(); inputOperation.current = controller;
+    const abort = () => controller.abort(); signal.addEventListener('abort', abort, { once: true });
+    setInputBusy(true); setError(null);
+    try {
+      const reviewed = await workflow.loadResultsAndReview(content, controller.signal);
+      if (inputOperation.current !== controller || controller.signal.aborted) throw new DOMException('Cancelled', 'AbortError');
+      setName(workflow.commands.getSnapshot().tape.name); setReview(reviewed.inputs); setCollisions(false);
+      setArchiveReview({ content, archive: reviewed.archive, repetitions: reviewed.repetitions, records: reviewed.records });
+      setArchiveExecution(''); setArchiveSaveSource('loaded');
+      setResultNotice('Saved archive integrity and source parsing passed. Choose an execution to inspect. Numerical results have not been recomputed.');
+    } finally {
+      signal.removeEventListener('abort', abort);
+      if (inputOperation.current === controller) { inputOperation.current = null; setInputBusy(false); }
+    }
+  };
   return <section aria-label="Saved research workflows" style={{ borderTop: '1px solid var(--color-border)', paddingTop: '1rem', display: 'grid', gap: '.7rem' }}>
     <h3>Saved research workflows</h3>
     <p>Record explicit navigation, complete genome comparisons, annotation-order synteny, RNA pairing intervals, self/pairwise dot plots, restriction digests, mosaic reference similarity, sourced spacer comparisons, GC skew, repeats, reference-backed or illustrative single-genome CDS, multi-genome pangenomes and their linked phylogenies below, save their private inputs, and replay with fresh result verification. Actions in other panels are not recorded. Import every required query and reference genome before starting; nothing is uploaded.</p>
-    <SavedResearchPanel kind="workflow" suggestedName={state.tape.name} disabled={commandBusy || active}
+    <SavedResearchPanel kind="workflow" suggestedName={state.tape.name} disabled={busy || active}
       capture={state.tape.commands.length && !active ? workflow.commands.export : null} restore={restoreLocal} onActivityChange={setLibraryBusy} />
     <label>Workflow name <input value={name} disabled={busy || active} onChange={event => setName(event.target.value)} /></label>
     <div><button type="button" disabled={busy || active || !genomes.length} onClick={() => invoke(() => { workflow.start(name); setArchiveReview(null); })}>Start workflow recording</button>
@@ -1224,14 +1281,29 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
         <input type="file" accept=".json,application/json" disabled={busy || active} onChange={event => {
           const file = event.currentTarget.files?.[0]; event.currentTarget.value = ''; void loadResults(file);
         }} /></label>
-      {archiveReview && <div>
+      {archiveReview && loadedArchiveDetails && <section aria-label="Loaded original workflow results" data-testid="workflow-loaded-results">
+        <h5>Loaded original archive: {loadedArchiveDetails.name}</h5>
         <p data-testid="workflow-results-review">Reviewed archive: {archiveReview.records} distinct analyses and {archiveReview.repetitions} repetitions.
-          Add its bundled genomes using the review controls above, then verify. Loading checks integrity only and does not run an analysis.</p>
+          Integrity and sources checked; numerical results not recomputed. Loading does not run commands or add its genomes to the explorer.</p>
+        <label>Inspect loaded workflow execution <select value={archiveExecution} disabled={busy} onChange={event => setArchiveExecution(event.target.value)}>
+          <option value="">Choose an execution from the loaded original</option>
+          {loadedArchiveDetails.entries.map(entry => <option key={entry.execution} value={entry.execution}>
+            {entry.execution}: repetition {entry.iteration}, step {entry.step} · {entry.analysis?.method.id ?? 'Navigation — no analysis'}
+          </option>)}
+        </select></label>
+        {loadedExecution && <p>Loaded execution {loadedExecution.execution}, repetition {loadedExecution.iteration}, step {loadedExecution.step}. Inspection does not move the explorer or change draft settings.</p>}
+        {loadedExecution && !loadedExecution.analysis && <p data-testid="workflow-loaded-navigation">This execution is navigation. It has no analysis to display or export.</p>}
+        {loadedAnalysis && <LoadedWorkflowAnalysis key={loadedAnalysis.resultId} record={loadedAnalysis} disabled={busy}
+          onExport={() => invoke(() => downloadString(serializeAnalysisRecord(loadedAnalysis), `loaded-workflow-execution-${archiveExecution}.json`, 'application/json'))} />}
+        <button type="button" disabled={busy} onClick={() => invoke(() => downloadString(archiveReview.content, 'loaded-original-workflow-results.json', 'application/json'))}>Export loaded original results JSON</button>
+        <p>Exports preserve the loaded evidence without verifying it. The archive includes private inputs and all original results; review before sharing.
+          To verify numerically, add its bundled genomes using the review controls above, then replay.</p>
         <button type="button" disabled={busy || active} onClick={() => replayComplete(true)}>Replay and verify loaded complete results</button>
-      </div>}
+      </section>}
       <p role="status" data-testid="workflow-results-status">{resultNotice}</p>
       {completedRun && runDetails && <div data-testid="workflow-complete-results">
         <p>Accepted complete run: <strong>{runDetails.name}</strong> · {runDetails.entries.length} executions · {completedRun.records.length} distinct analyses.</p>
+        <p>These outputs were recomputed and verified in this session. The loaded original archive remains separately available with its original evidence.</p>
         <label>Inspect workflow execution <select value={resultExecution} disabled={busy} onChange={event => setResultExecution(event.target.value)}>
           <option value="">Latest live result (not an archive execution)</option>
           {runDetails.entries.map(entry => <option key={entry.execution} value={entry.execution}>
@@ -1244,6 +1316,20 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
         <p>The archive contains the full original workflow, private genomes, annotations and all retained results. Review it before sharing.
           Completed archives may be 32 MiB; individual workflows and analysis records still have their existing 10 MiB limits.</p>
       </div>}
+      <section aria-label="Save complete workflow results" style={{ display: 'grid', gap: '.5rem' }}>
+        <label>Complete results snapshot source <select value={archiveSaveSource} disabled={busy || active} onChange={event => setArchiveSaveSource(event.target.value as typeof archiveSaveSource)}>
+          <option value="">Choose which archive to save</option>
+          <option value="loaded" disabled={!archiveReview}>Loaded original · integrity checked, not recomputed</option>
+          <option value="verified" disabled={!completedRun}>Verified complete run · recomputed in this session</option>
+        </select></label>
+        <p>Save the selected archive with every retained analysis. Reopening always checks integrity and sources for inspection;
+          a previous verification is not carried into the new session. Replay explicitly to verify again.</p>
+        <SavedResearchPanel kind="workflow-results" suggestedName={(archiveSaveSource === 'verified' ? runDetails?.name : loadedArchiveDetails?.name) ?? 'Complete workflow results'}
+          disabled={busy || active} onActivityChange={setLibraryBusy}
+          capture={archiveSaveSource === 'loaded' && archiveReview ? () => archiveReview.content
+            : archiveSaveSource === 'verified' && completedRun ? workflow.exportCompleteResults : null}
+          restore={restoreLocalResults} />
+      </section>
     </section>
     <p aria-live="polite" data-testid="workflow-status">{state.mode} · {state.tape.commands.length} recorded commands · {state.completed}/{state.total} replay commands complete. {state.notice}</p>
     {(error || state.error) && <p role="alert">{error ?? state.error}</p>}

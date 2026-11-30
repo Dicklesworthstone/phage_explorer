@@ -1591,6 +1591,37 @@ the plan that produced them until the edited plan completes. Downloads include
 the embedded private genome and reference inputs; this workflow does not upload
 them or automatically save them to browser storage.
 
+### Inspect and save complete workflow-result archives
+
+In **Saved research workflows** → **Complete workflow results**, load a
+`phage-explorer-workflow-results` JSON file, or use **Load computed workflow for
+replay** after computing a command plan. The browser checks the archive's
+integrity and embedded sources, then keeps its original bytes and every retained
+analysis available for inspection.
+
+Choose **Inspect loaded workflow execution** to inspect an earlier command or a
+particular repetition. Choose a result field to see its captured value, coverage,
+units and provenance. Navigation commands have no analysis result. Inspection
+does not run a command, add genomes or move the explorer. Loaded values are
+explicitly labeled **numerical results not recomputed**; an integrity check does
+not establish that a claimed result is correct.
+
+**Export loaded execution analysis JSON** exports the selected analysis record;
+**Export loaded original results JSON** preserves the complete original archive
+exactly. To check its calculations, add the bundled genomes and choose **Replay
+and verify loaded complete results**. The loaded original and the accepted
+recomputed run remain separate. Failed or cancelled verification does not replace
+the preceding accepted complete run or alter the loaded original.
+
+Under **Save complete workflow results**, select the loaded original or the
+verified run and choose **Save snapshot locally**. Reopen it from **Saved complete
+workflow results on this device**, or transfer it through an exported research
+collection. Reopening always starts with integrity/source review; numerical
+verification must be requested again. Complete-result snapshots allow 32 MiB
+each, other snapshot kinds retain their 10 MiB limit, and all kinds share the
+existing 64 MiB / 64-snapshot quota. Archives include private inputs and full
+results. Saving is local to the browser profile and does not upload or sync them.
+
 ### Composable UI Primitives
 
 Overlays share 12+ reusable components:

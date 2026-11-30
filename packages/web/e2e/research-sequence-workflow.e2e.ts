@@ -558,6 +558,121 @@ test('reviews an exported complete run without executing, then verifies all its 
   expect(await download(page, 'Export complete workflow results JSON')).toBe(content);
 });
 
+test('inspects and saves loaded claims separately from verified runs, then reopens both snapshot kinds without execution', async ({ page }) => {
+  await captureMixed(page);
+  const commandsLibrary = page.getByLabel('Saved command workflows', { exact: true });
+  await commandsLibrary.locator('summary').click();
+  await commandsLibrary.getByLabel('Snapshot name', { exact: true }).fill('Recorded command tape');
+  await commandsLibrary.getByRole('button', { name: 'Save snapshot locally', exact: true }).click();
+  await expect(commandsLibrary.getByRole('status')).toContainText('Saved an immutable local snapshot');
+  const tapeSnapshotId = await commandsLibrary.getByLabel('Saved snapshot', { exact: true }).inputValue();
+
+  await page.getByLabel('Workflow replay repetitions', { exact: true }).fill('2');
+  await page.getByRole('button', { name: 'Replay and retain all results', exact: true }).click();
+  await expect(page.getByTestId('workflow-results-status')).toContainText('Every command completed');
+  const original = await download(page, 'Export complete workflow results JSON');
+  const resultsLibrary = page.getByLabel('Saved complete workflow results', { exact: true });
+  await page.getByLabel('Complete results snapshot source', { exact: true }).selectOption('verified');
+  await resultsLibrary.locator('summary').click();
+  await resultsLibrary.getByLabel('Snapshot name', { exact: true }).fill('Verified reference output');
+  await resultsLibrary.getByRole('button', { name: 'Save snapshot locally', exact: true }).click();
+  await expect(resultsLibrary.getByRole('status')).toContainText('Saved an immutable local snapshot');
+  const verifiedSnapshotId = await resultsLibrary.getByLabel('Saved snapshot', { exact: true }).inputValue();
+
+  // Deliberately forge a numerical value and independently recompute the record
+  // hash and tape binding. Integrity must pass; numerical replay must fail.
+  const forged = await parseWorkflowResults(original);
+  expect((forged.records[0].fields.direct.value as number[])[0]).toBe(1);
+  (forged.records[0].fields.direct.value as number[])[0] = 0.125;
+  forged.records[0] = await createAnalysisRecord(forged.records[0]);
+  const tape = parseCommandTape(forged.tapeJson), changed = forged.records[0];
+  tape.commands[0].expected = analysisJson({ method: changed.method, cacheKey: changed.cacheKey, resultId: changed.resultId });
+  forged.tapeJson = serializeCommandTape(tape);
+  const loaded = ' \n' + JSON.stringify(forged) + '\r\n';
+  await page.getByLabel('Load complete workflow results JSON (up to 32 MiB)', { exact: true }).setInputFiles({
+    name: 'loaded-claims.json', mimeType: 'application/json', buffer: Buffer.from(loaded),
+  });
+  await expect(page.getByTestId('workflow-results-review')).toContainText('numerical results not recomputed');
+  await expect(page.getByTestId('workflow-loaded-analysis')).toHaveCount(0);
+  await expect(page.getByTestId('workflow-status')).toContainText('0/3 replay commands complete');
+  await page.getByLabel('Inspect loaded workflow execution', { exact: true }).selectOption('4');
+  await expect(page.getByTestId('workflow-loaded-results')).toContainText('Loaded execution 4, repetition 2, step 1');
+  await page.getByLabel('Inspect loaded analysis field', { exact: true }).selectOption('direct');
+  await expect(page.getByTestId('workflow-loaded-field')).toContainText('0.125');
+  expect(await parseAnalysisRecord(await download(page, 'Export loaded execution analysis JSON'))).toEqual(workflowAnalysisAt(forged, 4));
+  expect(await download(page, 'Export loaded original results JSON')).toBe(loaded);
+  expect(await download(page, 'Export complete workflow results JSON')).toBe(original);
+  await page.getByRole('button', { name: 'Replay and verify loaded complete results', exact: true }).click();
+  await expect(page.getByRole('alert')).toContainText('Step 1 (overlay.dotPlot)');
+  await expect(page.getByTestId('workflow-loaded-field')).toContainText('0.125');
+  expect(await download(page, 'Export loaded original results JSON')).toBe(loaded);
+  expect(await download(page, 'Export complete workflow results JSON')).toBe(original);
+
+  await resultsLibrary.getByLabel('Snapshot name', { exact: true }).fill('Loaded original claims');
+  await expect(page.getByLabel('Complete results snapshot source', { exact: true })).toHaveValue('loaded');
+  await resultsLibrary.getByRole('button', { name: 'Save snapshot locally', exact: true }).click();
+  await expect(resultsLibrary.getByRole('status')).toContainText('Saved an immutable local snapshot');
+  const loadedSnapshotId = await resultsLibrary.getByLabel('Saved snapshot', { exact: true }).inputValue();
+  const incomplete = structuredClone(forged); incomplete.records.pop();
+  await page.getByLabel('Load complete workflow results JSON (up to 32 MiB)', { exact: true }).setInputFiles({
+    name: 'incomplete.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(incomplete)),
+  });
+  await expect(page.getByRole('alert')).toContainText('missing analyses');
+  expect(await download(page, 'Export loaded original results JSON')).toBe(loaded);
+  expect(await download(page, 'Export complete workflow results JSON')).toBe(original);
+
+  await page.reload();
+  await commandsLibrary.locator('summary').click();
+  await commandsLibrary.getByLabel('Saved snapshot', { exact: true }).selectOption(tapeSnapshotId);
+  await commandsLibrary.getByRole('button', { name: 'Open saved snapshot', exact: true }).click();
+  await expect(commandsLibrary.getByRole('status')).toContainText('No recorded commands were run');
+  await expect(page.getByTestId('workflow-status')).toContainText('0/3 replay commands complete');
+  await expect(page.getByTestId('workflow-loaded-results')).toHaveCount(0);
+  await expect(page.getByTestId('workflow-complete-results')).toHaveCount(0);
+
+  // Inspection also works without admitting the archived source genomes.
+  await page.evaluate(() => (window as unknown as WorkflowFixture).removeWorkflowComparison());
+  await resultsLibrary.locator('summary').click();
+  for (const [id, exact, value] of [[verifiedSnapshotId, original, 1], [loadedSnapshotId, loaded, 0.125]] as const) {
+    await resultsLibrary.getByLabel('Saved snapshot', { exact: true }).selectOption(id);
+    await resultsLibrary.getByRole('button', { name: 'Open saved snapshot', exact: true }).click();
+    await expect(resultsLibrary.getByRole('status')).toContainText('numerical results have not been recomputed');
+    await expect(page.getByTestId('workflow-loaded-analysis')).toHaveCount(0);
+    await expect(page.getByTestId('workflow-complete-results')).toHaveCount(0);
+    await expect(page.getByTestId('workflow-result')).toHaveCount(0);
+    await expect(page.getByTestId('workflow-status')).toContainText('0/3 replay commands complete');
+    await page.getByLabel('Inspect loaded workflow execution', { exact: true }).selectOption('1');
+    const record = await parseAnalysisRecord(await download(page, 'Export loaded execution analysis JSON'));
+    expect((record.fields.direct.value as number[])[0]).toBe(value);
+    expect(await download(page, 'Export loaded original results JSON')).toBe(exact);
+    expect(await page.evaluate(() => (window as unknown as WorkflowFixture).workflowReplyHeld ?? false)).toBe(false);
+  }
+});
+
+test('inspects navigation-only loaded archives without fabricating an analysis or moving the explorer', async ({ page }) => {
+  const { genomes } = await importLocalGenomes({ name: 'navigation.fa', text: '>private-view\nAACC\n' });
+  const genome = genomes[0], view = { contentId: genome.phage.localGenome!.contentId, geneId: null,
+    scrollPosition: 1, viewMode: 'dna', readingFrame: 0 };
+  const tapeJson = serializeCommandTape({ format: 'phage-explorer-commands', version: 1, name: 'Only navigation',
+    context: { bundle: exportLocalGenomeBundle(genomes) }, commands: [{
+      actionId: 'nav.goto', parameters: view, expected: analysisJson({ view, sequenceSha256: genome.phage.localGenome!.sequenceSha256 }),
+    }] });
+  const content = ' \n' + JSON.stringify({ format: 'phage-explorer-workflow-results', version: 1, tapeJson, repetitions: 2, records: [] }) + '\n';
+  await page.getByLabel('Load complete workflow results JSON (up to 32 MiB)', { exact: true }).setInputFiles({
+    name: 'navigation-results.json', mimeType: 'application/json', buffer: Buffer.from(content),
+  });
+  await expect(page.getByTestId('workflow-results-review')).toContainText('0 distinct analyses and 2 repetitions');
+  await page.getByLabel('Inspect loaded workflow execution', { exact: true }).selectOption('2');
+  await expect(page.getByTestId('workflow-loaded-navigation')).toContainText('has no analysis to display or export');
+  await expect(page.getByTestId('workflow-loaded-analysis')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Export loaded execution analysis JSON', exact: true })).toHaveCount(0);
+  await expect(page.getByTestId('workflow-view')).toHaveCount(0);
+  await expect(page.getByTestId('workflow-complete-results')).toHaveCount(0);
+  await expect(page.getByTestId('workflow-status')).toContainText('0/1 replay commands complete');
+  expect(await download(page, 'Export loaded original results JSON')).toBe(content);
+  await expect(page.getByRole('alert')).toHaveCount(0);
+});
+
 test('cancelled replacement and invalid import preserve the accepted complete run', async ({ page }) => {
   await captureMixed(page);
   await page.getByRole('button', { name: 'Replay and retain all results', exact: true }).click();

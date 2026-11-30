@@ -419,7 +419,12 @@ describe('complete browser research runs', () => {
     const f = await recorded(), text = await f.workflow.replayWithResults(2), next = await fixture();
     const review = await next.workflow.loadResultsAndReview(text, new AbortController().signal);
     assert.equal(review.inputs.genomes.length, 3); assert.equal(review.repetitions, 2); assert.equal(review.records, 3);
+    assert.deepEqual(review.archive, await parseWorkflowResults(text));
+    assert.deepEqual(workflowAnalysisAt(review.archive, 4).fields.cutSites.value, [1]);
+    assert.deepEqual(workflowAnalysisAt(review.archive, 4).fields.fragments.value, [{ start: 1, end: 1, length: 8, wrapsOrigin: true }]);
+    assert.throws(() => workflowAnalysisAt(review.archive, 10), /navigation/);
     assert.equal(next.calls(), 0); assert.equal(next.workflow.getSnapshot().completeResults, null);
+    assert.equal(next.workflow.getSnapshot().lastAnalysis, null); assert.equal(next.workflow.getSnapshot().view, null);
     assert.equal(await next.workflow.verifyCompleteResults(text), text);
     assert.equal(next.calls(), 8);
     assert.equal(next.workflow.getSnapshot().view!.scrollPosition, 1);
@@ -435,8 +440,13 @@ describe('complete browser research runs', () => {
     tape.commands[0].expected = analysisJson({ method: changed.method, cacheKey: changed.cacheKey, resultId: changed.resultId });
     saved.tapeJson = serializeCommandTape(tape); const forged = serializeWorkflowResults(saved);
     await parseWorkflowResults(forged); // Internally consistent, but not numerical truth.
-    await f.workflow.loadResultsAndReview(forged, new AbortController().signal);
+    const calls = f.calls(), review = await f.workflow.loadResultsAndReview(forged, new AbortController().signal);
+    assert.equal(f.calls(), calls, 'review and inspection must not execute numerical providers');
+    assert.equal((workflowAnalysisAt(review.archive, 1).fields.direct.value as number[])[0], 0.75);
+    assert.equal((workflowAnalysisAt(await parseWorkflowResults(original), 1).fields.direct.value as number[])[0], 1);
+    assert.equal(f.workflow.exportCompleteResults(), original, 'loaded claims are separate from the verified complete run');
     await assert.rejects(f.workflow.verifyCompleteResults(forged), /differs/);
+    assert.equal((workflowAnalysisAt(review.archive, 1).fields.direct.value as number[])[0], 0.75, 'failed replay preserves loaded evidence for inspection');
     assert.match(f.workflow.commands.getSnapshot().error!, /Step 1.*differs/);
     assert.equal(f.workflow.commands.getSnapshot().completed, 0);
     assert.equal(f.workflow.exportCompleteResults(), original);
@@ -506,6 +516,10 @@ describe('complete browser research runs', () => {
     const archive = await parseWorkflowResults(await f.workflow.replayWithResults(3));
     assert.deepEqual(archive.records, []); assert.equal(workflowResultIndex(archive.tapeJson, 3).length, 3);
     assert.throws(() => workflowAnalysisAt(archive, 1), /navigation/);
+    const next = await fixture(), reviewed = await next.workflow.loadResultsAndReview(serializeWorkflowResults(archive), new AbortController().signal);
+    assert.deepEqual(reviewed.archive, archive); assert.equal(reviewed.records, 0);
+    assert.equal(next.calls(), 0); assert.equal(next.workflow.getSnapshot().view, null);
+    assert.equal(next.workflow.getSnapshot().completeResults, null);
   });
   it('does not replace a newer accepted command after a delayed input review finishes', async () => {
     const f = await recorded(), content = await f.workflow.replayWithResults(), started = latch(), release = latch();

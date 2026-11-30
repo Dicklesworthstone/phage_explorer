@@ -1,9 +1,13 @@
 import { describe, it } from 'bun:test';
 import assert from 'node:assert/strict';
-import { ResearchStorage, RESEARCH_STORAGE_LIMITS, researchSnapshotName, validateResearchSnapshotContent, replaySavedResearch, RESEARCH_SNAPSHOT_TYPES, RESEARCH_COLLECTION_FORMAT, RESEARCH_COLLECTION_MAX_BYTES, parseResearchCollection, type ResearchSnapshot, type ResearchSnapshotKind } from './research-storage';
+import { ResearchStorage, RESEARCH_STORAGE_LIMITS, researchSnapshotName, researchSnapshotByteLimit, validateResearchSnapshotContent, replaySavedResearch, RESEARCH_SNAPSHOT_TYPES, RESEARCH_COLLECTION_FORMAT, RESEARCH_COLLECTION_MAX_BYTES, parseResearchCollection, type ResearchSnapshot, type ResearchSnapshotKind } from './research-storage';
 import { createDemoEnvironmentalDataset, analyzeEnvironmentalDataset, createEnvironmentalAnalysisRecord,
   replayEnvironmentalAnalysisRecord } from '../../../core/src/analysis/environmental-evidence';
-import { createAnalysisRecord, serializeAnalysisRecord } from '../../../core/src/analysis-result';
+import { analysisJson, createAnalysisRecord, serializeAnalysisRecord } from '../../../core/src/analysis-result';
+import { importLocalGenomes, exportLocalGenomeBundle } from '../../../core/src/genome-import';
+import { createDotPlotExperiment } from '../../../core/src/analysis/dot-plot';
+import { parseCommandTape, serializeCommandTape } from '../../../core/src/command-session';
+import { WORKFLOW_RESULTS_LIMITS, parseWorkflowResults, serializeWorkflowResults, workflowAnalysisAt } from '../../../core/src/workflow-results';
 import { buildAlignmentPangenome, createAlignmentPangenomeRecord, type PangenomeInput } from '../../../core/src/analysis/alignment-pangenome';
 import { resolvePhylogenyOptions } from '../../../core/src/analysis/aligned-phylogeny';
 import { executeAlignedPhylogenyRequest } from '../workers/AlignedPhylogenySession';
@@ -116,6 +120,115 @@ function transactionFixture() {
 async function fixture(test: (value: ReturnType<typeof transactionFixture>) => Promise<void>) {
   const value = transactionFixture(); try { await test(value); } finally { value.restore(); }
 }
+
+async function completeArchiveFixture(): Promise<string> {
+  const { genomes } = await importLocalGenomes({ name: 'archive.fa', text: '>private\nAACC\n' });
+  const genome = genomes[0], contentId = genome.phage.localGenome!.contentId;
+  const record = (await createDotPlotExperiment({ sequence: genome.sequence, accession: genome.phage.accession, source: 'local' }, { bins: 2, window: 2 })).record;
+  const view = { contentId, geneId: null, scrollPosition: 1, viewMode: 'dna', readingFrame: 0 };
+  const tapeJson = serializeCommandTape({ format: 'phage-explorer-commands', version: 1, name: 'Private complete run',
+    context: { bundle: exportLocalGenomeBundle(genomes) }, commands: [
+      { actionId: 'overlay.dotPlot', parameters: { contentId, comparisonContentId: null, bins: 2, window: 2 },
+        expected: analysisJson({ method: record.method, cacheKey: record.cacheKey, resultId: record.resultId }) },
+      { actionId: 'nav.goto', parameters: view, expected: analysisJson({ view, sequenceSha256: genome.phage.localGenome!.sequenceSha256 }) },
+    ] });
+  return serializeWorkflowResults({ format: 'phage-explorer-workflow-results', version: 1, tapeJson, repetitions: 2, records: [record] });
+}
+
+describe('complete workflow archive storage', () => {
+  it('reopens both snapshot kinds and transfers exact loaded evidence without claiming numerical verification', async () => {
+    const original = await parseWorkflowResults(await completeArchiveFixture()), forged = structuredClone(original);
+    (forged.records[0].fields.direct.value as number[])[0] = 0.75;
+    forged.records[0] = await createAnalysisRecord(forged.records[0]);
+    const tape = parseCommandTape(forged.tapeJson), changed = forged.records[0];
+    tape.commands[0].expected = analysisJson({ method: changed.method, cacheKey: changed.cacheKey, resultId: changed.resultId });
+    forged.tapeJson = serializeCommandTape(tape);
+    const exact = ' \n' + JSON.stringify(forged) + '\r\n';
+    let collection = '';
+    await fixture(async ({ store }) => {
+      const commands = await store.save('workflow', 'Recorded commands', original.tapeJson);
+      const results = await store.save('workflow-results', 'Loaded original evidence', exact);
+      const reopened = new ResearchStorage('isolated-test');
+      assert.equal((await reopened.read(commands.id, 'workflow')).content, original.tapeJson);
+      assert.equal((await reopened.read(results.id, 'workflow-results')).content, exact);
+      await assert.rejects(reopened.read(results.id, 'workflow'), /another panel/);
+      await assert.rejects(reopened.read(commands.id, 'workflow-results'), /another panel/);
+      const loaded = await parseWorkflowResults((await reopened.read(results.id, 'workflow-results')).content);
+      assert.equal((workflowAnalysisAt(loaded, 1).fields.direct.value as number[])[0], 0.75);
+      assert.equal((workflowAnalysisAt(original, 1).fields.direct.value as number[])[0], 1);
+      assert.throws(() => workflowAnalysisAt(loaded, 2), /navigation/);
+      collection = await reopened.exportCollection();
+    });
+    await fixture(async ({ store }) => {
+      const preview = await store.previewCollection(collection);
+      assert.deepEqual(preview.entries.map(entry => entry.kind).sort(), ['workflow', 'workflow-results']);
+      await store.importCollection(preview);
+      const [saved] = await store.list('workflow-results');
+      assert.equal((await store.read(saved.id, 'workflow-results')).content, exact);
+      assert.equal(await store.exportCollection(), collection);
+      assert.equal((await store.list('workflow')).length, 1);
+    });
+  });
+  it('saves, reopens and transfers a complete archive larger than the ordinary 10 MiB snapshot limit', async () => {
+    const base = await completeArchiveFixture();
+    const exact = base + ' '.repeat(RESEARCH_STORAGE_LIMITS.snapshotBytes + 1 - new TextEncoder().encode(base).length);
+    assert.equal(validateResearchSnapshotContent('workflow-results', exact), 10 * 1024 * 1024 + 1);
+    let collection = '';
+    await fixture(async ({ store }) => {
+      const saved = await store.save('workflow-results', 'Large original archive', exact);
+      assert.equal(saved.bytes, 10 * 1024 * 1024 + 1);
+      const reopened = new ResearchStorage('isolated-test');
+      assert.deepEqual((await reopened.inspect()).problems, []);
+      assert.equal((await reopened.read(saved.id, 'workflow-results')).content, exact);
+      assert.equal((await parseWorkflowResults(exact)).records.length, 1);
+      collection = await reopened.exportCollection();
+    });
+    await fixture(async ({ store }) => {
+      const preview = await store.previewCollection(collection);
+      assert.equal(preview.totalBytes, 10 * 1024 * 1024 + 1);
+      await store.importCollection(preview);
+      const [saved] = await store.list('workflow-results');
+      assert.equal((await store.read(saved.id, 'workflow-results')).content, exact);
+    });
+  }, 20000);
+  it('bounds complete archives at 32 MiB of UTF-8 without increasing other snapshot limits', async () => {
+    assert.equal(researchSnapshotByteLimit('workflow-results'), WORKFLOW_RESULTS_LIMITS.bytes);
+    assert.equal(researchSnapshotByteLimit('workflow'), 10 * 1024 * 1024);
+    const base = await completeArchiveFixture(), limit = WORKFLOW_RESULTS_LIMITS.bytes;
+    const exact = base + ' '.repeat(limit - new TextEncoder().encode(base).length);
+    assert.equal(validateResearchSnapshotContent('workflow-results', exact), limit);
+    assert.throws(() => validateResearchSnapshotContent('workflow-results', exact + ' '), /32 MiB/);
+    assert.throws(() => validateResearchSnapshotContent('workflow', exact), /10 MiB/);
+    // Routing-only envelope proves the byte check runs before format-specific parsing.
+    const multibyte = JSON.stringify({ format: 'phage-explorer-workflow-results', version: 1, padding: '🧬'.repeat(limit / 4) });
+    assert(multibyte.length < limit);
+    assert.throws(() => validateResearchSnapshotContent('workflow-results', multibyte), /32 MiB/);
+  });
+  it('keeps the shared 64 MiB quota and rejects oversized archive metadata before writing or hashing', async () => {
+    const archive = await completeArchiveFixture();
+    await fixture(async ({ store, data }) => {
+      const saved = await store.save('workflow-results', 'Existing archive', archive);
+      // Represent two full archives without allocating 64 MiB for quota-control testing.
+      data.metadata.set(saved.id, { ...saved, bytes: WORKFLOW_RESULTS_LIMITS.bytes });
+      const other = crypto.randomUUID();
+      data.metadata.set(other, { ...saved, id: other, bytes: WORKFLOW_RESULTS_LIMITS.bytes });
+      data.contents.set(other, { id: other, content: archive });
+      const before = structuredClone(data);
+      await assert.rejects(store.save('workflow-results', 'Over shared quota', archive), /library is full/);
+      await assert.rejects(store.save('genomes', 'Another kind over shared quota', content), /library is full/);
+      assert.deepEqual(data, before);
+    });
+    await fixture(async ({ store, data }) => {
+      const snapshot = { id: crypto.randomUUID(), version: 1 as const, kind: 'workflow-results' as const, name: 'Incoming archive',
+        createdAt: 0, bytes: WORKFLOW_RESULTS_LIMITS.bytes, sha256: '0'.repeat(64), content: archive };
+      const before = structuredClone(data);
+      await assert.rejects(store.previewCollection(await collectionText([{ ...snapshot, bytes: WORKFLOW_RESULTS_LIMITS.bytes + 1 }])), /metadata/);
+      await assert.rejects(store.previewCollection(await collectionText([{ ...snapshot, kind: 'workflow', bytes: 10 * 1024 * 1024 + 1 }])), /metadata/);
+      await assert.rejects(store.previewCollection(await collectionText(Array.from({ length: 3 }, () => ({ ...snapshot, id: crypto.randomUUID() })))), /64 MiB/);
+      assert.deepEqual(data, before);
+    });
+  });
+});
 
 describe('saved research format routing', () => {
   it('saves and reopens exact CDS and protein sources without restoring a genome workspace', () => fixture(async ({ store }) => {

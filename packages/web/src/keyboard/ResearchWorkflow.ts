@@ -970,12 +970,13 @@ export class ResearchWorkflow {
   /** Checksums and source review are not numerical verification. Import never
    * runs a command, adds a genome, or replaces a previous completed archive.
    */
-  loadResultsAndReview = async (content: string, signal: AbortSignal): Promise<{ inputs: GenomeImportResult; repetitions: number; records: number }> => {
+  loadResultsAndReview = async (content: string, signal: AbortSignal): Promise<{ inputs: GenomeImportResult; archive: WorkflowResults; repetitions: number; records: number }> => {
     const revision = this.commandRevision;
     const archive = await parseWorkflowResults(content, signal);
     if (revision !== this.commandRevision) throw new DOMException('Workflow changed during archive review.', 'AbortError');
     const inputs = await this.loadAndReview(archive.tapeJson, signal);
-    return { inputs, repetitions: archive.repetitions, records: archive.records.length };
+    // Return loaded evidence for explicit inspection, never publish it as a verified run.
+    return { inputs, archive, repetitions: archive.repetitions, records: archive.records.length };
   };
   private checkSelection(genome: LocalGenome, selected: number | null, requireCDS = true): void {
     if (selected !== null && !genome.phage.genes.some(gene => gene.id === selected && (!requireCDS || gene.type === 'CDS'))) throw new Error('The selected CDS is unavailable in this exact annotation snapshot.');

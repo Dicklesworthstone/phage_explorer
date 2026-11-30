@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { researchStorage, requestResearchPersistence, RESEARCH_SNAPSHOT_TYPES, RESEARCH_COLLECTION_MAX_BYTES, type ResearchCollectionPreview, type ResearchSnapshotInfo, type ResearchSnapshotKind, type ResearchSnapshotProblem } from '../../db/research-storage';
+import { researchStorage, requestResearchPersistence, researchSnapshotByteLimit, RESEARCH_SNAPSHOT_TYPES, RESEARCH_COLLECTION_MAX_BYTES, type ResearchCollectionPreview, type ResearchSnapshotInfo, type ResearchSnapshotKind, type ResearchSnapshotProblem } from '../../db/research-storage';
 import { downloadString } from '../../utils/export';
 import { readLocalTextFile } from '../../utils/fileSystem';
 
@@ -100,6 +100,7 @@ export function SavedResearchPanel({ kind, suggestedName, capture, restore, disa
         if (signal.aborted) throw new DOMException('Cancelled', 'AbortError');
         return kind === 'genomes' ? 'Saved genomes parsed. Review and explicitly add them to the explorer.'
           : kind === 'workflow' ? 'Saved workflow loaded for review. No recorded commands were run.'
+          : kind === 'workflow-results' ? 'Saved complete results loaded for inspection. Integrity and sources checked; numerical results have not been recomputed. No commands ran.'
           : kind === 'views' ? 'Named views loaded. Restore a view to verify its original genome and annotations.'
           : 'Saved experiment recomputed and verified by its analysis pipeline.';
       })}>Open saved snapshot</button>
@@ -224,6 +225,6 @@ export function SavedResearchPanel({ kind, suggestedName, capture, restore, disa
     <button type="button" className="btn" disabled={locked} onClick={() => perform(async () => await requestResearchPersistence()
       ? 'Browser persistence granted for this site. Explicit browser data clearing still removes local snapshots; keep exported backups.'
       : 'Browser persistence was not granted. Ordinary local saving may still work, but keep exported JSON backups.')}>Ask browser to retain local data</button>
-    <p>Up to 64 snapshots / 64 MiB total, 10 MiB each. Nothing is automatically deleted to make room.</p>
+    <p>Up to 64 snapshots / 64 MiB total across all research kinds. Each {title} snapshot may be up to {researchSnapshotByteLimit(kind) / (1024 * 1024)} MiB. Nothing is automatically deleted to make room.</p>
   </details>;
 }

@@ -1,13 +1,17 @@
+import { WORKFLOW_RESULTS_LIMITS } from '../../../core/src/workflow-results';
+
 /** Opt-in private research snapshots. No network, catalog writes, automatic restore or eviction.
  * Metadata and original export text commit together. Consumers still parse/recompute on open.
  * Transaction completion, not request success, is the durability boundary (IndexedDB 3.0).
  */
 /** Routing and display names share one registry. A method match only chooses a
- * panel; its existing replay producer must still recompute and verify on open.
+ * panel; its importer establishes parsing/integrity before inspection, and an
+ * explicit replay establishes numerical verification.
  */
 export const RESEARCH_SNAPSHOT_TYPES = {
   genomes: { title: 'local genome workspaces', format: 'phage-explorer-local-genomes', methods: [] },
   workflow: { title: 'command workflows', format: 'phage-explorer-commands', methods: [] },
+  'workflow-results': { title: 'complete workflow results', format: 'phage-explorer-workflow-results', methods: [] },
   views: { title: 'named explorer views', format: 'phage-explorer-saved-views', methods: [] },
   'codon-reference': { title: 'reference experiments', format: 'phage-explorer-analysis', methods: ['reference-codon-adaptation'] },
   'codon-selection': { title: 'aligned CDS dN/dS experiments', format: 'phage-explorer-analysis', methods: ['aligned-codon-dnds'] },
@@ -61,6 +65,11 @@ export interface ResearchSnapshotInventory {
   problems: ResearchSnapshotProblem[];
 }
 export const RESEARCH_STORAGE_LIMITS = { snapshotBytes: 10 * 1024 * 1024, totalBytes: 64 * 1024 * 1024, snapshots: 64 } as const;
+/** Complete archives may contain several bounded analyses. Other snapshot kinds
+ * retain their existing limit; all kinds still share the same aggregate quota. */
+export function researchSnapshotByteLimit(kind: ResearchSnapshotKind): number {
+  return kind === 'workflow-results' ? WORKFLOW_RESULTS_LIMITS.bytes : RESEARCH_STORAGE_LIMITS.snapshotBytes;
+}
 
 export const RESEARCH_COLLECTION_FORMAT = 'phage-explorer-research-collection' as const;
 /** JSON escaping can double the 64 MiB of original saved text, plus metadata. */
@@ -117,11 +126,11 @@ export function researchSnapshotName(value: string): string {
 }
 /** This is format routing, NOT genomic/method verification. Opening uses the original importer. */
 export function validateResearchSnapshotContent(kind: ResearchSnapshotKind, content: string): number {
-  if (!kinds.includes(kind) || typeof content !== 'string' || content.length > RESEARCH_STORAGE_LIMITS.snapshotBytes) {
-    throw new Error('Unsupported snapshot kind or snapshot larger than 10 MiB.');
-  }
+  if (!kinds.includes(kind) || typeof content !== 'string') throw new Error('Unsupported snapshot kind or invalid snapshot content.');
+  const limit = researchSnapshotByteLimit(kind);
+  if (content.length > limit) throw new Error(`Snapshot exceeds ${limit / (1024 * 1024)} MiB. Export a smaller experiment.`);
   const bytes = new TextEncoder().encode(content).length;
-  if (bytes > RESEARCH_STORAGE_LIMITS.snapshotBytes) throw new Error('Snapshot exceeds 10 MiB. Export a smaller experiment.');
+  if (bytes > limit) throw new Error(`Snapshot exceeds ${limit / (1024 * 1024)} MiB. Export a smaller experiment.`);
   const value: unknown = JSON.parse(content);
   if (!object(value) || value.version !== 1) throw new Error('Unsupported saved research format/version.');
   const definition = RESEARCH_SNAPSHOT_TYPES[kind];
@@ -168,7 +177,7 @@ function metadata(value: unknown): ResearchSnapshotInfo {
   validId(value.id);
   if (value.version !== 1 || !kinds.includes(value.kind as ResearchSnapshotKind) || typeof value.name !== 'string'
       || researchSnapshotName(value.name) !== value.name || !Number.isSafeInteger(value.createdAt) || Number(value.createdAt) < 0
-      || !Number.isSafeInteger(value.bytes) || Number(value.bytes) < 1 || Number(value.bytes) > RESEARCH_STORAGE_LIMITS.snapshotBytes
+      || !Number.isSafeInteger(value.bytes) || Number(value.bytes) < 1 || Number(value.bytes) > researchSnapshotByteLimit(value.kind as ResearchSnapshotKind)
       || typeof value.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(value.sha256)) throw new Error('Saved research metadata is invalid.');
   return { id: value.id, version: 1, kind: value.kind as ResearchSnapshotKind, name: value.name,
     createdAt: Number(value.createdAt), bytes: Number(value.bytes), sha256: value.sha256 };
@@ -254,8 +263,8 @@ async function checkCollectionSnapshots(snapshots: readonly ResearchSnapshot[], 
     ids.add(info.id);
     bytes += info.bytes;
     if (bytes > RESEARCH_STORAGE_LIMITS.totalBytes) throw new Error('A research collection exceeds the 64 MiB saved-content limit.');
-    if (typeof snapshot.content !== 'string' || snapshot.content.length > RESEARCH_STORAGE_LIMITS.snapshotBytes) {
-      throw new Error('A research collection snapshot exceeds 10 MiB or has invalid contents.');
+    if (typeof snapshot.content !== 'string' || snapshot.content.length > researchSnapshotByteLimit(info.kind)) {
+      throw new Error(`A research collection snapshot exceeds ${researchSnapshotByteLimit(info.kind) / (1024 * 1024)} MiB or has invalid contents.`);
     }
   }
   // Sequential hashes bound temporary buffers to one snapshot instead of the whole library.

@@ -6,6 +6,19 @@ All notable changes to [Phage Explorer](https://github.com/Dicklesworthstone/pha
 
 ## Unreleased
 
+### Complete workflow archives available without recomputation
+
+- Keep loaded original archives and their retained analysis records available for
+  explicit execution/field inspection, including earlier and repeated commands.
+  Navigation executions remain distinct from analysis results.
+- Show loaded records as integrity checked and not numerically recomputed. Export
+  a selected analysis or the exact original archive without invoking adapters;
+  explicit replay produces a separately verified complete run.
+- Save and reopen complete archives in the local research library and portable
+  collections. Apply the archive's 32 MiB limit without changing other snapshot
+  limits or the shared 64 MiB / 64-snapshot quota.
+  [Inspection, saving and verification](README.md#inspect-and-save-complete-workflow-result-archives).
+
 ### Staged complete annotation and dataset publication
 
 - Run the catalog, ESM2, Pfam and atlas producers against one private candidate,
