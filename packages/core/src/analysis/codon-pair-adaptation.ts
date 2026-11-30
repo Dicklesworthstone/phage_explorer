@@ -747,6 +747,17 @@ export function analyzePhageHostCodonAdaptation(
   };
 }
 
+export const CODON_ADAPTATION_METHOD = {
+  id: 'codon-adaptation-lens', version: '2', implementation: 'JavaScript coding-sequence statistics and illustrative host model',
+} as const;
+export const CODON_ADAPTATION_REFERENCES: AnalysisRecord['references'] = [{
+  id: 'standard-genetic-code', version: '1',
+  description: 'Standard DNA codon meanings (tables 1 and 11); CDS with other declared translation tables are excluded.',
+}];
+export function codonAdaptationParameters(primaryHost: string): AnalysisRecord['parameters'] {
+  return { primaryHost, codonStart: 'GenBank codon_start, default 1', ambiguityPolicy: 'Preserve positions; skip unknown triplets and pairs' };
+}
+
 /** Preserve the actual CDS inputs and distinguish counted codons from host-model scores. */
 export async function createCodonAdaptationRecord(phage: PhageFull, genomeSequence: string,
   analysis: PhageHostAdaptationResult): Promise<AnalysisRecord> {
@@ -767,14 +778,14 @@ export async function createCodonAdaptationRecord(phage: PhageFull, genomeSequen
     ? { label, kind: 'demo' as const, value: analysisJson(value), units: 'records' as const, coverage, assumptions, limitations }
     : { label, kind: 'unavailable' as const, value: null, units: null, coverage, limitations,
         missingInputs: ['Annotated coding sequence containing an unambiguous adjacent sense-codon pair.'] };
-  return createAnalysisRecord({ method: { id: 'codon-adaptation-lens', version: '2', implementation: 'JavaScript coding-sequence statistics and illustrative host model' },
+  return createAnalysisRecord({ method: CODON_ADAPTATION_METHOD,
     inputs: [
       { id: 'sequence', accession: phage.accession, source: phage.localGenome ? 'local' : 'catalog', description: 'Exact genome sequence used for CDS extraction.', data: genomeSequence },
       { id: 'annotations', accession: phage.accession, source: phage.localGenome ? 'local' : 'catalog', description: 'CDS coordinates, strand, joined segments, reading-frame qualifier and functional labels.',
         data: analysisJson({ host: phage.host, genes: codingGenes }) },
       { id: 'host-profiles', accession: null, source: 'demo', description: 'Exact built-in model weights and score distributions; no reference corpus is supplied.', data: analysisJson(CANDIDATE_HOST_PROFILES) },
-    ], parameters: { primaryHost: analysis.primaryHost, codonStart: 'GenBank codon_start, default 1', ambiguityPolicy: 'Preserve positions; skip unknown triplets and pairs' },
-    seed: null, references: [{ id: 'standard-genetic-code', version: '1', description: 'Standard DNA codon meanings (tables 1 and 11); CDS with other declared translation tables are excluded.' }],
+    ], parameters: codonAdaptationParameters(analysis.primaryHost),
+    seed: null, references: CODON_ADAPTATION_REFERENCES,
     fields: {
       codingSequences: { label: 'Consumed coding sequences and sense-codon counts', kind: 'sequence-score', units: 'records', coverage,
         limitations: ['Transcript-order joined segments, per-segment reverse complement and codon_start are applied. Only analyzed CDS are listed.'],

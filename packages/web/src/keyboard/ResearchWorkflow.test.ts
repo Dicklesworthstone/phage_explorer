@@ -10,16 +10,33 @@ import { importLocalGenomes, exportLocalGenomeBundle } from '../../../core/src/g
 import { parseWorkflowResults, workflowResultIndex } from '../../../core/src/workflow-results';
 import { SPACER_METHOD, SPACER_LIMITS, searchSpacerReferences, createSpacerRecord,
   type SpacerLibrary, type ReferenceSpacerHit } from '../../../core/src/analysis/spacer-reference';
+import { analyzePhageHostCodonAdaptation, createCodonAdaptationRecord } from '../../../core/src/analysis/codon-pair-adaptation';
+import { executeResearchRequest } from '../workers/research-workflow.worker';
+import * as Comlink from 'comlink';
+import type { SharedAnalysisWorkerAPI } from '../workers/types';
 
 const ids = { view: 'nav.goto', repeats: 'overlay.repeats', codons: 'overlay.codonAdaptation' };
-const id = 'a'.repeat(64);
+const genome = (await importLocalGenomes({ name: 'private.gb', text: [
+  'LOCUS       PRIVATE                   18 bp    DNA     linear',
+  'ACCESSION   PRIVATE',
+  'FEATURES             Location/Qualifiers',
+  '     CDS             complement(join(1..6,13..18))',
+  '                     /locus_tag="joined"',
+  'ORIGIN',
+  '        1 atgaaacccgggtttcat',
+  '//', '',
+].join('\n') })).genomes[0];
+const id = genome.phage.localGenome!.contentId;
 const initialView: ResearchView = { contentId: id, viewMode: 'dna', readingFrame: 0, scrollPosition: 0, geneId: null };
-const genome = { sequence: 'ATGAAACCCGGGTTTCAT', original: { name: 'private.gb', text: 'exact source input' }, warnings: [],
-  phage: { id: -1, name: 'Private record', accession: 'LOCAL', localGenome: { contentId: id, sequenceSha256: 'b'.repeat(64), format: 'genbank', topology: 'linear' },
-    genes: [{ id: 1, type: 'CDS', locusTag: 'joined', startPos: 0, endPos: 18, strand: '-',
-      qualifiers: { _location: 'complement(join(1..6,13..18))', _segments: [{ start: 12, end: 18, strand: '-' }, { start: 0, end: 6, strand: '-' }] } }] },
-} as unknown as LocalGenome;
-const evidence = (resultId = 'c'.repeat(64)) => ({ method: { id: 'test-method', version: '1', implementation: 'test adapter' }, cacheKey: 'd'.repeat(64), resultId }) as AnalysisRecord;
+async function evidence(changedInterpretation = false): Promise<AnalysisRecord> {
+  const phage = structuredClone(genome.phage);
+  phage.codonUsage = null;
+  const record = await createCodonAdaptationRecord(phage, genome.sequence,
+    analyzePhageHostCodonAdaptation(phage, { genomeSequence: genome.sequence }));
+  if (!changedInterpretation) return record;
+  record.fields.codingSequences.limitations.push('Changed interpretation for the replay identity control.');
+  return createAnalysisRecord(record);
+}
 function deferred<T>() { let resolve!: (value: T) => void; const promise = new Promise<T>(yes => { resolve = yes; }); return { promise, resolve }; }
 const flush = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); };
 function fixture() {
@@ -311,7 +328,186 @@ describe('recorded portable GC skew', () => {
   });
 });
 
+
+describe('legacy workflow producer boundaries', () => {
+  async function realFixture(bases = 'ACGTTTGGGGGGCCATGA') {
+    // complement(join(1..6,13..18)) with codon_start=2 yields CAT GGA AAC GT.
+    // The second CDS is ACG TTT. Both selected and all-CDS paths matter.
+    const parsed = await importLocalGenomes({ name: 'private.gb', text: [
+      'LOCUS       PRIVATE                   18 bp    DNA     linear',
+      'ACCESSION   PRIVATE',
+      'FEATURES             Location/Qualifiers',
+      '     CDS             complement(join(1..6,13..18))',
+      '                     /locus_tag="joined"',
+      '                     /codon_start=2',
+      '     CDS             1..6',
+      '                     /locus_tag="other"',
+      'ORIGIN',
+      '        1 ' + bases,
+      '//', '',
+    ].join('\n') });
+    const loaded = parsed.genomes, bundle = exportLocalGenomeBundle(loaded);
+    const environment: ResearchEnvironment = {
+      genomes: () => loaded, bundle: () => bundle,
+      parseBundle: content => importLocalGenomes({ name: 'bundle.json', text: content }),
+      currentView: () => null, applyView: async () => { throw new Error('No navigation requested'); },
+      codons: async (genome, geneId) => {
+        const output = await executeResearchRequest({ type: 'codons', genome, geneId });
+        if (output.type !== 'analysis') throw new Error('Expected real CDS analysis');
+        return output.record;
+      },
+      repeats: async () => { throw new Error('No sampled-repeat producer installed'); },
+    };
+    const workflow = new ResearchWorkflow(ids, environment); workflow.start('Exact CDS evidence');
+    const parameters = { contentId: loaded[0].phage.localGenome!.contentId, geneId: 1 };
+    return { loaded, environment, workflow, parameters };
+  }
+  it('records actual selected and all-CDS output, preserving the illustrative host-model distinction on replay', async () => {
+    const f = await realFixture();
+    await f.workflow.commands.dispatch(ids.codons, f.parameters);
+    const selected = f.workflow.getSnapshot().lastAnalysis!;
+    assert.deepEqual(selected.fields.codingSequences.value, [{ geneId: 1, codonCount: 3, sequence: 'CATGGAAACGT' }]);
+    assert.equal(selected.fields.hostRankings.kind, 'demo');
+    await f.workflow.commands.dispatch(ids.codons, { ...f.parameters, geneId: null });
+    const all = f.workflow.getSnapshot().lastAnalysis!;
+    assert.deepEqual(all.fields.codingSequences.value, [
+      { geneId: 1, codonCount: 3, sequence: 'CATGGAAACGT' }, { geneId: 2, codonCount: 2, sequence: 'ACGTTT' },
+    ]);
+    assert.notEqual(selected.resultId, all.resultId);
+    f.workflow.commands.stop();
+    const tape = f.workflow.commands.export(), archive = await f.workflow.replayWithResults(2);
+    const { replayResearchTape } = await import('../../../tui/src/research-replay');
+    assert.equal((await replayResearchTape(tape, { repetitions: 2, captureResults: true })).allResultsJson, archive);
+  });
+  it('retains unavailable host-model scores when no unambiguous coding pairs can be analyzed', async () => {
+    const f = await realFixture('N'.repeat(18));
+    await f.workflow.commands.dispatch(ids.codons, { ...f.parameters, geneId: null });
+    const record = f.workflow.getSnapshot().lastAnalysis!;
+    assert.deepEqual(record.fields.codingSequences.value, []);
+    for (const key of ['geneScores', 'hostRankings', 'modules']) {
+      assert.equal(record.fields[key].kind, 'unavailable');
+      assert.equal(record.fields[key].value, null);
+      assert.deepEqual(record.fields[key].coverage, { available: 0, total: 2, unit: 'genes' });
+    }
+    f.workflow.commands.stop(); await f.workflow.commands.replay();
+    assert.deepEqual(f.workflow.getSnapshot().lastAnalysis, record);
+  });
+  it('rejects rehashed CDS results for other bases, annotations, selected genes, model versions or evidence kinds', async () => {
+    const f = await realFixture(), execute = f.environment.codons;
+    const replacement = (await realFixture('ATGAAACCCGGGTTTCAT')).loaded[0];
+    f.loaded.push(replacement);
+    f.environment.bundle = () => exportLocalGenomeBundle(f.loaded);
+    f.workflow.start('Pinned CDS source');
+    await f.workflow.commands.dispatch(ids.codons, f.parameters);
+    const accepted = f.workflow.getSnapshot().lastAnalysis;
+    const edits: Array<(record: AnalysisRecord) => void> = [
+      record => { record.inputs[0].data = 'A'.repeat(18); },
+      record => { record.inputs[0].accession = 'DIFFERENT'; },
+      record => { record.inputs[0].source = 'catalog'; },
+      record => { record.inputs[1].data = analysisJson({ host: 'Other host', genes: f.loaded[0].phage.genes }); },
+      record => { record.inputs[2].data = {}; },
+      record => { record.inputs[2].source = 'local'; },
+      record => { record.method.version = 'future'; },
+      record => { record.method.implementation = 'unrecorded substitute'; },
+      record => { record.parameters.primaryHost = 'Other host'; },
+      record => { record.references[0].version = 'changed'; },
+      record => { record.seed = 42; },
+      record => { record.fields.hostRankings = { ...record.fields.hostRankings, kind: 'sequence-score', units: 'records' }; },
+      record => { record.fields.codingSequences = { ...record.fields.codingSequences, kind: 'demo', units: 'records', assumptions: ['Different evidence kind.'] }; },
+    ];
+    for (const edit of edits) {
+      f.environment.codons = async (...args) => {
+        const record = await execute(...args); edit(record); return createAnalysisRecord(record);
+      };
+      await assert.rejects(f.workflow.commands.dispatch(ids.codons, f.parameters));
+      assert.strictEqual(f.workflow.getSnapshot().lastAnalysis, accepted);
+      assert.equal(f.workflow.commands.getSnapshot().tape.commands.length, 1);
+    }
+    f.environment.codons = (genome, _geneId, signal) => execute(genome, null, signal);
+    await assert.rejects(f.workflow.commands.dispatch(ids.codons, f.parameters), /does not match/);
+    assert.strictEqual(f.workflow.getSnapshot().lastAnalysis, accepted);
+    // A different bundled genome is valid in its own right but must never take
+    // over the mutable provider argument and become this command's owner.
+    f.environment.codons = (genome, geneId, signal) => {
+      Object.assign(genome, structuredClone(replacement));
+      return execute(genome, geneId, signal);
+    };
+    await assert.rejects(f.workflow.commands.dispatch(ids.codons, f.parameters), /does not match/);
+    assert.strictEqual(f.workflow.getSnapshot().lastAnalysis, accepted);
+    assert.equal(f.workflow.commands.getSnapshot().tape.commands.length, 1);
+  });
+  it('binds real sampled-repeat worker results to the exact requested sequence and search settings', async () => {
+    const f = await realFixture();
+    const replacement = (await realFixture('ATGAAACCCGGGTTTCAT')).loaded[0];
+    f.loaded.push(replacement);
+    f.environment.bundle = () => exportLocalGenomeBundle(f.loaded);
+    f.workflow.start('Pinned repeat source');
+    const worker = new Worker(new URL('../workers/analysis.worker.ts', import.meta.url), { type: 'module' });
+    const api = Comlink.wrap<SharedAnalysisWorkerAPI>(worker);
+    const parameters = { contentId: f.parameters.contentId, minLength: 4, maxGap: 10 };
+    const execute: ResearchEnvironment['repeats'] = async (genome, options) => {
+      const result = await api.runAnalysis({ type: 'repeats', sequence: genome.sequence, options,
+        evidenceContext: { accession: genome.phage.accession, source: 'local' } });
+      if (result.type !== 'repeats' || !result.evidenceRecord) throw new Error('Expected real sampled-repeat evidence');
+      return result.evidenceRecord;
+    };
+    try {
+      f.environment.repeats = execute;
+      await f.workflow.commands.dispatch(ids.repeats, parameters);
+      const accepted = f.workflow.getSnapshot().lastAnalysis!;
+      assert.equal(accepted.inputs[0].data, f.loaded[0].sequence);
+      assert.equal(accepted.parameters.route, 'string');
+      assert.equal(accepted.fields.search.kind, 'sequence-score');
+      const edits: Array<(record: AnalysisRecord) => void> = [
+        record => { record.inputs[0].data = 'C'.repeat(18); },
+        record => { record.inputs[0].accession = 'OTHER'; },
+        record => { record.inputs[0].source = 'catalog'; },
+        record => { record.parameters.minLength = 8; record.parameters.requestedOptions = { minLength: 8, maxGap: 10 }; },
+        record => { record.parameters.maxGap = 20; record.parameters.requestedOptions = { minLength: 4, maxGap: 20 }; },
+        record => { record.method.version = 'future'; },
+        record => { record.references[0].version = 'future'; },
+        record => { record.seed = 3; },
+        record => { record.fields.repeats = { ...record.fields.repeats, kind: 'demo', units: 'records', assumptions: ['Synthetic matches.'] }; },
+      ];
+      for (const edit of edits) {
+        f.environment.repeats = async (...args) => {
+          const record = await execute(...args); edit(record); return createAnalysisRecord(record);
+        };
+        await assert.rejects(f.workflow.commands.dispatch(ids.repeats, parameters));
+        assert.strictEqual(f.workflow.getSnapshot().lastAnalysis, accepted);
+        assert.equal(f.workflow.commands.getSnapshot().tape.commands.length, 1);
+      }
+      f.environment.repeats = (genome, options, signal) => {
+        Object.assign(genome, structuredClone(replacement));
+        return execute(genome, options, signal);
+      };
+      await assert.rejects(f.workflow.commands.dispatch(ids.repeats, parameters), /does not match/);
+      assert.strictEqual(f.workflow.getSnapshot().lastAnalysis, accepted);
+      assert.equal(f.workflow.commands.getSnapshot().tape.commands.length, 1);
+      f.environment.repeats = execute;
+      f.workflow.commands.stop(); await f.workflow.commands.replay();
+      assert.deepEqual(f.workflow.getSnapshot().lastAnalysis, accepted);
+    } finally { api[Comlink.releaseProxy](); worker.terminate(); }
+  });
+});
+
 describe('content-bound research command adapters', () => {
+  it('rejects corrupted output before recording it even when its submitted inputs and settings still match', async () => {
+    const base = fixture(), action = 'overlay.gcSkew';
+    base.env.gcSkew = (genome, options) => createGCSkewRecord(genome.sequence, options,
+      { accession: genome.phage.accession, source: 'local' });
+    const workflow = new ResearchWorkflow({ ...ids, gcSkew: action }, base.env);
+    const parameters = { contentId: id, windowSize: 4, stepSize: 3 };
+    workflow.start('Corrupted result control'); await workflow.commands.dispatch(action, parameters);
+    const accepted = workflow.getSnapshot().lastAnalysis, execute = base.env.gcSkew!;
+    base.env.gcSkew = async (...args) => {
+      const record = await execute(...args); record.fields.originPosition.value = 999; return record;
+    };
+    await assert.rejects(workflow.commands.dispatch(action, parameters), /checksum/);
+    assert.strictEqual(workflow.getSnapshot().lastAnalysis, accepted);
+    assert.equal(workflow.commands.getSnapshot().tape.commands.length, 1);
+  });
+
   it('records original inputs and absolute genome/CDS/frame/position commands', async () => {
     const f = fixture();
     await f.workflow.commands.dispatch(ids.view, analysisJson({ ...initialView, viewMode: 'dual', readingFrame: -2, scrollPosition: 12, geneId: 1 }));
@@ -323,7 +519,7 @@ describe('content-bound research command adapters', () => {
     assert.equal(f.view().geneId, 1);
     await f.workflow.commands.replay();
     assert.equal(f.calculations(), 2);
-    assert.equal(f.workflow.getSnapshot().result!.resultId, 'c'.repeat(64));
+    assert.equal(f.workflow.getSnapshot().result!.resultId, (await evidence()).resultId);
   });
   it('validates a context once but checks actual loaded sequence and annotation data on every command', async () => {
     const f = fixture();
@@ -351,8 +547,10 @@ describe('content-bound research command adapters', () => {
       input.sequence = 'mutated'; input.phage.genes.length = 0;
       return evidence();
     };
-    await assert.rejects(codons(f.workflow), /changed sequence or annotations/, 'backend mutation must not publish an incorrectly bound result');
+    await codons(f.workflow);
     assert.deepEqual(f.loaded[0], genome);
+    assert.equal(f.workflow.getSnapshot().lastAnalysis!.inputs[0].data, genome.sequence,
+      'mutating a producer argument cannot change the captured command source');
   });
   it('rejects invalid command fields, out-of-bounds views, wrong CDS and unsupported frames', async () => {
     const f = fixture();
@@ -387,7 +585,7 @@ describe('content-bound research command adapters', () => {
   it('rejects changed method/reference result identity before installing a replay result', async () => {
     const f = fixture(); await codons(f.workflow); f.workflow.commands.stop();
     const previous = f.workflow.getSnapshot().result;
-    f.env.codons = async () => evidence('f'.repeat(64));
+    f.env.codons = async () => evidence(true);
     await assert.rejects(f.workflow.commands.replay(), /differs/);
     assert.strictEqual(f.workflow.getSnapshot().result, previous);
   });
@@ -405,14 +603,14 @@ describe('content-bound research command adapters', () => {
     const task = codons(f.workflow); await flush();
     f.workflow.commands.cancel();
     await assert.rejects(task, { name: 'AbortError' });
-    pending.resolve(evidence('f'.repeat(64))); await flush();
+    pending.resolve(await evidence(true)); await flush();
     assert.strictEqual(f.workflow.getSnapshot().result, previous);
   });
   it('checks loaded input again after worker computation and before publication', async () => {
     const f = fixture(), pending = deferred<AnalysisRecord>();
     f.env.codons = () => pending.promise;
     const task = codons(f.workflow); await flush();
-    f.loaded[0].sequence = 'different'; pending.resolve(evidence());
+    f.loaded[0].sequence = 'different'; pending.resolve(await evidence());
     await assert.rejects(task, /changed sequence/);
     assert.equal(f.workflow.getSnapshot().result, null);
   });

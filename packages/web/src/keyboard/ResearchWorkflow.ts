@@ -8,7 +8,8 @@ import { EXACT_REPEAT_METHOD, CIRCULAR_EXACT_REPEAT_METHOD, resolveExactRepeatOp
 import { GC_SKEW_METHOD, resolveGCSkewOptions, type ResolvedGCSkewOptions } from '../../../core/src/analysis/gc-skew';
 import { DOT_PLOT_METHOD, PAIRWISE_DOT_PLOT_METHOD, DOT_PLOT_EXPERIMENT_LIMITS } from '../../../core/src/analysis/dot-plot';
 import { parseRestrictionDigestRecord, resolveRestrictionDigestOptions, type RestrictionDigestOptions } from '../../../core/src/analysis/restriction-digest';
-import { extractGeneSequence } from '../../../core/src/analysis/codon-pair-adaptation';
+import { extractGeneSequence, matchHostProfile, CANDIDATE_HOST_PROFILES, CODON_ADAPTATION_METHOD,
+  CODON_ADAPTATION_REFERENCES, codonAdaptationParameters } from '../../../core/src/analysis/codon-pair-adaptation';
 import { resolveRNAStructureOptions, RNA_STRUCTURE_LIMITS, type RNAStructureOptions } from '../../../core/src/analysis/rna-structure';
 import { parseRNAStructureRecord, validateRNAStructureRequest, type RNAStructureRequest } from '../../../core/src/analysis/rna-structure-experiment';
 import { MOSAIC_METHOD, MOSAIC_LIMITS, resolveMosaicRadarConfig, validateMosaicDataset,
@@ -22,6 +23,7 @@ import { resolveAlignmentGraphOptions, validatePangenomeInput, type AlignmentGra
 import { phylogenyMethod, PHYLOGENY_LIMITS, resolvePhylogenyOptions,
   type PhylogenyOptions, type PangenomePhylogenySource } from '../../../core/src/analysis/aligned-phylogeny';
 import { pangenomeRequestFromLocalGenomes, type PangenomeRequest } from '../workers/PangenomeSession';
+import { parseRepeatReplay } from '../workers/analysis-evidence';
 import { GENOME_COMPARISON_METHOD, GENOME_COMPARISON_LIMITS, resolveGenomeComparisonOptions,
   type ComparisonGenomeInput, type GenomeComparisonOptions } from '../../../comparison/src/comparison-experiment';
 import { SYNTENY_EXPERIMENT_METHOD, SYNTENY_EXPERIMENT_PARAMETERS, validateSyntenyInput,
@@ -508,7 +510,18 @@ export class ResearchWorkflow {
         }
         const values = parameters as { contentId: string; minLength: number; maxGap: number };
         const genome = await this.genome(values.contentId, signal);
-        const record = await environment.repeats(genome, { minLength: values.minLength, maxGap: values.maxGap }, signal);
+        const options = { minLength: values.minLength, maxGap: values.maxGap };
+        const produced = await environment.repeats(structuredClone(genome), { ...options }, signal);
+        abort(signal);
+        this.matchLoaded(genome, signal);
+        const saved = await parseRepeatReplay(serializeAnalysisRecord(produced));
+        abort(signal);
+        const record = saved.record;
+        if (saved.sequence !== genome.sequence || record.inputs[0].source !== 'local'
+          || record.inputs[0].accession !== genome.phage.accession || !commandValuesEqual(saved.options, options)
+          || !commandValuesEqual(record.parameters.requestedOptions, options)) {
+          throw new Error('Sampled-repeat evidence does not match the submitted genome or search settings.');
+        }
         return this.result(record, [genome], signal);
       },
     });
@@ -542,7 +555,35 @@ export class ResearchWorkflow {
         const values = parameters as { contentId: string; geneId: number | null };
         const genome = await this.genome(values.contentId, signal);
         this.checkSelection(genome, values.geneId);
-        const record = await environment.codons(genome, values.geneId, signal);
+        const record = await environment.codons(structuredClone(genome), values.geneId, signal);
+        abort(signal);
+        this.matchLoaded(genome, signal);
+        const genes = genome.phage.genes.filter(gene => gene.type === 'CDS' && (values.geneId === null || gene.id === values.geneId));
+        const sequence = record.inputs?.find(input => input.id === 'sequence');
+        const annotations = record.inputs?.find(input => input.id === 'annotations');
+        const profiles = record.inputs?.find(input => input.id === 'host-profiles');
+        if (!commandValuesEqual(record.method, CODON_ADAPTATION_METHOD) || record.inputs?.length !== 3
+          || sequence?.data !== genome.sequence || sequence?.accession !== genome.phage.accession || sequence?.source !== 'local'
+          || !commandValuesEqual(annotations?.data, analysisJson({ host: genome.phage.host, genes }))
+          || annotations?.accession !== genome.phage.accession || annotations?.source !== 'local'
+          || !commandValuesEqual(profiles?.data, analysisJson(CANDIDATE_HOST_PROFILES)) || profiles?.source !== 'demo' || profiles?.accession !== null
+          || !commandValuesEqual(record.parameters, codonAdaptationParameters(matchHostProfile(genome.phage.host).name))
+          || record.seed !== null || !commandValuesEqual(record.references, CODON_ADAPTATION_REFERENCES)) {
+          throw new Error('CDS adaptation evidence does not match the submitted genome, selected annotations or illustrative host model.');
+        }
+        const coding = record.fields?.codingSequences, codingRows = coding?.value;
+        if (Object.keys(record.fields ?? {}).sort().join('|') !== 'codingSequences|geneScores|hostRankings|modules'
+          || coding?.kind !== 'sequence-score' || coding.units !== 'records' || !Array.isArray(codingRows)) {
+          throw new Error('CDS adaptation evidence must identify the counted coding sequences.');
+        }
+        const hasCodingSequences = codingRows.length > 0;
+        if (['geneScores', 'hostRankings', 'modules'].some(name => {
+          const field = record.fields[name];
+          return hasCodingSequences ? field?.kind !== 'demo' || field.units !== 'records' || !Array.isArray(field.value)
+            : field?.kind !== 'unavailable';
+        })) {
+          throw new Error('CDS adaptation evidence must distinguish counted coding sequences from illustrative host scores.');
+        }
         return this.result(record, [genome], signal);
       },
     });
@@ -818,10 +859,14 @@ export class ResearchWorkflow {
     }
     return { record, genomes };
   }
-  private result(record: AnalysisRecord, genomes: readonly LocalGenome[], signal: AbortSignal) {
+  private async result(record: AnalysisRecord, genomes: readonly LocalGenome[], signal: AbortSignal) {
     abort(signal);
-    const copy = structuredClone(record);
     const owner = this.capture;
+    // Verify the complete snapshot before recording its identity or publishing
+    // its output, including when complete-archive retention is not requested.
+    const copy = await parseAnalysisRecord(serializeAnalysisRecord(record));
+    abort(signal);
+    genomes.forEach(genome => this.matchLoaded(genome, signal));
     return { output: analysisJson({ method: copy.method, cacheKey: copy.cacheKey, resultId: copy.resultId }),
       apply: (activeSignal: AbortSignal) => {
         abort(activeSignal); genomes.forEach(genome => this.matchLoaded(genome, activeSignal));
