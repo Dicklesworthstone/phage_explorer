@@ -9,7 +9,7 @@ import { ResearchWorkflow, researchPangenomeParameters, researchPhylogenyParamet
   researchComparisonParameters, researchSyntenyParameters, researchSyntenyInput,
   readWorkflowResultsFile, type ResearchView } from '../../keyboard/ResearchWorkflow';
 import { workflowResultIndex } from '../../../../core/src/workflow-results';
-import { parseCommandTape } from '../../../../core/src/command-session';
+import { COMMAND_LIMITS, parseCommandTape, serializeCommandPlan } from '../../../../core/src/command-session';
 import { CODON_REFERENCE_METHOD, inspectCodonReferenceInput, referenceCodonMethod,
   type ReferenceCodonAnalysis, type ZeroCountReplacement } from '../../../../core/src/analysis/codon-reference';
 import { EXACT_REPEAT_METHOD, CIRCULAR_EXACT_REPEAT_METHOD, resolveExactRepeatOptions, validateExactRepeatSourceTopology, exactRepeatArmSegments, exportExactRepeatPairsTsv, type ExactRepeatScan } from '../../../../core/src/analysis/exact-repeat-pairs';
@@ -31,7 +31,7 @@ import { PANGENOME_PHYLOGENY_METHOD, MASKED_PANGENOME_PHYLOGENY_METHOD, parsePhy
 import { runPangenomeWorker } from '../../workers/PangenomeSession';
 import { interruptsResearchNavigation, type ResearchNavigationTarget } from '../../keyboard/ResearchNavigation';
 import { getOrchestrator } from '../../workers/ComputeOrchestrator';
-import type { ResearchWorkerRequest, ResearchWorkerResult } from '../../workers/research-workflow.worker';
+import type { ResearchPlanEdit, ResearchWorkerRequest, ResearchWorkerResult } from '../../workers/research-workflow.worker';
 import { downloadString } from '../../utils/export';
 import { readLocalTextFile } from '../../utils/fileSystem';
 import { AnalysisRecordDetails } from './primitives/OverlayProvenance';
@@ -59,6 +59,11 @@ const SPACER_STATUS: Record<SpacerSearchResult['status'], string> = {
   'no-sequence-match': 'No sequence matches within the submitted mismatch allowance and searchable coverage.',
   'sequence-matches': 'Sequence matches found. Supplied PAM and seed rules do not establish immunity.',
 };
+
+interface ReviewedResearchPlan {
+  content: string;
+  review: Extract<ResearchWorkerResult, { type: 'plan-reviewed' }>;
+}
 
 export function runResearchWorker(request: ResearchWorkerRequest, signal: AbortSignal): Promise<ResearchWorkerResult> {
   return new Promise((resolve, reject) => {
@@ -240,10 +245,12 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
   const research = useSyncExternalStore(workflow.subscribe, workflow.getSnapshot, workflow.getSnapshot);
   const [resultExecution, setResultExecution] = useState('');
   const [archiveReview, setArchiveReview] = useState<{ content: string; repetitions: number; records: number } | null>(null);
-  const [planReview, setPlanReview] = useState<{
-    content: string; review: Extract<ResearchWorkerResult, { type: 'plan-reviewed' }>;
-  } | null>(null);
+  const [planReview, setPlanReview] = useState<ReviewedResearchPlan | null>(null);
+  const [planReplacement, setPlanReplacement] = useState<ReviewedResearchPlan | null>(null);
+  const [planName, setPlanName] = useState('');
+  const [planStepEdit, setPlanStepEdit] = useState<{ index: number | null; actionId: string; parametersText: string } | null>(null);
   const [planRun, setPlanRun] = useState<Extract<ResearchWorkerResult, { type: 'plan-recorded' }>['result'] | null>(null);
+  const [planRunContent, setPlanRunContent] = useState<string | null>(null);
   const [planNotice, setPlanNotice] = useState('');
   const [resultNotice, setResultNotice] = useState('');
   const completedRun = research.completeResults;
@@ -562,6 +569,8 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
   const commandBusy = inputBusy || !['idle', 'recording'].includes(state.mode);
   const busy = commandBusy || libraryBusy;
   const active = state.mode === 'recording';
+  const planDirty = planStepEdit !== null || !!planReview && planName !== planReview.review.plan.name;
+  const planLocked = busy || active || planReplacement !== null;
   const invoke = (action: () => void | Promise<void>) => {
     setError(null);
     void Promise.resolve().then(action).catch(cause => { if (!(cause instanceof DOMException && cause.name === 'AbortError')) setError(workflow.commands.getSnapshot().error ?? (cause instanceof Error ? cause.message : String(cause))); });
@@ -584,8 +593,20 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
     } catch (cause) { if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : String(cause)); }
     finally { if (inputOperation.current === controller) { inputOperation.current = null; setInputBusy(false); } }
   };
+  const acceptPlan = (next: ReviewedResearchPlan, notice: string) => {
+    setPlanReview(next); setPlanReplacement(null); setPlanName(next.review.plan.name); setPlanStepEdit(null);
+    setPlanNotice(notice);
+  };
+  const reviewPlanResponse = (reviewed: ResearchWorkerResult, notice: string, replacement: boolean) => {
+    if (reviewed.type !== 'plan-reviewed') throw new Error('Expected command plan review.');
+    const next = { content: serializeCommandPlan(reviewed.plan), review: reviewed };
+    if (replacement && planReview && next.content !== planReview.content) {
+      setPlanReplacement(next);
+      setPlanNotice('Replacement reviewed. Choose whether to replace the editable plan. Completed outputs and the loaded recording are unchanged.');
+    } else acceptPlan(next, notice);
+  };
   const loadPlan = async (file: File | undefined) => {
-    if (!file || busy || active) return;
+    if (!file || planLocked || planDirty) return;
     inputOperation.current?.abort(); const controller = new AbortController(); inputOperation.current = controller;
     setInputBusy(true); setError(null); setPlanNotice('Checking every command and reading the embedded inputs.');
     try {
@@ -593,9 +614,7 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
       if (inputOperation.current !== controller || controller.signal.aborted) return;
       const reviewed = await runResearchWorker({ type: 'plan-review', content }, controller.signal);
       if (inputOperation.current !== controller || controller.signal.aborted) return;
-      if (reviewed.type !== 'plan-reviewed') throw new Error('Expected command plan review.');
-      setPlanReview({ content, review: reviewed });
-      setPlanNotice('Plan reviewed. No commands ran and the active workflow was not replaced.');
+      reviewPlanResponse(reviewed, 'Plan reviewed. Edit its commands or compute from the captured inputs. No commands ran and the active workflow was not replaced.', true);
     } catch (cause) {
       if (inputOperation.current === controller && !controller.signal.aborted) {
         setError(cause instanceof Error ? cause.message : 'Command plan could not be read.');
@@ -605,15 +624,50 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
       if (inputOperation.current === controller) { inputOperation.current = null; setInputBusy(false); }
     }
   };
+  const changePlan = async (request: Extract<ResearchWorkerRequest, { type: 'plan-review' | 'plan-edit' | 'plan-fork' }>, replacement = false) => {
+    if (planLocked) return;
+    inputOperation.current?.abort(); const controller = new AbortController(); inputOperation.current = controller;
+    setInputBusy(true); setError(null); setPlanNotice('Validating the complete proposed draft and its captured inputs…');
+    try {
+      const reviewed = await runResearchWorker(request, controller.signal);
+      if (inputOperation.current !== controller || controller.signal.aborted) return;
+      reviewPlanResponse(reviewed, request.type === 'plan-fork'
+        ? 'Editable copy prepared with exact inputs and requested settings. Recorded expectations were omitted; the original recording and results remain available.'
+        : 'Draft validated. No commands ran. Compute it to create a new baseline, or export it to continue later.', replacement);
+    } catch (cause) {
+      if (inputOperation.current === controller && !controller.signal.aborted) {
+        setError(cause instanceof Error ? cause.message : 'The proposed plan could not be validated.');
+        setPlanNotice('The edit was not applied. The accepted draft, recording and completed outputs are unchanged.');
+      }
+    } finally {
+      if (inputOperation.current === controller) { inputOperation.current = null; setInputBusy(false); }
+    }
+  };
+  const editPlan = (edit: ResearchPlanEdit) => {
+    if (planReview) void changePlan({ type: 'plan-edit', content: planReview.content, edit });
+  };
+  const forkPlan = () => {
+    if (planLocked || planDirty || !state.tape.commands.length) return;
+    invoke(() => changePlan({ type: 'plan-fork', content: workflow.commands.export(),
+      name: `${state.tape.name.slice(0, 104)} (editable copy)` }, true));
+  };
+  const createPlan = () => {
+    if (planLocked || planDirty || !genomes.length) return;
+    invoke(() => changePlan({ type: 'plan-review', content: serializeCommandPlan({
+      format: 'phage-explorer-command-plan', version: 1, name: 'Private analysis plan',
+      context: { bundle: exportLocalGenomeBundle(genomes) }, commands: [],
+    }) }, true));
+  };
   const recordPlan = () => {
-    if (busy || active || !planReview || !planReview.review.plan.commands.length) return;
+    if (planLocked || planDirty || !planReview || !planReview.review.plan.commands.length) return;
     inputOperation.current?.abort(); const controller = new AbortController(); inputOperation.current = controller;
     setInputBusy(true); setError(null); setPlanNotice('Computing the reviewed plan from its embedded inputs. The previous completed output remains available.');
-    const task = runResearchWorker({ type: 'plan-record', content: planReview.content }, controller.signal);
+    const content = planReview.content;
+    const task = runResearchWorker({ type: 'plan-record', content }, controller.signal);
     void task.then(output => {
       if (inputOperation.current !== controller || controller.signal.aborted) return;
       if (output.type !== 'plan-recorded') throw new Error('Expected a complete recorded command plan.');
-      setPlanRun(output.result);
+      setPlanRun(output.result); setPlanRunContent(content);
       setPlanNotice('Every planned command completed. These fresh outputs form a new baseline; load the recorded workflow and replay it to verify the results.');
     }).catch(cause => {
       if (inputOperation.current === controller && !controller.signal.aborted) {
@@ -733,17 +787,37 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
       <button type="button" disabled={busy || active || !state.tape.commands.length} onClick={() => invoke(() => downloadString(workflow.commands.export(), 'research-workflow.json', 'application/json'))}>Export research workflow</button></div>
     <label>Load research workflow JSON <input type="file" accept=".json,application/json" disabled={busy || active} onChange={event => { const file = event.currentTarget.files?.[0]; event.currentTarget.value = ''; void load(file); }} /></label>
     <section aria-label="Command plan authoring" style={{ border: '1px solid var(--color-border)', padding: '.75rem', display: 'grid', gap: '.5rem' }}>
-      <h4>Run a command plan</h4>
-      <p>Import a plan composed in the terminal or with the workflow command. Plans contain inputs and requested settings, without recorded output expectations.
-        Review first, then compute from the embedded inputs using the same numerical methods. Saved views are recorded without moving the explorer.</p>
+      <h4>Edit and run a command plan</h4>
+      <p>A plan contains captured inputs and requested settings. Import a plan, start from your local genomes, or make an editable copy of the loaded recording.
+        Edit and save the draft before computing a new baseline. Completed results retain the exact plan that produced them. Saved views are recorded without moving the explorer.</p>
       <label>Review command plan JSON (up to 10 MiB)
-        <input type="file" accept=".json,application/json" disabled={busy || active} onChange={event => {
+        <input type="file" accept=".json,application/json" disabled={planLocked || planDirty} onChange={event => {
           const file = event.currentTarget.files?.[0]; event.currentTarget.value = ''; void loadPlan(file);
         }} /></label>
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '.5rem' }}>
+        <button type="button" disabled={planLocked || planDirty || !genomes.length} onClick={createPlan}>New plan from local genomes</button>
+        <button type="button" disabled={planLocked || planDirty || !state.tape.commands.length} onClick={forkPlan}>Make editable copy of loaded workflow</button>
+      </div>
+      <p>Forking preserves the original recording and omits its output expectations from the new draft.
+        Replaying the original still verifies its original results; computing the edited plan records a separate baseline.</p>
+      {planReplacement && <section aria-label="Review plan replacement">
+        <h5>Replace the editable plan?</h5>
+        <p>Current: {planReview?.review.plan.name} · {planReview?.review.plan.commands.length} commands.</p>
+        <p>Proposed: {planReplacement.review.plan.name} · {planReplacement.review.plan.commands.length} commands · {planReplacement.review.genomes.length} captured genomes.</p>
+        <button type="button" disabled={busy || active} onClick={() => acceptPlan(planReplacement,
+          'Reviewed replacement installed as an unexecuted draft. The loaded recording and completed outputs are unchanged.')}>Replace editable plan</button>{' '}
+        <button type="button" disabled={busy || active} onClick={() => { setPlanReplacement(null); setPlanNotice('Kept the current editable plan. The proposed replacement was discarded.'); }}>Keep current plan</button>
+      </section>}
       {planReview && <div data-testid="workflow-plan-review">
         <p><strong>{planReview.review.plan.name}</strong> · {planReview.review.plan.commands.length} requested commands · {planReview.review.genomes.length} embedded genomes.</p>
+        <label>Command plan name <input value={planName} maxLength={120} disabled={planLocked || planStepEdit !== null}
+          onChange={event => setPlanName(event.target.value)} /></label>{' '}
+        <button type="button" disabled={planLocked || planStepEdit !== null || planName === planReview.review.plan.name}
+          onClick={() => editPlan({ kind: 'rename', name: planName })}>Apply plan name</button>{' '}
+        <button type="button" disabled={planLocked || planStepEdit !== null || planName === planReview.review.plan.name}
+          onClick={() => { setPlanName(planReview.review.plan.name); setError(null); }}>Discard name edit</button>
         <ul aria-label="Command plan genomes">{planReview.review.genomes.map(source => <li key={source.contentId}>
-          {source.accession} · {source.bases} bases · {source.mappedFeatures} mapped features · <code>{source.contentId.slice(0, 12)}</code>
+          {source.accession} · {source.bases} bases · {source.mappedFeatures} mapped features · <code style={{ overflowWrap: 'anywhere' }}>{source.contentId}</code>
         </li>)}</ul>
         <ol aria-label="Planned workflow commands">{planReview.review.plan.commands.map((command, index) => <li key={index}>
           {ActionRegistry[command.actionId as keyof typeof ActionRegistry]?.title ?? command.actionId}
@@ -751,14 +825,56 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
             {JSON.stringify(command.parameters, (key, value: unknown) => (key === 'referenceText' || key === 'libraryText') && typeof value === 'string'
               ? `[${value.length} embedded characters; preserved in the original plan]` : value, 2)}
           </pre></details>
+          <div role="group" aria-label={`Edit plan step ${index + 1}`} style={{ display: 'flex', flexWrap: 'wrap', gap: '.5rem', marginBottom: '.5rem' }}>
+            <button type="button" disabled={planLocked || planDirty} onClick={() => {
+              setPlanStepEdit({ index, actionId: command.actionId, parametersText: JSON.stringify(command.parameters, null, 2) }); setError(null);
+            }}>Edit step {index + 1}</button>
+            <button type="button" disabled={planLocked || planDirty || planReview.review.plan.commands.length >= COMMAND_LIMITS.commands}
+              onClick={() => editPlan({ kind: 'duplicate-step', index })}>Duplicate step {index + 1}</button>
+            <button type="button" disabled={planLocked || planDirty || index === 0}
+              onClick={() => editPlan({ kind: 'move-step', index, direction: -1 })}>Move step {index + 1} up</button>
+            <button type="button" disabled={planLocked || planDirty || index === planReview.review.plan.commands.length - 1}
+              onClick={() => editPlan({ kind: 'move-step', index, direction: 1 })}>Move step {index + 1} down</button>
+            <button type="button" disabled={planLocked || planDirty} onClick={() => editPlan({ kind: 'remove-step', index })}>Remove step {index + 1}</button>
+          </div>
         </li>)}</ol>
+        {planStepEdit && <fieldset disabled={planLocked} aria-label="Command plan step editor" style={{ display: 'grid', gap: '.5rem' }}>
+          <legend>{planStepEdit.index === null ? 'Append a command' : `Edit step ${planStepEdit.index + 1}`}</legend>
+          <label>Plan command action <select value={planStepEdit.actionId} onChange={event => {
+            const actionId = event.target.value;
+            setPlanStepEdit(previous => previous ? { ...previous, actionId } : null);
+          }}>{Object.values(workflow.ids).filter((id): id is string => typeof id === 'string').map(id =>
+            <option key={id} value={id}>{ActionRegistry[id as keyof typeof ActionRegistry]?.title ?? id} ({id})</option>)}</select></label>
+          <label>Plan command parameters (JSON) <textarea rows={10} spellCheck={false} value={planStepEdit.parametersText}
+            maxLength={COMMAND_LIMITS.bytes} onChange={event => {
+              const parametersText = event.target.value;
+              setPlanStepEdit(previous => previous ? { ...previous, parametersText } : null);
+            }} style={{ width: '100%', fontFamily: 'var(--font-mono)' }} /></label>
+          <p>Use the selected action's explicit parameters and the captured genome IDs above. Duplicate a step to reuse its settings.
+            Embedded references stay in the parameters. The complete draft is validated before any edit is accepted.</p>
+          <div><button type="button" onClick={() => editPlan({ kind: 'set-step', ...planStepEdit })}>Validate and save command</button>{' '}
+            <button type="button" onClick={() => { setPlanStepEdit(null); setError(null); setPlanNotice('Command edit discarded. The accepted draft and completed outputs are unchanged.'); }}>Discard command edit</button></div>
+        </fieldset>}
         {!planReview.review.plan.commands.length && <p>This is an empty draft. Add commands before running it.</p>}
-        <button type="button" disabled={busy || active || !planReview.review.plan.commands.length} onClick={recordPlan}>Compute command plan</button>
+        {planDirty && <p role="status">Apply or discard the current edit before exporting, computing or replacing this plan.</p>}
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '.5rem' }}>
+          <button type="button" disabled={planLocked || planDirty || planReview.review.plan.commands.length >= COMMAND_LIMITS.commands} onClick={() => {
+            setPlanStepEdit({ index: null, actionId: ActionIds.NavGoto, parametersText: JSON.stringify({
+              contentId: planReview.review.genomes[0].contentId, geneId: null, viewMode: 'dna', readingFrame: 0, scrollPosition: 0,
+            }, null, 2) }); setError(null);
+          }}>Append command</button>
+          <button type="button" disabled={planLocked || planDirty} onClick={() => invoke(() => downloadString(planReview.content, 'research-command-plan.json', 'application/json'))}>Export editable command plan</button>
+          <button type="button" disabled={planLocked || planDirty || !planReview.review.plan.commands.length} onClick={recordPlan}>Compute command plan</button>
+        </div>
       </div>}
       <button type="button" disabled={!inputBusy} onClick={cancel}>Cancel current work</button>
       <p role="status" data-testid="workflow-plan-status">{planNotice}</p>
       {planRun && <div data-testid="workflow-plan-output">
         <p>Completed plan: <strong>{planRun.report.name}</strong> · {planRun.report.completed} commands. These are newly recorded outputs, pending replay verification.</p>
+        <p data-testid="workflow-plan-output-identity">{planRunContent === planReview?.content
+          ? 'These outputs belong to the accepted draft shown above.'
+          : 'The draft has changed since this computation. These outputs belong to the earlier plan; compute the edited draft for new results.'}
+          {planDirty && ' The current form edit has not been applied.'}</p>
         <ol aria-label="Computed plan outputs">{planRun.report.steps.map(step => <li key={step.execution}>
           Step {step.step}: {step.analysis?.method.id ?? 'Saved view'}{step.analysis ? ` · result ${step.analysis.resultId.slice(0, 12)}` : ''}
         </li>)}</ol>

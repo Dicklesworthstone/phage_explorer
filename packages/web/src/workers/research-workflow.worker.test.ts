@@ -1,9 +1,9 @@
 import { describe, it } from 'bun:test';
 import assert from 'node:assert/strict';
 import { serializeAnalysisRecord, parseAnalysisRecord, createAnalysisRecord } from '@phage-explorer/core';
-import { executeResearchRequest } from './research-workflow.worker';
+import { executeResearchRequest, type ResearchPlanEdit } from './research-workflow.worker';
 import { importLocalGenomes, exportLocalGenomeBundle } from '../../../core/src/genome-import';
-import { serializeCommandPlan, type CommandPlan } from '../../../core/src/command-session';
+import { serializeCommandPlan, parseCommandTape, COMMAND_LIMITS, type CommandPlan } from '../../../core/src/command-session';
 import { parseWorkflowResults, workflowResultIndex } from '../../../core/src/workflow-results';
 import { recordResearchPlan, replayResearchTape } from '../../../tui/src/research-replay';
 import { replaySpacerRecord, type SpacerGenome, type SpacerLibrary, type ReferenceSpacerHit } from '../../../core/src/analysis/spacer-reference';
@@ -209,6 +209,86 @@ describe('browser command plan authoring', () => {
     plan.commands[1].parameters = { contentId: 'f'.repeat(64), windowSize: 6, stepSize: 6 };
     await assert.rejects(executeResearchRequest({ type: 'plan-record', content: serializeCommandPlan(plan) }),
       /Step 2.*outside the recorded input bundle/);
+  });
+
+  it('forks exact inputs and parameters without overwriting or claiming verification of recorded expectations', async () => {
+    const { content, plan } = await fixture();
+    const original = await recordResearchPlan(content, { captureResults: true });
+    const forked = await executeResearchRequest({ type: 'plan-fork', content: original.tapeJson, name: 'Independent alternate plan' });
+    if (forked.type !== 'plan-reviewed') throw new Error('Expected forked plan');
+    assert.equal(forked.plan.format, 'phage-explorer-command-plan');
+    assert.equal(forked.plan.name, 'Independent alternate plan');
+    assert.deepEqual(forked.plan.context, plan.context);
+    assert.deepEqual(forked.plan.commands, plan.commands);
+    assert(forked.plan.commands.every(command => !Object.hasOwn(command, 'expected')));
+    assert.equal('result' in forked, false);
+    assert.equal((await replayResearchTape(original.tapeJson, { captureResults: true })).allResultsJson, original.allResultsJson);
+    await assert.rejects(executeResearchRequest({ type: 'plan-review', content: original.tapeJson }), /format\/version/,
+      'The ordinary plan importer must still refuse a recording; only explicit fork omits expectations');
+  });
+
+  it('edits, adds, duplicates and reorders real commands while preserving source bytes and computing the changed parameters', async () => {
+    const { content, plan } = await fixture();
+    let current = content;
+    const edit = async (operation: ResearchPlanEdit) => {
+      const changed = await executeResearchRequest({ type: 'plan-edit', content: current, edit: operation });
+      if (changed.type !== 'plan-reviewed') throw new Error('Expected edited plan');
+      current = serializeCommandPlan(changed.plan);
+      assert.deepEqual(changed.plan.context, plan.context);
+      return changed.plan;
+    };
+    await edit({ kind: 'rename', name: 'Alternate sampling' });
+    await edit({ kind: 'remove-step', index: 2 });
+    await edit({ kind: 'duplicate-step', index: 0 });
+    await edit({ kind: 'set-step', index: 1, actionId: 'overlay.gcSkew', parametersText: JSON.stringify({
+      contentId: (plan.commands[0].parameters as { contentId: string }).contentId, windowSize: 3, stepSize: 3,
+    }) });
+    await edit({ kind: 'move-step', index: 1, direction: -1 });
+    const final = await edit({ kind: 'set-step', index: null, actionId: 'nav.goto', parametersText: JSON.stringify(plan.commands[2].parameters) });
+    assert.equal(final.name, 'Alternate sampling');
+    assert.deepEqual(final.commands.map(step => (step.parameters as { windowSize?: number }).windowSize ?? null), [3, 4, 6, null]);
+    const computed = await executeResearchRequest({ type: 'plan-record', content: current });
+    if (computed.type !== 'plan-recorded') throw new Error('Expected computed plan');
+    const archive = await parseWorkflowResults(computed.result.allResultsJson);
+    assert.equal(computed.result.report.completed, 4);
+    assert.equal(computed.result.report.lastAnalysisExecution, 3);
+    assert.equal(archive.records.length, 3);
+    assert.deepEqual(archive.records[0].fields.windows.value, [
+      { start: 0, end: 3, g: 0, c: 0, resolvedBases: 0, skew: null, cumulative: 0 },
+      { start: 3, end: 6, g: 2, c: 0, resolvedBases: 2, skew: 1, cumulative: 0 },
+      { start: 6, end: 9, g: 1, c: 2, resolvedBases: 3, skew: -1 / 3, cumulative: 1 },
+      { start: 9, end: 12, g: 3, c: 0, resolvedBases: 3, skew: 1, cumulative: 2 },
+    ]);
+    assert.deepEqual(parseCommandTape(computed.result.tapeJson).commands.map(({ actionId, parameters }) => ({ actionId, parameters })), final.commands);
+    assert.equal((await replayResearchTape(computed.result.tapeJson, { captureResults: true })).allResultsJson, computed.result.allResultsJson);
+    assert.equal(serializeCommandPlan(plan), content, 'Editing did not mutate the previous draft');
+  });
+
+  it('rejects invalid edits, uncaptured sources and command limits before publishing a replacement draft', async () => {
+    const { content, plan } = await fixture();
+    const invalid: ResearchPlanEdit[] = [
+      { kind: 'rename', name: '' },
+      { kind: 'remove-step', index: -1 }, { kind: 'duplicate-step', index: 3 },
+      { kind: 'move-step', index: 0, direction: -1 }, { kind: 'move-step', index: 2, direction: 1 },
+      { kind: 'set-step', index: 0, actionId: 'overlay.gcSkew', parametersText: '{' },
+      { kind: 'set-step', index: 0, actionId: 'run.arbitraryCode', parametersText: '{}' },
+      { kind: 'set-step', index: 0, actionId: 'overlay.gcSkew', parametersText: JSON.stringify({ contentId: 'a'.repeat(64), windowSize: 4, stepSize: 4 }) },
+      { kind: 'set-step', index: 0, actionId: 'overlay.gcSkew', parametersText: JSON.stringify({ ...plan.commands[0].parameters as object, windowSize: 0 }) },
+      { kind: 'set-step', index: 0, actionId: 'overlay.gcSkew', parametersText: JSON.stringify({ ...plan.commands[0].parameters as object, expected: { resultId: 'forged' } }) },
+    ];
+    for (const edit of invalid) {
+      await assert.rejects(executeResearchRequest({ type: 'plan-edit', content, edit }));
+      assert.equal(serializeCommandPlan(plan), content);
+    }
+    const missing = structuredClone(plan);
+    missing.commands[1].parameters = { ...plan.commands[1].parameters as object, contentId: 'f'.repeat(64) };
+    await assert.rejects(executeResearchRequest({ type: 'plan-review', content: serializeCommandPlan(missing) }), /Step 2.*captured input bundle/);
+    const full = serializeCommandPlan({ ...plan, commands: Array.from({ length: COMMAND_LIMITS.commands }, () => plan.commands[0]) });
+    await assert.rejects(executeResearchRequest({ type: 'plan-edit', content: full, edit: { kind: 'duplicate-step', index: 0 } }), /128-command/);
+    const empty = await executeResearchRequest({ type: 'plan-edit', content: serializeCommandPlan({ ...plan, commands: [plan.commands[0]] }), edit: { kind: 'remove-step', index: 0 } });
+    if (empty.type !== 'plan-reviewed') throw new Error('Expected empty draft');
+    assert.deepEqual(empty.plan.commands, []);
+    await assert.rejects(executeResearchRequest({ type: 'plan-record', content: serializeCommandPlan(empty.plan) }), /no planned commands/i);
   });
 
   it('terminates cancelled whole-plan work and ignores its late result before allowing a fresh worker', async () => {

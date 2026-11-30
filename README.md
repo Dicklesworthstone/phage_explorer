@@ -1504,15 +1504,25 @@ limits are 24 records, 1 million bases, 2,000 CDS and 2 MiB of GenBank text.
 
 ### Run command plans in the browser
 
-The browser can compute portable plans authored by the terminal workflow editor
-or native workflow commands. A `phage-explorer-command-plan` contains exact
-private inputs and requested actions, without recorded output expectations.
+The browser can create, edit and compute portable command plans. A
+`phage-explorer-command-plan` contains exact private inputs and requested actions,
+without recorded output expectations. Plans remain compatible with the terminal
+workflow editor and native workflow commands.
 
 1. Open **Local genomes: import or export** and find **Saved research workflows**
-   → **Run a command plan**. Choose the file with **Review command plan JSON**.
-2. Inspect the embedded genome identities, requested commands and parameters.
-   Review does not run analyses, add genomes or replace the active workflow.
-3. Choose **Compute command plan**. The run uses the plan's embedded inputs and
+   → **Edit and run a command plan**. Choose **New plan from local genomes**,
+   import a plan with **Review command plan JSON**, or choose **Make editable copy
+   of loaded workflow**. Forking retains the recording's inputs and parameters
+   while omitting its expected outputs. The original recording stays available
+   for replay with its original expectations.
+2. Inspect the captured genome identities, rename the plan, and append, edit,
+   duplicate, remove or reorder commands. The step editor accepts an explicit
+   action and JSON parameters. Every accepted change validates the complete plan
+   against the existing command adapters and its captured genome bundle. Apply
+   or discard an unfinished edit before continuing. Replacing an existing draft
+   requires reviewing the proposed replacement in the panel.
+3. Choose **Export editable command plan** to keep the unexecuted draft, or
+   **Compute command plan** to run it. The run uses the plan's embedded inputs and
    the same numerical producers as native recording. Saved views are recorded
    without moving the explorer.
 4. Use **Export computed workflow** for the replayable command tape and
@@ -1524,9 +1534,12 @@ private inputs and requested actions, without recorded output expectations.
    recorded outputs through the existing browser workflow.
 
 Plans are limited to 10 MiB and 128 commands; complete-result archives are limited
-to 32 MiB. **Cancel current work** stops a running plan. Cancellation or a failed
-step preserves the preceding completed plan output. Downloads include the
-embedded private genome and reference inputs; this workflow does not upload
+to 32 MiB. Empty command lists can be saved as drafts and need a command before
+computation. **Cancel current work** stops validation or computation. A rejected
+edit, cancellation or failed run preserves the accepted draft and preceding
+completed output. After an accepted edit, earlier outputs remain labeled with
+the plan that produced them until the edited plan completes. Downloads include
+the embedded private genome and reference inputs; this workflow does not upload
 them or automatically save them to browser storage.
 
 ### Composable UI Primitives

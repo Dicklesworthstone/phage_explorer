@@ -6,6 +6,26 @@ All notable changes to [Phage Explorer](https://github.com/Dicklesworthstone/pha
 
 ## Unreleased
 
+### Editable browser command plans
+
+- Create a draft from imported genomes, import a portable plan, or make an
+  editable copy of a loaded recording while keeping its original expectations
+  available for replay.
+- Rename plans and append, edit, duplicate, remove or reorder commands. Validate
+  each proposed draft with the canonical action adapters and its captured inputs
+  before accepting it; export drafts without computing new output expectations.
+- Keep completed outputs associated with the exact plan that produced them.
+  Rejected edits, cancelled work and failed computations preserve the preceding
+  accepted draft and completed result.
+  [Browser workflow](README.md#run-command-plans-in-the-browser).
+
+### Accessible Structural comparison results
+
+- Expose the existing aligned indel report through the browser's Structural
+  comparison tab and existing tab navigation. Show unavailable evidence
+  separately from a completed alignment with no indels.
+  [Implementation](https://github.com/Dicklesworthstone/phage_explorer/commit/98baa3be29946460601a27b8859cec015b6f4a2e).
+
 ### Consistent packaging energetics and force-driven ejection
 
 - Use the same two-term stored-energy model for the browser cursor, full-load

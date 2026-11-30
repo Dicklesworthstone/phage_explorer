@@ -2,7 +2,7 @@ import { test as base, expect, type Page } from '@playwright/test';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { createServer, loadConfigFromFile, mergeConfig, type InlineConfig, type UserConfig } from 'vite';
-import { parseCommandTape, serializeCommandTape, serializeCommandPlan, type CommandPlan } from '../../core/src/command-session';
+import { parseCommandTape, parseCommandPlan, serializeCommandTape, serializeCommandPlan, type CommandPlan } from '../../core/src/command-session';
 import { importLocalGenomes, exportLocalGenomeBundle } from '../../core/src/genome-import';
 import { analysisJson, createAnalysisRecord, parseAnalysisRecord } from '../../core/src/analysis-result';
 import { parseWorkflowResults, workflowAnalysisAt } from '../../core/src/workflow-results';
@@ -92,7 +92,7 @@ const test = base.extend<{ workflowFixture: void }>({
               constructor(url, options) {
                 super(url, options);
                 this.addEventListener('message', event => {
-                  if (!window.holdWorkflowReply || !['analysis', 'plan-recorded'].includes(event.data?.result?.type)) return;
+                  if (!window.holdWorkflowReply || !['analysis', 'plan-recorded', 'plan-reviewed'].includes(event.data?.result?.type)) return;
                   window.holdWorkflowReply = false;
                   window.workflowReplyHeld = true;
                   const data = event.data;
@@ -619,9 +619,11 @@ test('reviews and computes an imported command plan, preserves completed outputs
   await page.getByLabel('Review command plan JSON (up to 10 MiB)', { exact: true }).setInputFiles({
     name: 'missing-source-plan.json', mimeType: 'application/json', buffer: Buffer.from(serializeCommandPlan(missing)),
   });
-  await expect(page.getByTestId('workflow-plan-status')).toContainText('Plan reviewed');
-  await compute.click();
+  // Missing captured sources now fail during review, before replacing the draft
+  // or beginning an analysis; the original completed output remains exact.
   await expect(page.getByRole('alert')).toContainText('Step 2');
+  await expect(page.getByTestId('workflow-plan-status')).toContainText('Review failed');
+  expect(parseCommandPlan(await download(page, 'Export editable command plan'))).toEqual(plan);
   expect(await download(page, 'Export all computed results')).toBe(archiveJson);
 
   await page.getByRole('button', { name: 'Load computed workflow for replay', exact: true }).click();
@@ -630,6 +632,87 @@ test('reviews and computes an imported command plan, preserves completed outputs
   await page.getByRole('button', { name: 'Replay and verify loaded complete results', exact: true }).click();
   await expect(page.getByTestId('workflow-results-status')).toContainText('numerical output was verified');
   expect(await download(page, 'Export complete workflow results JSON')).toBe(archiveJson);
+});
+
+test('forks and edits a browser command plan without relabeling recorded results or accepting invalid and cancelled edits', async ({ page }) => {
+  const original = await captureMixed(page);
+  const originalTape = parseCommandTape(original.tape);
+  await page.getByRole('button', { name: 'Make editable copy of loaded workflow', exact: true }).click();
+  await expect(page.getByTestId('workflow-plan-review')).toContainText('3 requested commands');
+  const initialJson = await download(page, 'Export editable command plan');
+  const initial = parseCommandPlan(initialJson);
+  expect(initial.context).toEqual(originalTape.context);
+  expect(initial.commands).toEqual(originalTape.commands.map(({ actionId, parameters }) => ({ actionId, parameters })));
+  expect(initial.commands.every(step => !Object.hasOwn(step, 'expected'))).toBe(true);
+  expect(await download(page, 'Export research workflow')).toBe(original.tape);
+
+  const compute = page.getByRole('button', { name: 'Compute command plan', exact: true });
+  await compute.click();
+  await expect(page.getByTestId('workflow-plan-output')).toContainText('3 commands');
+  const accepted = await download(page, 'Export all computed results');
+  const acceptedTape = await download(page, 'Export computed workflow');
+
+  await page.getByLabel('Command plan name', { exact: true }).fill('Edited browser workflow');
+  await expect(compute).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Export editable command plan', exact: true })).toBeDisabled();
+  await page.getByRole('button', { name: 'Apply plan name', exact: true }).click();
+  await expect(page.getByTestId('workflow-plan-review')).toContainText('Edited browser workflow');
+  await expect(page.getByTestId('workflow-plan-output-identity')).toContainText('draft has changed');
+  const renamed = await download(page, 'Export editable command plan');
+
+  await page.getByRole('button', { name: 'Edit step 1', exact: true }).click();
+  await page.getByLabel('Plan command parameters (JSON)', { exact: true }).fill(JSON.stringify({
+    ...initial.commands[0].parameters as object, contentId: 'f'.repeat(64),
+  }));
+  await page.getByRole('button', { name: 'Validate and save command', exact: true }).click();
+  await expect(page.getByRole('alert')).toContainText('Step 1');
+  await expect(page.getByRole('alert')).toContainText('captured input bundle');
+  await expect(compute).toBeDisabled();
+  await page.getByRole('button', { name: 'Discard command edit', exact: true }).click();
+  expect(await download(page, 'Export editable command plan')).toBe(renamed);
+
+  await page.getByRole('button', { name: 'Duplicate step 1', exact: true }).click();
+  await expect(page.getByTestId('workflow-plan-review')).toContainText('4 requested commands');
+  await page.getByRole('button', { name: 'Edit step 2', exact: true }).click();
+  const changedParameters = { ...initial.commands[0].parameters as object, window: 4 };
+  await page.getByLabel('Plan command parameters (JSON)', { exact: true }).fill(JSON.stringify(changedParameters));
+  await page.getByRole('button', { name: 'Validate and save command', exact: true }).click();
+  await expect(page.getByRole('group', { name: 'Command plan step editor', exact: true })).toHaveCount(0);
+  await page.getByRole('button', { name: 'Move step 2 up', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Remove step 2', exact: true })).toBeEnabled();
+  await page.getByRole('button', { name: 'Remove step 2', exact: true }).click();
+  await expect(page.getByTestId('workflow-plan-review')).toContainText('3 requested commands');
+  const editedJson = await download(page, 'Export editable command plan');
+  const edited = parseCommandPlan(editedJson);
+  expect(edited.name).toBe('Edited browser workflow');
+  expect(edited.context).toEqual(initial.context);
+  expect(edited.commands).toEqual([{ ...initial.commands[0], parameters: changedParameters }, ...initial.commands.slice(1)]);
+  expect(await download(page, 'Export all computed results')).toBe(accepted);
+  expect(await download(page, 'Export computed workflow')).toBe(acceptedTape);
+
+  await page.evaluate(() => { (window as unknown as WorkflowFixture).holdWorkflowReply = true; });
+  await page.getByRole('button', { name: 'Move step 1 down', exact: true }).click();
+  await expect.poll(() => page.evaluate(() => (window as unknown as WorkflowFixture).workflowReplyHeld)).toBe(true);
+  await page.getByRole('button', { name: 'Cancel current work', exact: true }).click();
+  await page.evaluate(() => (window as unknown as WorkflowFixture).releaseWorkflowReply());
+  expect(await download(page, 'Export editable command plan')).toBe(editedJson);
+  expect(await download(page, 'Export all computed results')).toBe(accepted);
+
+  await page.getByLabel('Review command plan JSON (up to 10 MiB)', { exact: true }).setInputFiles({
+    name: 'original-plan.json', mimeType: 'application/json', buffer: Buffer.from(initialJson),
+  });
+  await expect(page.getByRole('region', { name: 'Review plan replacement', exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Keep current plan', exact: true }).click();
+  expect(await download(page, 'Export editable command plan')).toBe(editedJson);
+
+  await compute.click();
+  await expect(page.getByTestId('workflow-plan-output')).toContainText('Edited browser workflow');
+  await expect(page.getByTestId('workflow-plan-output-identity')).toContainText('outputs belong to the accepted draft');
+  const result = await parseWorkflowResults(await download(page, 'Export all computed results'));
+  expect(result.records[0].parameters.window).toBe(4);
+  expect(result.records[0].resultId).not.toBe((await parseWorkflowResults(accepted)).records[0].resultId);
+  expect(parseCommandTape(result.tapeJson).commands.map(({ actionId, parameters }) => ({ actionId, parameters }))).toEqual(edited.commands);
+  expect(await download(page, 'Export research workflow')).toBe(original.tape);
 });
 
 

@@ -2,7 +2,7 @@
 import { importLocalGenomes, type GenomeInput, type LocalGenome, type GenomeImportResult } from '../../../core/src/genome-import';
 import { createReferenceCodonExperiment, referenceGenomeFromPhage, type ReferenceCodonOptions } from '../../../core/src/analysis/codon-reference';
 import type { AnalysisRecord } from '../../../core/src/analysis-result';
-import type { CommandPlan } from '../../../core/src/command-session';
+import { COMMAND_LIMITS, parseCommandTape, serializeCommandPlan, type CommandPlan } from '../../../core/src/command-session';
 import type { ResearchRecordingResult, ResearchTapeInspection } from '../../../tui/src/research-replay';
 import type { ComparisonGenomeInput, GenomeComparisonOptions } from '../../../comparison/src/comparison-experiment';
 import type { SyntenyExperimentInput } from '../../../comparison/src/synteny-experiment';
@@ -20,6 +20,8 @@ import { searchSpacerReferences, createSpacerRecord, type SpacerGenome, type Spa
 
 export type ResearchWorkerRequest = { type: 'parse'; input: GenomeInput } |
   { type: 'plan-review'; content: string } |
+  { type: 'plan-fork'; content: string; name: string } |
+  { type: 'plan-edit'; content: string; edit: ResearchPlanEdit } |
   { type: 'plan-record'; content: string } |
   { type: 'rna'; request: RNAStructureRequest } |
   { type: 'non-b-dna'; request: NonBDNARequest } |
@@ -40,18 +42,89 @@ export type ResearchWorkerResult = { type: 'parsed'; result: GenomeImportResult 
   { type: 'plan-reviewed'; plan: CommandPlan; genomes: ResearchTapeInspection['genomes'] } |
   { type: 'plan-recorded'; result: ResearchRecordingResult & { allResultsJson: string } };
 
+/** Edits never carry output expectations or replace captured input sources. */
+export type ResearchPlanEdit =
+  { kind: 'rename'; name: string } |
+  { kind: 'set-step'; index: number | null; actionId: string; parametersText: string } |
+  { kind: 'remove-step'; index: number } |
+  { kind: 'duplicate-step'; index: number } |
+  { kind: 'move-step'; index: number; direction: -1 | 1 };
+
+async function reviewPlan(content: string): Promise<Extract<ResearchWorkerResult, { type: 'plan-reviewed' }>> {
+  // The existing native/browser adapters validate every action and parameter.
+  // Reopening inputs is inspection only; no analysis is run to edit a plan.
+  const { validateResearchPlan } = await import('../../../tui/src/research-replay');
+  const plan = validateResearchPlan(content);
+  const context = plan.context as { bundle: string };
+  const parsed = await importLocalGenomes({ name: 'workflow-genomes.json', text: context.bundle });
+  const inputs = new Set(parsed.genomes.map(genome => genome.phage.localGenome!.contentId));
+  // Parameter shapes already passed their canonical adapters. Check every
+  // content reference, including nested pangenome/annotation inputs, against
+  // this captured bundle before accepting an editable/exportable draft.
+  const references = new Set(['contentId', 'comparisonContentId', 'queryContentId', 'contentIds', 'referenceContentIds']);
+  const checkSources = (value: unknown): void => {
+    if (!value || typeof value !== 'object') return;
+    for (const [key, item] of Object.entries(value)) {
+      if (references.has(key)) {
+        for (const id of Array.isArray(item) ? item : item === null ? [] : [item]) {
+          if (typeof id !== 'string' || !inputs.has(id)) throw new Error('A requested genome is not present in the plan\'s captured input bundle.');
+        }
+      } else checkSources(item);
+    }
+  };
+  for (const [index, command] of plan.commands.entries()) {
+    try { checkSources(command.parameters); }
+    catch (cause) { throw new Error(`Step ${index + 1} (${command.actionId}): ${cause instanceof Error ? cause.message : String(cause)}`); }
+  }
+  return { type: 'plan-reviewed', plan, genomes: parsed.genomes.map(genome => ({
+    contentId: genome.phage.localGenome!.contentId, accession: genome.phage.accession,
+    bases: genome.sequence.length, mappedFeatures: genome.phage.genes.length,
+  })) };
+}
+
+async function editPlan(content: string, edit: ResearchPlanEdit): Promise<ResearchWorkerResult> {
+  const { validateResearchPlan } = await import('../../../tui/src/research-replay');
+  const plan = validateResearchPlan(content);
+  if (!edit || typeof edit !== 'object') throw new Error('Invalid command plan edit.');
+  const expectedKeys = edit.kind === 'rename' ? ['kind', 'name']
+    : edit.kind === 'set-step' ? ['kind', 'index', 'actionId', 'parametersText']
+    : edit.kind === 'move-step' ? ['kind', 'index', 'direction']
+    : edit.kind === 'remove-step' || edit.kind === 'duplicate-step' ? ['kind', 'index'] : null;
+  if (!expectedKeys || Object.keys(edit).sort().join('|') !== expectedKeys.sort().join('|')) throw new Error('Unsupported command plan edit.');
+  if (edit.kind !== 'rename' && !(edit.kind === 'set-step' && edit.index === null)
+    && (!Number.isSafeInteger(edit.index) || edit.index! < 0 || edit.index! >= plan.commands.length)) {
+    throw new Error('The selected command is no longer in this plan.');
+  }
+  if (edit.kind === 'rename') plan.name = edit.name;
+  else if (edit.kind === 'set-step') {
+    if (typeof edit.parametersText !== 'string' || edit.parametersText.length > COMMAND_LIMITS.bytes
+      || new TextEncoder().encode(edit.parametersText).length > COMMAND_LIMITS.bytes) {
+      throw new Error('Command parameters exceed the 10 MiB limit.');
+    }
+    const command = { actionId: edit.actionId, parameters: JSON.parse(edit.parametersText) };
+    if (edit.index === null) plan.commands.push(command);
+    else plan.commands[edit.index] = command;
+  } else if (edit.kind === 'remove-step') plan.commands.splice(edit.index, 1);
+  else if (edit.kind === 'duplicate-step') plan.commands.splice(edit.index + 1, 0, structuredClone(plan.commands[edit.index]));
+  else {
+    if (edit.direction !== -1 && edit.direction !== 1) throw new Error('Move a command one position up or down.');
+    const target = edit.index + edit.direction;
+    if (target < 0 || target >= plan.commands.length) throw new Error('The command is already at the end of the plan.');
+    [plan.commands[edit.index], plan.commands[target]] = [plan.commands[target], plan.commands[edit.index]];
+  }
+  // Serialize and review the whole proposed replacement before returning it.
+  // Failed edits leave the caller's previously accepted draft intact.
+  return reviewPlan(serializeCommandPlan(plan));
+}
+
 export async function executeResearchRequest(request: ResearchWorkerRequest): Promise<ResearchWorkerResult> {
-  if (request.type === 'plan-review') {
-    // This host uses the same canonical adapters as native recording and has no
-    // filesystem, renderer or network dependencies. Review computes no analysis.
-    const { validateResearchPlan } = await import('../../../tui/src/research-replay');
-    const plan = validateResearchPlan(request.content);
-    const context = plan.context as { bundle: string };
-    const parsed = await importLocalGenomes({ name: 'workflow-genomes.json', text: context.bundle });
-    return { type: 'plan-reviewed', plan, genomes: parsed.genomes.map(genome => ({
-      contentId: genome.phage.localGenome!.contentId, accession: genome.phage.accession,
-      bases: genome.sequence.length, mappedFeatures: genome.phage.genes.length,
-    })) };
+  if (request.type === 'plan-review') return reviewPlan(request.content);
+  if (request.type === 'plan-edit') return editPlan(request.content, request.edit);
+  if (request.type === 'plan-fork') {
+    const tape = parseCommandTape(request.content);
+    return reviewPlan(serializeCommandPlan({ format: 'phage-explorer-command-plan', version: 1,
+      name: request.name, context: tape.context,
+      commands: tape.commands.map(({ actionId, parameters }) => ({ actionId, parameters })) }));
   }
   if (request.type === 'plan-record') {
     // Run the existing isolated authoring host off-thread. It validates the
