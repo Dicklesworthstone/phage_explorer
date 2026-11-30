@@ -1412,6 +1412,59 @@ Equivalent minimum-flux solutions and forced cycles can remain; pFBA does not
 establish loopless or thermodynamic feasibility. Reaction representation and
 scaling affect the selected sum.
 
+### Map GenBank enzyme annotations into conditional host scenarios
+
+The sourced host-model workbench can connect imported GenBank CDS annotations to
+the model's reaction annotations. Load a COBRA host model, then use **Map supplied
+CDS annotations to host reactions** to import original GenBank DNA records and
+their source reference and license. The candidate table retains every qualifier,
+including repeated values, and shows the exact genome and model identities.
+
+Matching uses complete [INSDC `/EC_number` identifiers](https://www.insdc.org/submitting-standards/feature-table/)
+and the COBRA reaction `annotation["ec-code"]` namespace. A selectable candidate
+requires a complete reconstructable CDS, one explicit locus tag, one complete EC
+activity and one matching reaction. Partial or unsupported CDS, incomplete EC
+values, multiple activities/reactions and conflicting duplicate annotations stay
+unresolved. Gene features and duplicate CDS locations cannot multiply a capacity
+effect. An absent match describes limited annotation coverage, not absent activity.
+
+Choose a supported candidate, enter absolute signed bounds and explain the
+capacity hypothesis. **Run annotation-backed host scenario** recomputes the
+mapping before comparing baseline and simultaneous bounds, with optional FVA and
+pFBA. Identifier agreement nominates a reaction; it does not establish enzyme
+activity, substrate specificity, host compatibility or a capacity magnitude.
+The resulting flux change remains a conditional model result.
+
+The same workflow is available without a catalog or terminal UI. Save annotation
+source metadata such as `{"reference":"Private lab annotations, version 1","license":"Private research use"}`
+as `annotation-source.json`, then inspect candidates:
+
+```bash
+phage-explorer host-metabolism map-annotations host-model.json \
+  --genbank phage.gb --annotation-source annotation-source.json \
+  --output candidate-mappings.json
+```
+
+Copy an exact returned `mappingId` and its unique `reactionId` into a new parameter
+file. For example, `{"choices":[{"mappingId":"<exact returned mappingId>","reactionId":"<returned reactionId>","lowerBound":0,"upperBound":5,"assumption":"Explicit hypothetical capacity; no kinetic measurement"}],"variability":[],"objectiveLoss":0}`.
+The numbers here are illustrative; supply bounds appropriate to the model's units
+and your stated hypothesis. Then compute and verify:
+
+```bash
+phage-explorer host-metabolism annotation-scenario host-model.json \
+  --genbank phage.gb --annotation-source annotation-source.json \
+  --params hypotheses.json --require-optimal --output annotation-result.json
+phage-explorer host-metabolism replay annotation-result.json \
+  --require-optimal --output verified-annotation-result.json
+```
+
+The `host-annotation-flux` export contains the original GenBank text, all source
+qualifiers, source/license, exact host model and medium, candidate report, selected
+hypotheses and solver results. Browser and terminal replay re-import, remap and
+solve before accepting the saved identity. Changed model/medium or genome
+annotations invalidate previously selected mapping IDs. Inputs stay local;
+limits are 24 records, 1 million bases, 2,000 CDS and 2 MiB of GenBank text.
+
 ### Run command plans in the browser
 
 The browser can compute portable plans authored by the terminal workflow editor

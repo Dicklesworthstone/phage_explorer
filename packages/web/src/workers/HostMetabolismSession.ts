@@ -5,6 +5,9 @@ import { analyzeHostMetabolism, createHostFluxRecord, parseCobraHostModel, repla
 import { parseAnalysisRecord, type AnalysisRecord } from '../../../core/src/analysis-result';
 import { analyzeHostGeneKnockouts, createHostGeneRecord, replayHostGeneRecord, HOST_KNOCKOUT_METHOD, type HostGeneResult } from '../../../core/src/analysis/host-gene-knockout';
 import { fetchHostMetabolismReference, importHostMetabolismReference } from '../../../core/src/analysis/host-metabolism-reference';
+import { analyzeHostAnnotationScenario, createHostAnnotationRecord, mapHostAnnotations, replayHostAnnotationRecord,
+  resolveHostAnnotationOptions, validateHostAnnotationInput, HOST_ANNOTATION_METHOD,
+  type HostAnnotationInput, type HostAnnotationOptions, type HostAnnotationReport } from '../../../core/src/analysis/host-annotation-mapping';
 
 export type HostMetabolismRequest =
   | { kind: 'import'; content: string }
@@ -12,9 +15,12 @@ export type HostMetabolismRequest =
   | { kind: 'reference-file'; id: string; content: string }
   | { kind: 'prepare'; content: string; source: HostModelSource; medium: HostModelInput['medium'] }
   | { kind: 'analyze'; input: HostModelInput; options: Partial<HostFluxOptions> }
+  | { kind: 'map-annotations'; input: HostModelInput; annotations: HostAnnotationInput }
+  | { kind: 'annotation-scenario'; input: HostModelInput; annotations: HostAnnotationInput; options: unknown }
   | { kind: 'knockout'; input: HostModelInput; options: unknown };
 export interface HostMetabolismWork { input: HostModelInput; network: HostNetwork; options: HostFluxOptions;
-  result: HostFluxResult | null; record: AnalysisRecord | null; verified: boolean; geneResult?: HostGeneResult }
+  result: HostFluxResult | null; record: AnalysisRecord | null; verified: boolean; geneResult?: HostGeneResult;
+  annotation?: { input: HostAnnotationInput; report: HostAnnotationReport; options: HostAnnotationOptions } }
 export type HostMetabolismMessage = { kind: 'progress'; phase: string } | { kind: 'result'; value: HostMetabolismWork } | { kind: 'error'; message: string };
 
 export async function executeHostMetabolismRequest(request: HostMetabolismRequest, progress: (phase: string) => void = () => {},
@@ -35,6 +41,12 @@ export async function executeHostMetabolismRequest(request: HostMetabolismReques
     if (request.kind === 'import' && decoded && typeof decoded === 'object' && 'format' in decoded && decoded.format === 'phage-explorer-analysis') {
       progress('Verifying saved identities and recomputing model scenarios');
       const saved = await parseAnalysisRecord(content);
+      if (saved.method.id === HOST_ANNOTATION_METHOD.id) {
+        const replay = await replayHostAnnotationRecord(content, progress);
+        return { input: replay.input, network: parseCobraHostModel(replay.input.cobra), options: replay.result.flux.options,
+          result: replay.result.flux, record: replay.record, verified: true,
+          annotation: { input: replay.annotations, report: replay.result.report, options: replay.result.options } };
+      }
       if (saved.method.id === HOST_KNOCKOUT_METHOD.id) {
         const replay = await replayHostGeneRecord(content, progress);
         return { input: replay.input, network: parseCobraHostModel(replay.input.cobra), options: resolveHostFluxOptions(),
@@ -45,6 +57,18 @@ export async function executeHostMetabolismRequest(request: HostMetabolismReques
     }
     input = validateHostModelInput(request.kind === 'prepare'
       ? { format: 'phage-explorer-host-model', version: 1, source: request.source, medium: request.medium, cobra: decoded } : decoded);
+  } else if (request.kind === 'map-annotations' || request.kind === 'annotation-scenario') {
+    input = validateHostModelInput(request.input);
+    const annotations = validateHostAnnotationInput(request.annotations);
+    if (request.kind === 'map-annotations') {
+      const report = await mapHostAnnotations(input, annotations, progress);
+      return { input, network: parseCobraHostModel(input.cobra), options: resolveHostFluxOptions(), result: null, record: null, verified: false,
+        annotation: { input: annotations, report, options: resolveHostAnnotationOptions() } };
+    }
+    const experiment = await analyzeHostAnnotationScenario(input, annotations, request.options, progress);
+    return { input, network: parseCobraHostModel(input.cobra), options: experiment.flux.options,
+      result: experiment.flux, record: await createHostAnnotationRecord(input, annotations, experiment), verified: false,
+      annotation: { input: annotations, report: experiment.report, options: experiment.options } };
   } else if (request.kind === 'analyze') {
     input = validateHostModelInput(request.input);
     const result = analyzeHostMetabolism(input, request.options, progress);
@@ -123,6 +147,7 @@ export class HostMetabolismSession {
       this.publish({ accepted: value, notice: value.verified
         ? 'Verified host-model replay: fresh scenarios, flux ranges and complete evidence identity match.'
         : value.record ? 'Host-model scenarios computed. Inspect each solver status and the recorded assumptions.'
+          : value.annotation ? 'Annotation candidates loaded. Inspect unresolved evidence and explicitly choose any capacity hypothesis.'
           : request.kind === 'reference' || request.kind === 'reference-file'
             ? 'Published host model loaded. Original file bytes match the pinned SHA-256. Review source and medium, then run the model.'
             : 'Host model loaded. Review source and medium, then run the model.' });

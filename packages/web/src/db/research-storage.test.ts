@@ -213,6 +213,15 @@ describe('saved research format routing', () => {
       for (const [other] of methods) if (other !== kind) assert.throws(() => validateResearchSnapshotContent(other, saved), /match/);
     }
   });
+  it('routes annotation-derived host scenarios to the same verified host-model library', () => {
+    for (const id of ['sourced-host-flux', 'host-gene-knockout', 'host-annotation-flux']) {
+      const json = JSON.stringify({ format: 'phage-explorer-analysis', version: 1, method: { id, version: '1' } });
+      assert(validateResearchSnapshotContent('host-metabolism', json) > 0);
+      for (const other of ['rna', 'protein-structure', 'genomes'] as const) {
+        assert.throws(() => validateResearchSnapshotContent(other, json), /match/);
+      }
+    }
+  });
   it('routes every standalone and linked phylogeny method without dropping its lineage', () => {
     const routes = [
       ['phylogeny', 'aligned-dna-neighbor-joining'], ['phylogeny', 'explicit-outgroup-rooted-nj'],

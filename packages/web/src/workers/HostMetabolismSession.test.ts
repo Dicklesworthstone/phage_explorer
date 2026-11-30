@@ -5,6 +5,7 @@ import { type HostModelInput } from '../../../core/src/analysis/host-metabolism'
 import { ECOLI_CORE_REFERENCE } from '../../../core/src/analysis/host-metabolism-reference';
 import { executeHostMetabolismRequest, HostMetabolismSession, type HostMetabolismRequest, type HostMetabolismWorker, type HostMetabolismMessage } from './HostMetabolismSession';
 import { replaySavedResearch } from '../db/research-storage';
+import type { HostAnnotationInput } from '../../../core/src/analysis/host-annotation-mapping';
 
 // Two independent routes through a conserved pool. Maximum throughput is seven;
 // restricting the only outlet to two changes that maximum to two, not five or nine.
@@ -35,6 +36,23 @@ async function accept(f: ReturnType<typeof fixture>, request = load) {
 }
 
 describe('host-model worker requests', () => {
+  it('maps original annotations without solving, runs deliberate hypotheses, and restores complete evidence', async () => {
+    const host = structuredClone(input);
+    (host.cobra as { reactions: Array<Record<string, unknown>> }).reactions[1].annotation = { 'ec-code': '1.1.1.1' };
+    const annotations: HostAnnotationInput = { format: 'phage-explorer-host-annotations', version: 1, source: { reference: 'Synthetic annotation control', license: 'CC0' },
+      genbank: { name: 'private.gb', text: 'LOCUS       PRIVATE 9 bp DNA linear\nVERSION     PRIVATE.1\nFEATURES             Location/Qualifiers\n     CDS             1..9\n                     /locus_tag="cds1"\n                     /EC_number="1.1.1.1"\nORIGIN\n        1 atgaaataa\n//\n' } };
+    const mapped = await executeHostMetabolismRequest({ kind: 'map-annotations', input: host, annotations });
+    assert.equal(mapped.record, null); assert.equal(mapped.result, null); assert.equal(mapped.annotation!.report.rows[0].status, 'candidate');
+    const options = { choices: [{ mappingId: mapped.annotation!.report.rows[0].id, reactionId: 'out', lowerBound: 0, upperBound: 2, assumption: 'Hypothetical two-unit capacity' }] };
+    const result = await executeHostMetabolismRequest({ kind: 'annotation-scenario', input: host, annotations, options });
+    assert.equal(result.result!.baseline.objective, 7); assert.equal(result.result!.perturbed!.objective, 2);
+    const replay = await executeHostMetabolismRequest({ kind: 'import', content: serializeAnalysisRecord(result.record!) });
+    assert.equal(replay.record!.resultId, result.record!.resultId); assert.deepEqual(replay.annotation, result.annotation); assert.equal(replay.verified, true);
+    const f = fixture(), accepted = await accept(f, { kind: 'import', content: serializeAnalysisRecord(result.record!) });
+    const pending = f.session.run({ kind: 'map-annotations', input: host, annotations }); await flush();
+    f.session.cancel(); await pending; f.workers.at(-1)!.send({ kind: 'result', value: mapped });
+    assert.strictEqual(f.session.getSnapshot().accepted, accepted); f.session.deactivate();
+  });
   it('downloads only an explicitly selected pinned reference and verifies bytes before accepting it', async () => {
     const requests: Array<{ url: string; init: RequestInit }> = [], phases: string[] = [];
     await assert.rejects(executeHostMetabolismRequest({ kind: 'reference', id: ECOLI_CORE_REFERENCE.id }, phase => phases.push(phase), {

@@ -17,6 +17,52 @@ async function download(page: Page, action: () => Promise<void>): Promise<string
   for await (const chunk of stream) chunks.push(chunk); return Buffer.concat(chunks).toString('utf8');
 }
 
+test('GenBank candidates reach explicit host scenarios and source-preserving replay through real workers', async ({ page }) => {
+  const errors: string[] = [], privateRequests: string[] = [];
+  page.on('pageerror', error => errors.push(error.message));
+  page.on('request', request => { if ((request.url() + ' ' + (request.postData() ?? '')).includes('private-annotation-source')) privateRequests.push(request.url()); });
+  const cobra = structuredClone(COBRA);
+  Object.assign(cobra.reactions[1], { upper_bound: 2, annotation: { 'ec-code': '1.1.1.1' } });
+  cobra.reactions[2].upper_bound = 0; // Independent conservation: A = BIO, so baseline 2 -> explicit capacity 5.
+  const model = { format: 'phage-explorer-host-model', version: 1,
+    source: { kind: 'demo', name: 'Annotation algebra control', version: '1', organism: 'Synthetic', strain: 'None', accession: 'fixture',
+      reference: 'Conservation, not biological calibration', license: 'CC0', fluxUnits: 'arbitrary', objectiveUnits: 'arbitrary' },
+    medium: { name: 'Source bounds', reference: 'Explicit', bounds: [] }, cobra };
+  const genbank = 'LOCUS       PRIVATE 18 bp DNA linear\nVERSION     PRIVATE.1\nFEATURES             Location/Qualifiers\n     gene            1..9\n                     /locus_tag="cds1"\n     CDS             1..9\n                     /locus_tag="cds1"\n                     /EC_number="1.1.1.1"\n                     /note="<b>literal annotation</b>"\n     CDS             10..18\n                     /locus_tag="cds2"\n                     /EC_number="1.1.1.-"\nORIGIN\n        1 atgaaataaatgaaataa\n//\n';
+  await page.goto('/?workspace=host-metabolism');
+  const panel = page.getByRole('region', { name: 'Sourced host metabolism', exact: true });
+  await panel.getByLabel('Import host-model dataset or saved experiment JSON', { exact: true }).setInputFiles({ name: 'host.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(model)) });
+  const annotations = panel.getByRole('region', { name: 'GenBank reaction mapping', exact: true });
+  await annotations.getByLabel('Functional annotation GenBank file', { exact: true }).setInputFiles({ name: 'private.gb', mimeType: 'text/plain', buffer: Buffer.from(genbank) });
+  await annotations.getByLabel('Functional annotation source reference', { exact: true }).fill('private-annotation-source');
+  await annotations.getByLabel('Functional annotation license or permissions', { exact: true }).fill('CC0 fixture');
+  await annotations.getByRole('button', { name: 'Find exact annotation candidates', exact: true }).click();
+  await expect(annotations.getByTestId('host-annotation-coverage')).toContainText('1 of 2 distinct CDS');
+  await expect(panel.getByTestId('host-model-result')).toHaveCount(0);
+  await expect(annotations.getByRole('table', { name: 'GenBank reaction candidates' })).toContainText('Incomplete or unsupported EC values');
+  await expect(annotations.getByLabel('Supported CDS reaction candidate', { exact: true }).locator('option')).toHaveCount(1);
+  await annotations.getByLabel('Annotation scenario upper bound', { exact: true }).fill('5');
+  await annotations.getByLabel('Annotation capacity hypothesis', { exact: true }).fill('Hypothetical five-unit capacity, not inferred enzyme kinetics');
+  await annotations.getByRole('button', { name: 'Add annotation hypothesis', exact: true }).click();
+  await annotations.getByRole('button', { name: 'Run annotation-backed host scenario', exact: true }).click();
+  const result = panel.getByTestId('host-model-result'); await expect(result).toBeVisible();
+  const content = await download(page, () => panel.getByRole('button', { name: 'Export accepted host experiment', exact: true }).click());
+  const record = await parseAnalysisRecord(content), experiment = record.fields.experiment.value as { flux: { baseline: { objective: number }; perturbed: { objective: number } } };
+  expect(record.method.id).toBe('host-annotation-flux'); expect(experiment.flux.baseline.objective).toBe(2); expect(experiment.flux.perturbed.objective).toBe(5);
+  expect((record.inputs[1].data as { genbank: { text: string } }).genbank.text).toBe(genbank);
+  await annotations.getByLabel('Annotation scenario upper bound', { exact: true }).fill('9');
+  expect((await parseAnalysisRecord(await download(page, () => panel.getByRole('button', { name: 'Export accepted host experiment', exact: true }).click()))).resultId).toBe(record.resultId);
+  await page.reload();
+  await panel.getByLabel('Import host-model dataset or saved experiment JSON', { exact: true }).setInputFiles({ name: 'saved.json', mimeType: 'application/json', buffer: Buffer.from(content) });
+  await expect(panel.getByTestId('host-model-status')).toContainText('Verified host-model replay');
+  await expect(result).toHaveAttribute('data-result-id', record.resultId);
+  await expect(annotations.getByRole('table', { name: 'Draft annotation hypotheses' })).toContainText('five-unit capacity');
+  await annotations.getByLabel('Functional annotation GenBank file', { exact: true }).setInputFiles({ name: 'invalid.gb', mimeType: 'text/plain', buffer: Buffer.from('LOCUS malformed') });
+  await annotations.getByRole('button', { name: 'Find exact annotation candidates', exact: true }).click();
+  await expect(panel.getByRole('alert')).toBeVisible(); await expect(result).toHaveAttribute('data-result-id', record.resultId);
+  expect(errors).toEqual([]); expect(privateRequests).toEqual([]);
+});
+
 test('private COBRA models reach actual workers, simultaneous scenario ranges and verified replay', async ({ page }) => {
   test.setTimeout(180000);
   const errors: string[] = [], privateRequests: string[] = [], referenceRequests: string[] = [];

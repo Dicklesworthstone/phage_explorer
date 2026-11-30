@@ -5,6 +5,7 @@ import { HostMetabolismSession, type HostMetabolismRequest } from '../../workers
 import { AnalysisRecordDetails } from './primitives/OverlayProvenance';
 import { downloadString } from '../../utils/export';
 import { HostGeneKnockoutPanel } from './HostGeneKnockoutPanel';
+import { HostAnnotationPanel } from './HostAnnotationPanel';
 import { ECOLI_CORE_REFERENCE } from '../../../../core/src/analysis/host-metabolism-reference';
 import { SavedResearchPanel } from './SavedResearchPanel';
 import { replaySavedResearch } from '../../db/research-storage';
@@ -69,7 +70,7 @@ export function HostMetabolismPanel(): React.ReactElement {
     <h3>Sourced host-model scenarios</h3>
     <p>Load an explicit host model and medium, then compare simultaneous reaction-bound changes. No host, biomass objective or AMG capacity is guessed from the selected phage.
       Inputs stay local. Model flux is not measured growth, fitness or burst yield. Save an accepted experiment locally or export it before leaving this workspace.</p>
-    <SavedResearchPanel kind="host-metabolism" suggestedName={`${accepted?.input.source.name ?? 'Host model'} · ${accepted?.geneResult ? 'gene knockouts' : 'flux scenarios'}`}
+    <SavedResearchPanel kind="host-metabolism" suggestedName={`${accepted?.input.source.name ?? 'Host model'} · ${accepted?.annotation ? 'annotation scenario' : accepted?.geneResult ? 'gene knockouts' : 'flux scenarios'}`}
       capture={accepted?.record ? () => serializeAnalysisRecord(accepted.record!) : null}
       disabled={modelBusy} onActivityChange={setStorageBusy}
       restore={(content, signal) => replaySavedResearch(signal, { run: () => session.run({ kind: 'import', content }),
@@ -139,6 +140,8 @@ export function HostMetabolismPanel(): React.ReactElement {
       <p>{accepted.input.source.kind === 'demo' ? 'Synthetic model' : accepted.input.source.kind === 'reference' ? 'Published-reference provenance' : 'User-supplied source'}: {accepted.input.source.organism}, {accepted.input.source.strain}, {accepted.input.source.accession}.
         {' '}{accepted.input.source.reference}. License/permissions: {accepted.input.source.license}. Medium: {accepted.input.medium.name} — {accepted.input.medium.reference}.
         Flux units: {accepted.input.source.fluxUnits}; objective units: {accepted.input.source.objectiveUnits}.</p>
+      <HostAnnotationPanel accepted={accepted} session={session} busy={busy} />
+      {!accepted.annotation && <>
       <form onSubmit={event => {
         event.preventDefault();
         try {
@@ -180,10 +183,11 @@ export function HostMetabolismPanel(): React.ReactElement {
           <button type="submit">Run host-model scenarios</button>
         </fieldset>
       </form>
+      </>}
       <div><button type="button" disabled={busy} onClick={() => save(false)}>Export accepted host model</button>{' '}
         <button type="button" disabled={busy || !accepted.record} onClick={() => save(true)}>Export accepted host experiment</button></div>
     </>}
-    {accepted && <HostGeneKnockoutPanel accepted={accepted} session={session} busy={busy} />}
+    {accepted && !accepted.annotation && <HostGeneKnockoutPanel accepted={accepted} session={session} busy={busy} />}
     {result && accepted?.record && <section data-testid="host-model-result" data-result-id={accepted.record.resultId}>
       <h4>Conditional model results</h4>
       <p data-testid="host-model-objectives">Baseline: {result.baseline.status} / {number(result.baseline.objective)}. Scenario: {result.perturbed?.status ?? 'Not requested'} / {number(result.perturbed?.objective)}.

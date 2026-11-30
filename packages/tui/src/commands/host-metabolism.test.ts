@@ -7,6 +7,8 @@ import { join, resolve } from 'node:path';
 import { analyzeHostMetabolism, createHostFluxRecord, replayHostFluxRecord, type HostModelInput } from '../../../core/src/analysis/host-metabolism';
 import { createAnalysisRecord, parseAnalysisRecord, serializeAnalysisRecord } from '../../../core/src/analysis-result';
 import { executeHostMetabolismJob, hostExperimentFailures, parseHostMetabolismCommand, runHostMetabolismCommand, runHostMetabolismJob } from './host-metabolism';
+import { replayHostAnnotationRecord } from '../../../core/src/analysis/host-annotation-mapping';
+import { executeHostMetabolismRequest } from '../../../web/src/workers/HostMetabolismSession';
 
 const model = (): HostModelInput => ({
   format: 'phage-explorer-host-model', version: 1,
@@ -187,5 +189,72 @@ describe('native host-model worker and executable integration', () => {
     const childReplay = Bun.spawn([...command, 'host-metabolism', 'replay', '-'], { cwd: folder, stdin: new Blob([serializeAnalysisRecord(saved)]), stdout: 'pipe', stderr: 'pipe' });
     const [replayed, replayErrors, replayCode] = await Promise.all([new Response(childReplay.stdout).text(), new Response(childReplay.stderr).text(), childReplay.exited]);
     assert.equal(replayCode, 0, replayErrors); expect((await parseAnalysisRecord(replayed)).resultId).toBe(saved.resultId);
+  }, 30000);
+});
+
+describe('annotation-backed host scenarios across terminal and browser producers', () => {
+  const annotationSource = { reference: 'Synthetic private fixture', license: 'CC0' };
+  const genbank = { name: 'private.gb', text: 'LOCUS       PRIVATE 9 bp DNA linear\nVERSION     PRIVATE.1\nFEATURES             Location/Qualifiers\n     CDS             1..9\n                     /locus_tag="cds1"\n                     /EC_number="1.1.1.1"\n                     /note="Original input stays local"\nORIGIN\n        1 atgaaataa\n//\n' };
+  function host() {
+    const input = model();
+    (input.cobra as { reactions: Array<Record<string, unknown>> }).reactions[1].annotation = { 'ec-code': '1.1.1.1' };
+    return input;
+  }
+  it('requires complete explicit annotation operands and forbids overrides or ambiguous stdin', () => {
+    const base = ['map-annotations', 'model.json', '--genbank', 'x.gb', '--annotation-source', 'source.json'];
+    expect(parseHostMetabolismCommand(base)).toMatchObject({ operation: 'map-annotations', genbank: 'x.gb', annotationSource: 'source.json' });
+    for (const args of [base.slice(0, 4), [...base, '--params', 'p'], [...base, '--require-optimal'],
+      ['annotation-scenario', 'model', '--genbank', 'g', '--annotation-source', 's'],
+      ['map-annotations', '-', '--genbank', '-', '--annotation-source', 's'],
+      ['replay', 'saved', '--genbank', 'g', '--annotation-source', 's'], ['analyze', 'model', '--genbank', 'g', '--annotation-source', 's']]) {
+      expect(() => parseHostMetabolismCommand(args)).toThrow();
+    }
+  });
+  it('maps in a real worker, binds deliberate bounds, and matches browser and terminal replay identities', async () => {
+    const input = host(), common = { input: JSON.stringify(input), genbank, annotationSource: JSON.stringify(annotationSource) };
+    const mapped = JSON.parse((await runHostMetabolismJob({ operation: 'map-annotations', ...common })).content);
+    expect(mapped.rows[0].status).toBe('candidate'); expect(mapped.rows[0].candidates[0].reactionId).toBe('sink');
+    const parameters = { choices: [{ mappingId: mapped.rows[0].id, reactionId: 'sink', lowerBound: 0, upperBound: 8,
+      assumption: 'Eight-unit hypothetical capacity; not inferred from EC' }], variability: ['sink'], parsimonious: true };
+    const executed = await runHostMetabolismJob({ operation: 'annotation-scenario', ...common, parameters: JSON.stringify(parameters) });
+    const replay = await replayHostAnnotationRecord(executed.content);
+    expect(replay.result.flux.baseline.objective).toBe(4); expect(replay.result.flux.perturbed!.objective).toBe(8);
+    expect(hostExperimentFailures(replay.record)).toEqual([]);
+    const browser = await executeHostMetabolismRequest({ kind: 'annotation-scenario', input,
+      annotations: { format: 'phage-explorer-host-annotations', version: 1, genbank, source: annotationSource }, options: parameters });
+    expect(browser.record!.resultId).toBe(executed.resultId);
+    const reopened = await runHostMetabolismJob({ operation: 'replay', input: executed.content });
+    expect(reopened.verified).toBe(true); expect(reopened.resultId).toBe(executed.resultId);
+    const browserReplay = await executeHostMetabolismRequest({ kind: 'import', content: executed.content });
+    expect(browserReplay.annotation?.input.genbank).toEqual(genbank); expect(browserReplay.record!.resultId).toBe(executed.resultId);
+  });
+  it('preserves non-optimal annotation solver statuses and refuses forged or incomplete jobs', async () => {
+    const input = host(), common = { input: JSON.stringify(input), genbank, annotationSource: JSON.stringify(annotationSource) };
+    const mapped = JSON.parse((await executeHostMetabolismJob({ operation: 'map-annotations', ...common })).content);
+    const parameters = { choices: [{ mappingId: mapped.rows[0].id, reactionId: 'sink', lowerBound: 20, upperBound: 20, assumption: 'Deliberately exceeds supply.' }], parsimonious: true };
+    const executed = await executeHostMetabolismJob({ operation: 'annotation-scenario', ...common, parameters: JSON.stringify(parameters) });
+    expect(hostExperimentFailures(await parseAnalysisRecord(executed.content))).toEqual(['annotation scenario: infeasible']);
+    await expect(executeHostMetabolismJob({ operation: 'map-annotations', input: JSON.stringify(input) })).rejects.toThrow(/require original GenBank/);
+    await expect(executeHostMetabolismJob({ operation: 'annotation-scenario', ...common })).rejects.toThrow(/explicit capacity/);
+    await expect(executeHostMetabolismJob({ operation: 'replay', input: executed.content, genbank })).rejects.toThrow(/cannot override/);
+    await expect(executeHostMetabolismJob({ operation: 'analyze', ...common })).rejects.toThrow(/require a mapping/);
+  });
+  it('executes map, hypothesis and replay through the real CLI with private files and no catalog', async () => {
+    const folder = await mkdtemp(join(tmpdir(), 'host-annotation-cli-')), input = host();
+    const modelFile = join(folder, 'model.json'), geneFile = join(folder, genbank.name), sourceFile = join(folder, 'source.json'), settingsFile = join(folder, 'params.json');
+    await writeFile(modelFile, JSON.stringify(input), { flag: 'wx' }); await writeFile(geneFile, genbank.text, { flag: 'wx' });
+    await writeFile(sourceFile, JSON.stringify(annotationSource), { flag: 'wx' });
+    const command = process.env.PHAGE_HOST_TEST_BINARY ? [resolve(process.env.PHAGE_HOST_TEST_BINARY)] : [process.execPath, resolve(import.meta.dir, '../index.tsx')];
+    const invoke = async (args: string[], stdin?: string) => {
+      const child = Bun.spawn([...command, 'host-metabolism', ...args], { cwd: folder, stdin: stdin === undefined ? 'ignore' : new Blob([stdin]), stdout: 'pipe', stderr: 'pipe' });
+      const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+      assert.equal(code, 0, stderr); return stdout;
+    };
+    const operands = [modelFile, '--genbank', geneFile, '--annotation-source', sourceFile];
+    const mapped = JSON.parse(await invoke(['map-annotations', ...operands]));
+    await writeFile(settingsFile, JSON.stringify({ choices: [{ mappingId: mapped.rows[0].id, reactionId: 'sink', lowerBound: 0, upperBound: 8, assumption: 'Explicit CLI hypothesis' }] }), { flag: 'wx' });
+    const saved = await invoke(['annotation-scenario', ...operands, '--params', settingsFile, '--require-optimal']);
+    expect((await replayHostAnnotationRecord(saved)).result.flux.perturbed!.objective).toBe(8);
+    expect((await parseAnalysisRecord(await invoke(['replay', '-', '--require-optimal'], saved))).resultId).toBe((await parseAnalysisRecord(saved)).resultId);
   }, 30000);
 });

@@ -1,7 +1,7 @@
 /** Headless host-model workflows share the browser's numerical and replay contracts. */
 import { parseArgs, stripVTControlCharacters } from 'node:util';
 import { lstat, writeFile } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { basename, resolve } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { Worker } from 'node:worker_threads';
 import { analyzeHostMetabolism, createHostFluxRecord, replayHostFluxRecord, resolveHostFluxOptions,
@@ -9,6 +9,9 @@ import { analyzeHostMetabolism, createHostFluxRecord, replayHostFluxRecord, reso
 import { fetchHostMetabolismReference, getHostMetabolismReference } from '../../../core/src/analysis/host-metabolism-reference';
 import { serializeAnalysisRecord, parseAnalysisRecord, type AnalysisRecord } from '../../../core/src/analysis-result';
 import { analyzeHostGeneKnockouts, createHostGeneRecord, replayHostGeneRecord, HOST_KNOCKOUT_METHOD } from '../../../core/src/analysis/host-gene-knockout';
+import { analyzeHostAnnotationScenario, createHostAnnotationRecord, mapHostAnnotations, replayHostAnnotationRecord,
+  validateHostAnnotationInput, HOST_ANNOTATION_LIMITS, HOST_ANNOTATION_METHOD } from '../../../core/src/analysis/host-annotation-mapping';
+import type { GenomeInput } from '../../../core/src/genome-import';
 // Reuse the established bounded, fatal-UTF8, abortable local-file/stdin readers.
 import { readAbundanceFile as readLocalFile, readAbundanceStdin as readLocalStdin } from './abundance';
 
@@ -18,6 +21,8 @@ export const HOST_METABOLISM_HELP = `Host metabolism (explicit models and assump
   phage-explorer host-metabolism inspect INPUT [--source FILE --medium FILE] [--output NEW_FILE]
   phage-explorer host-metabolism analyze INPUT [--source FILE --medium FILE] [--params FILE] [--output NEW_FILE]
   phage-explorer host-metabolism knockout INPUT --params GENE_SETTINGS [--output NEW_FILE]
+  phage-explorer host-metabolism map-annotations INPUT --genbank FILE --annotation-source FILE [--output NEW_FILE]
+  phage-explorer host-metabolism annotation-scenario INPUT --genbank FILE --annotation-source FILE --params FILE [--output NEW_FILE]
   phage-explorer host-metabolism replay SAVED_ANALYSIS [--output NEW_FILE]
 
 reference explicitly downloads the checksum-pinned published BiGG model, with its
@@ -34,7 +39,14 @@ All changes apply simultaneously. No gene/host/capacity mapping is guessed.
 knockout settings: genes (1-32 exact model IDs), mode (joint or single), reference
 (source or explicit assumption), variability and objectiveLoss. Boolean AND/OR
 rules determine disabled reactions; no measured essentiality claim is made.
-Use --require-optimal with analyze/knockout/replay for exit 2 on non-optimal
+map-annotations imports original GenBank DNA and source JSON {reference,license}.
+Only complete CDS with one exact complete EC_number -> model annotation ec-code
+match are selectable; all raw qualifiers and unresolved cases are retained.
+annotation-scenario params: choices [{mappingId,reactionId,lowerBound,upperBound,
+assumption}], variability, objectiveLoss, parsimonious. Copy exact mappingId
+values from map-annotations; identities bind the model, medium and genome.
+Bounds are deliberate hypotheses, not capacities inferred from EC annotations.
+Use --require-optimal with analyze/knockout/annotation-scenario/replay for exit 2 on non-optimal
 scenarios, requested pFBA solutions or flux-range endpoints; the complete failure
 record is still written.
 Use --timeout-ms N (1..86400000) to cancel before publication with exit 124.
@@ -44,13 +56,15 @@ JSON goes to stdout unless --output names a NEW file; existing files are never
 replaced. Use '-' for at most one input stream. Progress/errors go to stderr.
 Ctrl-C cancels a worker before output publication. No catalog or TTY is needed.
 `;
-export type HostMetabolismOperation = 'reference' | 'inspect' | 'analyze' | 'replay' | 'knockout';
+export type HostMetabolismOperation = 'reference' | 'inspect' | 'analyze' | 'replay' | 'knockout' | 'map-annotations' | 'annotation-scenario';
 export interface HostMetabolismCommand {
   operation: HostMetabolismOperation; input: string; source?: string; medium?: string; parameters?: string; output?: string;
+  genbank?: string; annotationSource?: string;
   requireOptimal?: boolean; timeoutMs?: number;
 }
 export interface HostMetabolismJob {
   operation: HostMetabolismOperation; input: string; source?: string; medium?: string; parameters?: string;
+  genbank?: GenomeInput; annotationSource?: string;
 }
 export interface HostMetabolismJobResult { content: string; resultId: string | null; verified: boolean }
 export type HostMetabolismProgress = 'reading-inputs' | 'downloading-reference' | 'validating-inputs' | 'computing' | 'binding-result' | 'verifying-replay' | 'publishing';
@@ -61,25 +75,32 @@ const RECORD_LIMIT = 10 * 1024 * 1024, SETTINGS_LIMIT = 128 * 1024;
 export function parseHostMetabolismCommand(args: string[]): HostMetabolismCommand | null {
   const { values, positionals } = parseArgs({ args, strict: true, allowPositionals: true, options: {
     source: { type: 'string' }, medium: { type: 'string' }, params: { type: 'string' }, output: { type: 'string' },
+    genbank: { type: 'string' }, 'annotation-source': { type: 'string' },
     help: { type: 'boolean', short: 'h' }, 'require-optimal': { type: 'boolean' }, 'timeout-ms': { type: 'string' },
   } });
   if (values.help || args.length === 0) return null;
   const [operation, input] = positionals;
-  if (positionals.length !== 2 || !['reference', 'inspect', 'analyze', 'replay', 'knockout'].includes(operation)) {
-    throw new Error('Expected host-metabolism reference|inspect|analyze|knockout|replay INPUT. See --help.');
+  if (positionals.length !== 2 || !['reference', 'inspect', 'analyze', 'replay', 'knockout', 'map-annotations', 'annotation-scenario'].includes(operation)) {
+    throw new Error('Expected host-metabolism reference|inspect|analyze|knockout|map-annotations|annotation-scenario|replay INPUT. See --help.');
   }
-  if (![input, values.source, values.medium, values.params, values.output].every(value => value === undefined || value.trim().length > 0)) throw new Error('File paths must not be empty.');
+  if (![input, values.source, values.medium, values.params, values.output, values.genbank, values['annotation-source']].every(value => value === undefined || value.trim().length > 0)) throw new Error('File paths must not be empty.');
   if ((values.source === undefined) !== (values.medium === undefined)) throw new Error('Raw COBRA import requires both --source and --medium.');
-  if ((operation === 'reference' || operation === 'replay') && [values.source, values.medium, values.params].some(value => value !== undefined)) throw new Error('Reference/replay commands cannot override recorded inputs or settings.');
+  if ((operation === 'reference' || operation === 'replay') && [values.source, values.medium, values.params, values.genbank, values['annotation-source']].some(value => value !== undefined)) throw new Error('Reference/replay commands cannot override recorded inputs or settings.');
+  const annotationOperation = operation === 'map-annotations' || operation === 'annotation-scenario';
+  if (annotationOperation && (values.genbank === undefined || values['annotation-source'] === undefined)) throw new Error('Annotation mapping requires both --genbank and --annotation-source.');
+  if (!annotationOperation && (values.genbank !== undefined || values['annotation-source'] !== undefined)) throw new Error('Annotation inputs require map-annotations or annotation-scenario.');
+  if (operation === 'map-annotations' && values.params !== undefined) throw new Error('Mapping inspection does not accept scenario settings.');
+  if (operation === 'annotation-scenario' && values.params === undefined) throw new Error('annotation-scenario requires explicit --params capacity hypotheses.');
   if (operation === 'inspect' && values.params !== undefined) throw new Error('--params requires analyze or knockout.');
   if (operation === 'knockout' && values.params === undefined) throw new Error('knockout requires explicit --params gene settings.');
-  if (values['require-optimal'] && (operation === 'reference' || operation === 'inspect')) throw new Error('--require-optimal requires an analysis or replay.');
+  if (values['require-optimal'] && (operation === 'reference' || operation === 'inspect' || operation === 'map-annotations')) throw new Error('--require-optimal requires an analysis or replay.');
   const timeoutMs = values['timeout-ms'] === undefined ? undefined : Number(values['timeout-ms']);
   if (timeoutMs !== undefined && (!/^[0-9]+$/.test(values['timeout-ms']!) || !Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 86400000)) throw new Error('--timeout-ms must be an integer from 1 to 86400000.');
-  if ([input, values.source, values.medium, values.params].filter(value => value === '-').length > 1) throw new Error('Only one input may read from stdin (-).');
+  if ([input, values.source, values.medium, values.params, values.genbank, values['annotation-source']].filter(value => value === '-').length > 1) throw new Error('Only one input may read from stdin (-).');
   if (operation === 'reference') getHostMetabolismReference(input);
   return { operation: operation as HostMetabolismOperation, input, source: values.source, medium: values.medium,
     parameters: values.params, output: values.output === '-' ? undefined : values.output,
+    ...(values.genbank === undefined ? {} : { genbank: values.genbank, annotationSource: values['annotation-source'] }),
     ...(values['require-optimal'] ? { requireOptimal: true } : {}), ...(timeoutMs === undefined ? {} : { timeoutMs }) };
 }
 const abortError = () => new DOMException('Host-model operation cancelled.', 'AbortError');
@@ -92,9 +113,9 @@ function parseJson(content: unknown, limit: number, label: string): unknown {
 /** All local operations are offline; only the explicit reference operation downloads data. */
 export async function executeHostMetabolismJob(job: HostMetabolismJob,
   progress: (phase: HostMetabolismProgress) => void = () => {}): Promise<HostMetabolismJobResult> {
-  if (!job || !['reference', 'inspect', 'analyze', 'replay', 'knockout'].includes(job.operation) || typeof job.input !== 'string') throw new Error('Unsupported host-model job.');
+  if (!job || !['reference', 'inspect', 'analyze', 'replay', 'knockout', 'map-annotations', 'annotation-scenario'].includes(job.operation) || typeof job.input !== 'string') throw new Error('Unsupported host-model job.');
   if (job.operation === 'reference' || job.operation === 'replay') {
-    if ([job.source, job.medium, job.parameters].some(value => value !== undefined)) throw new Error('Reference/replay cannot override inputs or settings.');
+    if ([job.source, job.medium, job.parameters, job.genbank, job.annotationSource].some(value => value !== undefined)) throw new Error('Reference/replay cannot override inputs or settings.');
     if (job.operation === 'reference') {
       getHostMetabolismReference(job.input); progress('downloading-reference');
       const input = await fetchHostMetabolismReference(job.input);
@@ -104,9 +125,11 @@ export async function executeHostMetabolismJob(job: HostMetabolismJob,
     progress('verifying-replay');
     const content = job.input.replace(/^\uFEFF/, '');
     const saved = await parseAnalysisRecord(content);
-    const replay = saved.method.id === HOST_KNOCKOUT_METHOD.id ? await replayHostGeneRecord(content) : await replayHostFluxRecord(content);
+    const replay = saved.method.id === HOST_ANNOTATION_METHOD.id ? await replayHostAnnotationRecord(content)
+      : saved.method.id === HOST_KNOCKOUT_METHOD.id ? await replayHostGeneRecord(content) : await replayHostFluxRecord(content);
     return { content: serializeAnalysisRecord(replay.record), resultId: replay.record.resultId, verified: true };
   }
+  if (job.operation !== 'map-annotations' && job.operation !== 'annotation-scenario' && (job.genbank !== undefined || job.annotationSource !== undefined)) throw new Error('Annotation inputs require a mapping operation.');
   if ((job.source === undefined) !== (job.medium === undefined)) throw new Error('Raw COBRA import requires source and medium.');
   progress('validating-inputs');
   const decoded = parseJson(job.input, HOST_FLUX_LIMITS.bytes, 'Host model');
@@ -114,6 +137,20 @@ export async function executeHostMetabolismJob(job: HostMetabolismJob,
     format: 'phage-explorer-host-model', version: 1, cobra: decoded,
     source: parseJson(job.source, SETTINGS_LIMIT, 'Source metadata'), medium: parseJson(job.medium, SETTINGS_LIMIT, 'Medium metadata'),
   });
+  if (job.operation === 'map-annotations' || job.operation === 'annotation-scenario') {
+    if (job.genbank === undefined || job.annotationSource === undefined) throw new Error('Annotation operations require original GenBank and explicit source metadata.');
+    const annotations = validateHostAnnotationInput({ format: 'phage-explorer-host-annotations', version: 1, genbank: job.genbank,
+      source: parseJson(job.annotationSource, SETTINGS_LIMIT, 'Annotation source') });
+    progress('computing');
+    if (job.operation === 'map-annotations') {
+      if (job.parameters !== undefined) throw new Error('Mapping inspection does not accept scenario settings.');
+      return { content: JSON.stringify(await mapHostAnnotations(input, annotations), null, 2), resultId: null, verified: false };
+    }
+    if (job.parameters === undefined) throw new Error('Annotation scenarios require explicit capacity hypotheses.');
+    const result = await analyzeHostAnnotationScenario(input, annotations, parseJson(job.parameters, SETTINGS_LIMIT, 'Annotation settings'));
+    progress('binding-result'); const record = await createHostAnnotationRecord(input, annotations, result);
+    return { content: serializeAnalysisRecord(record), resultId: record.resultId, verified: false };
+  }
   if (job.operation === 'inspect') {
     if (job.parameters !== undefined) throw new Error('Inspection does not accept analysis settings.');
     return { content: JSON.stringify(input, null, 2), resultId: null, verified: false };
@@ -196,7 +233,12 @@ export function hostExperimentFailures(record: AnalysisRecord): string[] {
       }
     }
   };
-  if (record.method.id === HOST_KNOCKOUT_METHOD.id) {
+  if (record.method.id === HOST_ANNOTATION_METHOD.id) {
+    const experiment = record.fields.experiment?.value;
+    if (!object(experiment) || !object(experiment.flux)) throw new Error('Malformed annotation scenario experiment.');
+    scenario(experiment.flux.baseline, 'baseline');
+    if (experiment.flux.perturbed !== null) scenario(experiment.flux.perturbed, 'annotation scenario');
+  } else if (record.method.id === HOST_KNOCKOUT_METHOD.id) {
     const experiment = record.fields.experiment?.value;
     if (!object(experiment) || !Array.isArray(experiment.runs)) throw new Error('Malformed knockout experiment.');
     scenario(experiment.baseline, 'baseline');
@@ -241,8 +283,10 @@ export async function runHostMetabolismCommand(args: string[], io: HostMetabolis
     const source = command.source === undefined ? undefined : await read(command.source, SETTINGS_LIMIT);
     const medium = command.medium === undefined ? undefined : await read(command.medium, SETTINGS_LIMIT);
     const parameters = command.parameters === undefined ? undefined : await read(command.parameters, SETTINGS_LIMIT);
+    const genbank = command.genbank === undefined ? undefined : { name: command.genbank === '-' ? 'stdin.gb' : basename(command.genbank), text: await read(command.genbank, HOST_ANNOTATION_LIMITS.bytes) };
+    const annotationSource = command.annotationSource === undefined ? undefined : await read(command.annotationSource, SETTINGS_LIMIT);
     checkAbort(io.signal);
-    const result = await (io.execute ?? runHostMetabolismJob)({ operation: command.operation, input, source, medium, parameters }, io.signal, progress);
+    const result = await (io.execute ?? runHostMetabolismJob)({ operation: command.operation, input, source, medium, parameters, genbank, annotationSource }, io.signal, progress);
     checkAbort(io.signal);
     const failures = command.requireOptimal ? hostExperimentFailures(await parseAnalysisRecord(result.content)) : [];
     if (failures.length) await report(`Non-optimal solver results (exit 2): ${failures.join('; ')}`);
