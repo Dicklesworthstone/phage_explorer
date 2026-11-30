@@ -367,13 +367,16 @@ test('saved RNA experiments reopen with their own source and reject forged or ca
     expect(downloadedPath).not.toBeNull();
     expect(await readFile(downloadedPath!, 'utf8')).toBe(text);
 
-    const fields = structuredClone(record.fields);
+    const forgedBase = (await executeRNAStructureRequest({ ...request,
+      source: { ...request.source, name: 'Rejected replacement source' } })).record;
+    const fields = structuredClone(forgedBase.fields);
     (fields.analysis.value as { windows: Array<{ structure: string }> }).windows[0].structure = '.........';
-    const forged = await createAnalysisRecord({ method: record.method, inputs: record.inputs, parameters: record.parameters,
-      seed: record.seed, references: record.references, fields });
+    const forged = await createAnalysisRecord({ ...forgedBase, fields });
     await file.setInputFiles({ name: 'forged-rna.json', mimeType: 'application/json', buffer: Buffer.from(serializeAnalysisRecord(forged)) });
     await expect(replay.getByRole('alert')).toContainText('differ from the saved');
-    await expect(saved).toHaveCount(0);
+    await expect(saved).toHaveAttribute('data-result-id', record.resultId);
+    await expect(saved).toContainText('Saved local stem α');
+    await expect(saved).not.toContainText('Rejected replacement source');
 
     // Delay only file delivery. The importer and numerical worker remain real.
     await page.evaluate(() => {
@@ -391,7 +394,8 @@ test('saved RNA experiments reopen with their own source and reject forged or ca
     await expect.poll(() => page.evaluate(() => window.rnaReplayFileGate?.pending)).toBe(true);
     await replay.getByRole('button', { name: 'Cancel RNA replay', exact: true }).click();
     await expect(file).toBeEnabled();
-    await expect(saved).toHaveCount(0);
+    await expect(saved).toHaveAttribute('data-result-id', record.resultId);
+    await expect(saved).toContainText('Saved local stem α');
     const replacement = (await executeRNAStructureRequest({ ...request, sequence: 'AAAAAAAAA',
       source: { ...request.source, name: 'Replacement saved interval' } })).record;
     await file.setInputFiles({ name: 'replacement-rna.json', mimeType: 'application/json', buffer: Buffer.from(serializeAnalysisRecord(replacement)) });

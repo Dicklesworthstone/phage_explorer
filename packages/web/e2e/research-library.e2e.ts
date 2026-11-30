@@ -5,7 +5,10 @@ import { test, expect, type Page, type Locator } from '@playwright/test';
 import { createHash, randomUUID } from 'node:crypto';
 import type { ResearchSnapshot } from '../src/db/research-storage';
 import { expectExplorerIdentity, setupTestHarness } from './e2e-harness';
-import { createAnalysisRecord, serializeAnalysisRecord } from '../../core/src/analysis-result';
+import { createAnalysisRecord, serializeAnalysisRecord, type AnalysisRecord } from '../../core/src/analysis-result';
+import { executeRNAStructureRequest } from '../../core/src/analysis/rna-structure-experiment';
+import { createSpacerRecord, searchSpacerReferences, type SpacerGenome, type SpacerLibrary } from '../../core/src/analysis/spacer-reference';
+import { createMosaicExperiment, type MosaicSequenceInput } from '../../core/src/analysis/recombination-radar';
 import { buildAlignmentPangenome, createAlignmentPangenomeRecord, type PangenomeInput } from '../../core/src/analysis/alignment-pangenome';
 import { createPangenomePhylogenyExperiment } from '../../core/src/analysis/aligned-phylogeny';
 import { createRootedAncestralExperiment, rootAlignedPhylogenyExperiment } from '../../core/src/analysis/phylogeny-rooting';
@@ -363,4 +366,126 @@ test('portable research collection transfers private sources and verified result
     expect(await readBack()).toBe(exported);
     expect(leaked).toBe(false); expect(pageErrors).toEqual([]); expect(receiverErrors).toEqual([]);
   } finally { await receiverContext.close(); await finalize(); }
+});
+
+async function privateSequenceExperiment(kind: 'rna' | 'spacer' | 'mosaic', name: string): Promise<AnalysisRecord> {
+  if (kind === 'rna') return (await executeRNAStructureRequest({ sequence: 'GGGTTTCCC',
+    source: { name, accession: 'PRIVATE_RNA', source: 'local', coordinateSystem: 'genome-forward',
+      sourceLength: 500, start: 40, end: 49, strand: '-', gene: null },
+    options: { windowSize: 9, stepSize: 9, includeSynonymousStress: false, minLoopSize: 3, allowWobble: false },
+  })).record;
+  if (kind === 'spacer') {
+    const guide = 'ACGATTCGGTACCTAGTGCA';
+    const genome: SpacerGenome = { name, accession: 'PRIVATE_SPACER', source: 'local', topology: 'linear', sequence: 'TTTT' + guide + 'AGG' };
+    const library: SpacerLibrary = { format: 'phage-explorer-spacer-library', version: 1, name: name + ' references',
+      source: { kind: 'demo', reference: 'Hand-constructed synthetic coordinate fixture', version: '2', license: 'CC0', scope: 'One artificial strain' },
+      hosts: [{ id: 'host', name: 'Test host', strain: 'one', accession: 'synthetic:host' }],
+      spacers: [{ id: 'guide', hostId: 'host', arrayAccession: 'synthetic:array', sequence: guide, system: null,
+        target: 'DNA', orientation: 'guide-equivalent', pam: null, seed: null }] };
+    return createSpacerRecord(genome, library, searchSpacerReferences(genome, library, { hostId: 'host', maxMismatches: 0 }));
+  }
+  const source = (id: string, sequence: string, start: number): MosaicSequenceInput => ({ id, label: id, accession: null,
+    sequence, source: 'local', sourceDescription: name, sourceReference: null, sourceLicense: null,
+    sourceStart: start, sourceLength: start + sequence.length + 40 });
+  return (await createMosaicExperiment({ format: 'phage-explorer-mosaic-dataset', version: 1, name,
+    query: { ...source('query', 'A'.repeat(600) + 'C'.repeat(600), 100), label: name },
+    references: [source('a', 'A'.repeat(600), 20), source('c', 'C'.repeat(600), 30)], excludedReferences: [],
+  }, { k: 5, window: 400, step: 200, minSimilarity: .1 })).record;
+}
+
+test.describe('saved private sequence experiments', () => {
+  test.use({ serviceWorkers: 'block' });
+  for (const kind of ['rna', 'spacer', 'mosaic'] as const) {
+    test('saved ' + kind + ' retains its original source through reload, failed replay and cancellation', async ({ page }, info) => {
+      test.setTimeout(180000);
+      const { pageErrors, finalize } = setupTestHarness(page, info);
+      const marker = 'private-saved-' + kind + '-source-f53a', record = await privateSequenceExperiment(kind, marker);
+      const content = serializeAnalysisRecord(record);
+      const title = kind === 'rna' ? 'RNA interval experiments' : kind === 'spacer' ? 'spacer evidence experiments' : 'mosaic reference experiments';
+      let leaked = false, release: (() => void) | undefined;
+      page.on('request', request => { if (request.url().includes(marker) || request.postData()?.includes(marker)) leaked = true; });
+      const openWorkspace = async () => {
+        await page.keyboard.press(kind === 'rna' ? 'Alt+r' : kind === 'spacer' ? 'Alt+c' : 'Alt+m');
+        const panel = page.getByTestId('overlay-' + (kind === 'rna' ? 'rnaStructure' : kind === 'spacer' ? 'crispr' : 'mosaicRadar'));
+        await expect(panel).toBeVisible();
+        if (kind === 'rna') await panel.getByText('Reopen an exported RNA experiment', { exact: true }).click();
+        return panel;
+      };
+      const evidence = (panel: Locator) => kind === 'rna'
+        ? panel.getByRole('region', { name: 'Verified saved RNA result', exact: true }) : panel.getByTestId(kind === 'spacer' ? 'spacer-result' : 'mosaic-result');
+      const workerUrl = kind === 'rna' ? /rna-structure\.worker[^/]*\.(?:js|ts)/
+        : kind === 'spacer' ? /spacer-reference\.worker[^/]*\.(?:js|ts)/ : /mosaic\.worker[^/]*\.(?:js|ts)/;
+      try {
+        await page.goto('/?phage=lambda&model=0'); await expectExplorerIdentity(page, info);
+        const welcome = page.getByRole('dialog', { name: 'Welcome to Phage Explorer' });
+        if (await welcome.isVisible()) await welcome.getByRole('button', { name: 'Skip', exact: true }).click();
+        const explorer = await page.getByTestId('phage-list-item-selected').textContent();
+        let panel = await openWorkspace();
+        await panel.getByLabel(kind === 'rna' ? 'RNA analysis JSON (up to 10 MiB)' : kind === 'spacer'
+          ? 'Open standalone spacer evidence JSON' : 'Replay mosaic analysis', { exact: true })
+          .setInputFiles({ name: 'private-sequence-experiment.json', mimeType: 'application/json', buffer: Buffer.from(content) });
+        await expect(evidence(panel)).toHaveAttribute('data-result-id', record.resultId);
+        if (kind === 'rna') {
+          await expect(panel.getByLabel('RNA snapshot source', { exact: true })).toHaveValue('replayed');
+          await expect(evidence(panel)).toContainText('41–49 of 500 bases, strand -');
+        }
+        if (kind === 'spacer') {
+          await expect(evidence(panel)).toHaveAttribute('data-result-origin', 'standalone');
+          await expect(panel.getByRole('button', { name: 'Inspect locus', exact: true })).toHaveCount(0);
+        }
+        let saved = await library(panel, title); await save(saved, kind + ' original experiment');
+        const originalId = await saved.getByLabel('Saved snapshot').inputValue();
+        expect(await download(page, () => saved.getByRole('button', { name: 'Export saved JSON', exact: true }).click())).toBe(content);
+
+        await page.reload(); await expectExplorerIdentity(page, info); panel = await openWorkspace();
+        await expect(panel.locator('[data-result-id="' + record.resultId + '"]')).toHaveCount(0);
+        saved = await library(panel, title); await openFirst(saved);
+        await expect(saved.getByRole('status')).toContainText('recomputed and verified');
+        await expect(evidence(panel)).toHaveAttribute('data-result-id', record.resultId);
+        await expect(evidence(panel)).toContainText(marker);
+        expect(await page.getByTestId('phage-list-item-selected').textContent()).toBe(explorer);
+        if (kind === 'mosaic') {
+          await expect(panel.getByLabel('Mosaic window size', { exact: true })).toHaveValue('400');
+          await expect(panel.getByLabel('Mosaic minimum similarity', { exact: true })).toHaveValue('0.1');
+        }
+
+        // A valid storage manifest cannot certify invented scientific results.
+        const fields = structuredClone(record.fields); fields[Object.keys(fields)[0]].value = { fabricated: true };
+        const forgedText = serializeAnalysisRecord(await createAnalysisRecord({ ...record, fields }));
+        const forged: ResearchSnapshot = { id: randomUUID(), version: 1, kind, name: 'Rehashed invalid experiment',
+          createdAt: Date.now(), bytes: Buffer.byteLength(forgedText),
+          sha256: createHash('sha256').update(kind + '\n' + forgedText).digest('hex'), content: forgedText };
+        const transfer = await collectionPanel(saved);
+        await reviewCollection(transfer, collectionFile([forged]));
+        await transfer.getByRole('button', { name: 'Import reviewed collection', exact: true }).click();
+        await expect(saved.getByRole('status')).toContainText('Imported 1 snapshots');
+        await saved.getByLabel('Saved snapshot').selectOption(forged.id);
+        await saved.getByRole('button', { name: 'Open saved snapshot', exact: true }).click();
+        await expect(saved.getByRole('alert')).toBeVisible();
+        await expect(saved.getByRole('status')).toContainText('Existing saved snapshots were not replaced');
+        await expect(evidence(panel)).toHaveAttribute('data-result-id', record.resultId);
+        await expect(evidence(panel)).toContainText(marker);
+        expect(await download(page, () => saved.getByRole('button', { name: 'Export saved JSON', exact: true }).click())).toBe(forgedText);
+        await saved.getByLabel('Saved snapshot').selectOption(originalId);
+        expect(await download(page, () => saved.getByRole('button', { name: 'Export saved JSON', exact: true }).click())).toBe(content);
+
+        let requested = false;
+        const gate = new Promise<void>(resolve => { release = resolve; });
+        await page.route(workerUrl, async route => { requested = true; await gate; await route.continue().catch(() => {}); });
+        await saved.getByRole('button', { name: 'Open saved snapshot', exact: true }).click();
+        await expect.poll(() => requested).toBe(true);
+        await saved.getByRole('button', { name: 'Cancel local operation', exact: true }).click();
+        release?.(); await page.unroute(workerUrl);
+        await expect(saved.getByRole('button', { name: 'Export saved JSON', exact: true })).toBeEnabled();
+        await expect(evidence(panel)).toHaveAttribute('data-result-id', record.resultId);
+        await expect(evidence(panel)).toContainText(marker);
+        expect(await download(page, () => saved.getByRole('button', { name: 'Export saved JSON', exact: true }).click())).toBe(content);
+        await saved.getByRole('button', { name: 'Open saved snapshot', exact: true }).click();
+        await expect(saved.getByRole('status')).toContainText('recomputed and verified');
+        await expect(evidence(panel)).toHaveAttribute('data-result-id', record.resultId);
+        await expect(saved.getByLabel('Saved snapshot').locator('option')).toHaveCount(3);
+        expect(leaked).toBe(false); expect(pageErrors).toEqual([]);
+      } finally { release?.(); await page.unroute(workerUrl); await finalize(); }
+    });
+  }
 });

@@ -32,6 +32,9 @@ export const RESEARCH_SNAPSHOT_TYPES = {
   inactivation: { title: 'measured inactivation experiments', format: 'phage-explorer-analysis', methods: ['plaque-count-inactivation'] },
   'host-metabolism': { title: 'host-model experiments', format: 'phage-explorer-analysis', methods: ['sourced-host-flux', 'host-gene-knockout'] },
   attachment: { title: 'attachment experiments', format: 'phage-explorer-analysis', methods: ['attachment-reconstruction', 'prophage-excision-reconstruction'] },
+  rna: { title: 'RNA interval experiments', format: 'phage-explorer-analysis', methods: ['rna-maximum-pairing'] },
+  spacer: { title: 'spacer evidence experiments', format: 'phage-explorer-analysis', methods: ['sourced-spacer-dna-search'] },
+  mosaic: { title: 'mosaic reference experiments', format: 'phage-explorer-analysis', methods: ['canonical-kmer-mosaic'] },
 } as const;
 export type ResearchSnapshotKind = keyof typeof RESEARCH_SNAPSHOT_TYPES;
 export interface ResearchSnapshotInfo {

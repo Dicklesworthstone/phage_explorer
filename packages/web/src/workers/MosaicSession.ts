@@ -174,7 +174,9 @@ export class MosaicSession {
     const current = () => this.active && this.scope === scope && this.operation === owner && !owner.signal.aborted;
     try {
       const captured = typeof input === 'function' ? input : structuredClone(input);
-      this.publish({ accepted: null, verified: false, busy: true, error: null, phase: 'Reading exact mosaic inputs' });
+      // Keep the last accepted dataset, parameters and evidence paired until a
+      // replacement succeeds. setScope still clears evidence for a different owner.
+      this.publish({ busy: true, error: null, phase: 'Reading exact mosaic inputs' });
       if (!current()) return false;
       const pending = typeof captured === 'function' ? captured(owner.signal).then(value => structuredClone(value)) : Promise.resolve(captured);
       const request = await abortable(pending, owner.signal);

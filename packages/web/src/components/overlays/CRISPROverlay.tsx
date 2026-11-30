@@ -13,6 +13,8 @@ import { SpacerReferenceSession, readSpacerGenome, type SpacerRequest } from '..
 import { downloadString } from '../../utils/export';
 import { readLocalTextFile } from '../../utils/fileSystem';
 import { AnalysisRecordDetails } from './primitives/OverlayProvenance';
+import { SavedResearchPanel } from './SavedResearchPanel';
+import { replaySavedResearch } from '../../db/research-storage';
 
 interface CRISPROverlayProps { repository: PhageRepository | null; phage: PhageFull | null }
 const TEMPLATE:SpacerLibrary={format:'phage-explorer-spacer-library',version:1,name:'Synthetic format example — replace with sourced records',
@@ -33,6 +35,8 @@ export function CRISPROverlay({repository,phage}:CRISPROverlayProps):React.React
   const session=useMemo(()=>new SpacerReferenceSession(()=>new Worker(new URL('../../workers/spacer-reference.worker.ts',import.meta.url),{type:'module'})),[]);
   const snapshot=useSyncExternalStore(session.subscribe,session.getSnapshot,session.getSnapshot);
   const {library,busy,phase,error,notice}=snapshot;
+  const [storageBusy,setStorageBusy]=useState(false);
+  const storageBusyRef=useRef(false);
   const accepted=snapshot.acceptedScope===scope?snapshot.accepted:null,result=accepted?.result;
   const standalone=!!accepted&&snapshot.acceptedOrigin==='standalone';
   const canInspect=!!accepted&&snapshot.acceptedOrigin==='selected-genome'&&!!repository&&!!phage;
@@ -52,7 +56,7 @@ export function CRISPROverlay({repository,phage}:CRISPROverlayProps):React.React
   useEffect(()=>{if(!isOpen('crispr')){session.cancel();cancelShortlist();}},[isOpen,session]);
   useEffect(()=>{setHostId('');setMismatches('0');setPage(0);},[library]);
   useEffect(()=>{if(accepted?.result){setHostId(accepted.result.options.hostId??'');setMismatches(String(accepted.result.options.maxMismatches));setTopology(accepted.genome!.topology);setPage(0);}},[accepted]);
-  const run=(input:SpacerRequest|((signal:AbortSignal)=>Promise<SpacerRequest>))=>{setExportError(null);void session.run(scope,input);};
+  const run=(input:SpacerRequest|((signal:AbortSignal)=>Promise<SpacerRequest>))=>{if(storageBusyRef.current)return;setExportError(null);void session.run(scope,input);};
   const currentGenome=(signal:AbortSignal,submittedTopology=topology)=>{
     if(!repository||!phage)return Promise.reject(new Error('Select a genome with an available repository first.'));
     return readSpacerGenome(repository,phage,submittedTopology,signal);
@@ -96,13 +100,22 @@ export function CRISPROverlay({repository,phage}:CRISPROverlayProps):React.React
     finally{if(shortlistOwner.current===owner){shortlistOwner.current=null;setShortlistBusy(false);}}
   };
   if(!isOpen('crispr'))return null;
-  const waiting=busy||shortlistBusy,hosts=new Map(library?.hosts.map(host=>[host.id,host])),records=new Map(library?.spacers.map(spacer=>[spacer.id,spacer]));
+  const waiting=busy||shortlistBusy||storageBusy,hosts=new Map(library?.hosts.map(host=>[host.id,host])),records=new Map(library?.spacers.map(spacer=>[spacer.id,spacer]));
   const changed=result&&(result.options.hostId!==(hostId||null)||result.options.maxMismatches!==Number(mismatches)||accepted?.genome?.topology!==topology);
   const totalPages=Math.max(1,Math.ceil((result?.hits.length??0)/50)),currentPage=Math.min(page,totalPages-1);
   return <Overlay id="crispr" title="CRISPR SPACER EVIDENCE" hotkey="Alt+C" size="xl" provenanceBadge={<span data-testid="spacer-source">{!library?'No reference library':library.source.kind==='demo'?'Synthetic reference example':`${library.source.kind} spacer reference`}</span>}>
     <section aria-label="Sourced CRISPR spacer comparison" style={{display:'grid',gap:'1rem',color:theme.colors.text,overflowWrap:'anywhere'}}>
-      <p>Compare the selected genome to your own sourced host spacer library, or reopen a standalone saved experiment using its embedded genome and references. Files stay in this browser session. No hit does not imply susceptibility,
-        and sequence matches do not establish immunity. Export references and evidence before closing. Changing genomes retains the library but clears obsolete results.</p>
+      <p>Compare the selected genome to your own sourced host spacer library, or reopen a standalone saved experiment using its embedded genome and references. Files stay on this device. No hit does not imply susceptibility,
+        and sequence matches do not establish immunity. Save an accepted experiment locally or export references and evidence before closing. Changing genomes retains the library but clears obsolete results.</p>
+      <SavedResearchPanel kind="spacer" suggestedName={`${accepted?.genome?.name??'Spacer comparison'} · spacer evidence`}
+        capture={accepted?.record?()=>serializeAnalysisRecord(accepted.record!):null}
+        disabled={busy||shortlistBusy} onActivityChange={active=>{storageBusyRef.current=active;setStorageBusy(active);}}
+        restore={(content,signal)=>{
+          setExportError(null);
+          return replaySavedResearch(signal,{run:()=>session.run(scope,{kind:'replay-standalone',content}),
+            cancel:session.cancel,error:()=>session.getSnapshot().error});
+        }}/>
+      <p>Opening a local snapshot uses its embedded genome and reference library. The accepted source remains a standalone experiment with no selected-genome locus navigation.</p>
       <label htmlFor={`${id}-library`}>Import spacer reference library JSON</label>
       <input id={`${id}-library`} type="file" accept=".json,application/json" disabled={waiting} onChange={event=>{const file=event.currentTarget.files?.[0];event.currentTarget.value='';if(file)loadLibrary(file);}}/>
       <details><summary>Reference format, orientation and scope</summary>
@@ -115,7 +128,7 @@ export function CRISPROverlay({repository,phage}:CRISPROverlayProps):React.React
       </details>
       <p role="status" data-testid="spacer-status">{busy?phase:notice??'No spacer library loaded. Nothing has been searched.'}</p>
       {(error||exportError)&&<p role="alert">{error??exportError}</p>}
-      <button type="button" disabled={!waiting} onClick={()=>{session.cancel();cancelShortlist();}}>Cancel spacer work</button>
+      <button type="button" disabled={!busy&&!shortlistBusy} onClick={()=>{session.cancel();cancelShortlist();}}>Cancel spacer work</button>
       {(!repository||!phage)&&<p>Open standalone saved evidence without a selected genome. A new comparison or selection-matched restore requires a genome and repository.</p>}
       {library&&<><h3>{library.name}</h3><p>{library.source.reference} · version {library.source.version} · {library.source.license}. Scope: {library.source.scope}.
         {' '}{library.hosts.length} host definitions and {library.spacers.length} reference records.</p></>}

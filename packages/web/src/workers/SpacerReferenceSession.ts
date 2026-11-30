@@ -73,24 +73,37 @@ export class SpacerReferenceSession {
     const old=this.operation;this.operation=null;old?.abort();
     this.publish({busy:false,phase:'',...(old?{notice:'Spacer work cancelled; previous accepted evidence was preserved.'}:{})});
   };
-  run=async(scope:object,input:SpacerRequest|((signal:AbortSignal)=>Promise<SpacerRequest>)):Promise<void>=>{
-    if(!this.active||scope!==this.scope)return;
+  run=async(scope:object,input:SpacerRequest|((signal:AbortSignal)=>Promise<SpacerRequest>)):Promise<boolean>=>{
+    if(!this.active||scope!==this.scope)return false;
     this.cancel();const owner=new AbortController();this.operation=owner;
     const current=()=>this.active&&this.scope===scope&&this.operation===owner&&!owner.signal.aborted;
     try{
       // Capture direct input before notifying subscribers or awaiting anything.
       const captured=typeof input==='function'?input:structuredClone(input);
-      this.publish({busy:true,phase:'Reading local inputs',error:null,notice:null});if(!current())return;
+      this.publish({busy:true,phase:'Reading local inputs',error:null,notice:null});if(!current())return false;
       const request=await abortable(typeof captured==='function'?captured(owner.signal).then(value=>structuredClone(value)):Promise.resolve(captured),owner.signal);
-      if(!current())return;
+      if(!current())return false;
       const value=await new Promise<SpacerWorkResult>((resolve,reject)=>{
         const worker=this.factory();let done=false;
-        const finish=(result?:SpacerWorkResult,error?:Error)=>{if(done)return;done=true;owner.signal.removeEventListener('abort',cancel);worker.terminate();if(error)reject(error);else resolve(result!);};
+        const finish=(result?:SpacerWorkResult,error?:Error)=>{
+          if(done)return;done=true;owner.signal.removeEventListener('abort',cancel);
+          worker.onmessage=null;worker.onerror=null;worker.onmessageerror=null;
+          try{worker.terminate();}catch{/* Ownership still ends when termination fails. */}
+          if(error)reject(error);else resolve(result!);
+        };
         const cancel=()=>finish(undefined,abortError());owner.signal.addEventListener('abort',cancel,{once:true});
         worker.onmessage=event=>{
           if(done||!current())return;const message=event.data;
           if(message?.kind==='progress'&&typeof message.phase==='string')this.publish({phase:message.phase});
-          else if(message?.kind==='result'&&message.value?.library?.format==='phage-explorer-spacer-library')finish(message.value);
+          else if(message?.kind==='result'&&message.value?.library?.format==='phage-explorer-spacer-library'){
+            const value=message.value,replay=request.kind==='replay'||request.kind==='replay-standalone';
+            if(value.verified!==replay||(request.kind==='library'
+              ?value.genome!==null||value.result!==null||value.record!==null
+              :!value.genome||!value.result||value.record?.method?.id!=='sourced-spacer-dna-search')){
+              finish(undefined,new Error('Spacer worker did not return the requested complete evidence.'));return;
+            }
+            finish(value);
+          }
           else if(message?.kind==='error'&&typeof message.message==='string')finish(undefined,new Error(message.message));
           else finish(undefined,new Error('Unexpected spacer worker response.'));
         };
@@ -98,10 +111,12 @@ export class SpacerReferenceSession {
         worker.onmessageerror=()=>finish(undefined,new Error('Spacer worker response could not be read.'));
         try{if(owner.signal.aborted)cancel();else worker.postMessage(request);}catch(cause){finish(undefined,cause instanceof Error?cause:new Error(String(cause)));}
       });
-      if(current())this.publish({library:value.library,accepted:value.result?value:null,acceptedScope:value.result?scope:null,
+      if(!current())return false;
+      this.publish({library:value.library,accepted:value.result?value:null,acceptedScope:value.result?scope:null,
         acceptedOrigin:value.result?(request.kind==='replay-standalone'?'standalone':'selected-genome'):null,
         notice:value.verified?'Verified spacer replay: fresh matches, references and complete result identity agree.':value.result?'Spacer comparison complete. Inspect coverage and rule limitations.':'Spacer library loaded. Select hosts and run a comparison; no sequence has been searched yet.'});
-    }catch(cause){if(current())this.publish({error:cause instanceof Error?cause.message:String(cause)});}
+      return current();
+    }catch(cause){if(current())this.publish({error:cause instanceof Error?cause.message:String(cause)});return false;}
     finally{if(current()){this.operation=null;this.publish({busy:false,phase:''});}}
   };
 }

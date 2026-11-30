@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {serializeAnalysisRecord,createAnalysisRecord} from '../../../core/src/analysis-result';
 import {executeSpacerRequest,readSpacerGenome,SpacerReferenceSession,type SpacerRequest,type SpacerWorker,type SpacerMessage,type SpacerWorkResult} from './SpacerReferenceSession';
 import type {SpacerLibrary,SpacerGenome} from '../../../core/src/analysis/spacer-reference';
+import {replaySavedResearch} from '../db/research-storage';
 const sequence='ACGATTCGGTACCTAGTGCA';
 const library:SpacerLibrary={format:'phage-explorer-spacer-library',version:1,name:'Synthetic fixture',source:{kind:'demo',version:'1',reference:'Analytical fixture',license:'CC0',scope:'One synthetic strain'},
   hosts:[{id:'host',name:'Test',strain:'one',accession:'synthetic:host'}],spacers:[{id:'spacer',hostId:'host',sequence,arrayAccession:'synthetic:array',system:null,target:'DNA',orientation:'guide-equivalent',pam:null,seed:null}]};
@@ -17,7 +18,7 @@ class FakeWorker implements SpacerWorker {
 }
 function fixture(){const scope={},workers:FakeWorker[]=[];const session=new SpacerReferenceSession(()=>{const w=new FakeWorker();workers.push(w);return w;});session.activate();session.setScope(scope);return {session,workers,scope};}
 const analysisRequest=():SpacerRequest=>({kind:'analyze',genome,library,options:{maxMismatches:0}});
-async function accept(f:ReturnType<typeof fixture>,request=analysisRequest()):Promise<SpacerWorkResult>{const task=f.session.run(f.scope,request);await flush();const value=await executeSpacerRequest(request);f.workers.at(-1)!.send({kind:'result',value});await task;return value;}
+async function accept(f:ReturnType<typeof fixture>,request=analysisRequest()):Promise<SpacerWorkResult>{const task=f.session.run(f.scope,request);await flush();const value=await executeSpacerRequest(request);f.workers.at(-1)!.send({kind:'result',value});assert.equal(await task,true);return value;}
 
 describe('private spacer workspace',()=>{
   it('separates validated references from actual comparison and never substitutes example data',async()=>{
@@ -132,5 +133,63 @@ describe('private spacer workspace',()=>{
     const value=await executeSpacerRequest(analysisRequest()),w=new FakeWorker();w.postMessage=()=>w.send({kind:'result',value});
     const s=new SpacerReferenceSession(()=>w),scope={};s.activate();s.setScope(scope);await s.run(scope,analysisRequest());assert.equal(s.getSnapshot().accepted?.record?.resultId,value.record!.resultId);assert.equal(w.terminated,true);
     const f=fixture();f.session.subscribe(()=>{if(f.session.getSnapshot().phase==='stop')f.session.cancel();});const task=f.session.run(f.scope,analysisRequest());await flush();f.workers[0].send({kind:'progress',phase:'stop'});await task;assert.equal(f.workers[0].terminated,true);assert.equal(f.session.getSnapshot().accepted,null);
+  });
+});
+
+describe('saved spacer replay completion',()=>{
+  it('reports worker failures and incomplete or unverified replay replies instead of certifying a library open',async()=>{
+    const f=fixture(),original=await accept(f),before=f.session.getSnapshot().accepted;
+    const request:SpacerRequest={kind:'replay-standalone',content:serializeAnalysisRecord(original.record!)};
+    const replay=await executeSpacerRequest(request);
+    const incomplete:SpacerWorkResult[]=[
+      {...replay,verified:false},{...replay,record:null},{...replay,result:null},{...replay,genome:null},
+      {library:replay.library,genome:null,result:null,record:null,verified:true},
+    ];
+    for(const value of incomplete){
+      const pending=replaySavedResearch(new AbortController().signal,{
+        run:()=>f.session.run(f.scope,request),cancel:f.session.cancel,error:()=>f.session.getSnapshot().error,
+      });
+      await flush();f.workers.at(-1)!.send({kind:'result',value});
+      await assert.rejects(pending,/requested complete evidence/);
+      assert.strictEqual(f.session.getSnapshot().accepted,before);
+      assert.equal(f.session.getSnapshot().acceptedOrigin,'selected-genome');
+      assert.equal(f.session.getSnapshot().busy,false);
+    }
+    const failed=replaySavedResearch(new AbortController().signal,{
+      run:()=>f.session.run(f.scope,request),cancel:f.session.cancel,error:()=>f.session.getSnapshot().error,
+    });
+    await flush();f.workers.at(-1)!.send({kind:'error',message:'Fresh spacer evidence differs'});
+    await assert.rejects(failed,/Fresh spacer evidence differs/);
+    assert.strictEqual(f.session.getSnapshot().accepted,before);
+    assert.equal(await f.session.run({},request),false);
+    f.session.deactivate();assert.equal(await f.session.run(f.scope,request),false);
+  });
+  it('accepts fresh standalone replay, cancels late replies, and releases completed library ownership',async()=>{
+    const f=fixture(),original=await accept(f);
+    const request:SpacerRequest={kind:'replay-standalone',content:serializeAnalysisRecord(original.record!)};
+    const fresh=await executeSpacerRequest(request),completed=new AbortController();
+    const open=(signal:AbortSignal)=>replaySavedResearch(signal,{
+      run:()=>f.session.run(f.scope,request),cancel:f.session.cancel,error:()=>f.session.getSnapshot().error,
+    });
+    const verified=open(completed.signal);await flush();f.workers.at(-1)!.send({kind:'result',value:fresh});await verified;
+    const before=f.session.getSnapshot().accepted;
+    assert.equal(before!.record!.resultId,original.record!.resultId);
+    assert.deepEqual(before!.genome,genome);assert.equal(f.session.getSnapshot().acceptedOrigin,'standalone');
+    const cancelled=new AbortController(),pending=open(cancelled.signal);await flush();
+    const worker=f.workers.at(-1)!,late=worker.onmessage!;
+    cancelled.abort();await assert.rejects(pending,{name:'AbortError'});
+    late({data:{kind:'result',value:fresh}} as MessageEvent<SpacerMessage>);
+    assert.strictEqual(f.session.getSnapshot().accepted,before);assert.equal(worker.terminated,true);
+    const next=f.session.run(f.scope,analysisRequest());await flush();completed.abort();
+    assert.equal(f.session.getSnapshot().busy,true);
+    f.workers.at(-1)!.send({kind:'result',value:original});assert.equal(await next,true);
+    f.session.deactivate();
+  });
+  it('settles a completed worker even if termination throws',async()=>{
+    const value=await executeSpacerRequest(analysisRequest()),worker=new FakeWorker();
+    worker.terminate=()=>{throw new Error('already terminated');};
+    const session=new SpacerReferenceSession(()=>worker),scope={};session.activate();session.setScope(scope);
+    const pending=session.run(scope,analysisRequest());await flush();worker.send({kind:'result',value});
+    assert.equal(await pending,true);assert.equal(session.getSnapshot().busy,false);session.deactivate();
   });
 });

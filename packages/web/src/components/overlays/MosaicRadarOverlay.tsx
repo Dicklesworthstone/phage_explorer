@@ -32,6 +32,8 @@ import { MosaicSession, readMosaicFile, readMosaicSequence, readRepositoryMosaic
   REPOSITORY_MOSAIC_PANEL } from '../../workers/MosaicSession';
 import { downloadString } from '../../utils/export';
 import { AlignmentCompatibilityPanel } from './AlignmentCompatibilityPanel';
+import { SavedResearchPanel } from './SavedResearchPanel';
+import { replaySavedResearch } from '../../db/research-storage';
 
 // Color palette for donors (distinct, accessible colors)
 const DONOR_PALETTE = [
@@ -111,6 +113,8 @@ export function MosaicRadarOverlay({
   const sequence = accepted?.dataset.query.sequence ?? '';
   const references = accepted?.dataset.references ?? [];
   const loading = snapshot.scope === scope && snapshot.busy;
+  const [storageBusy, setStorageBusy] = useState(false);
+  const storageBusyRef = useRef(false);
   const [options, setOptions] = useState(() => resolveMosaicRadarConfig({ k: 5, window: 2000, step: 1000, minSimilarity: 0.05 }));
   const optionsRef = useRef(options);
   const [exportError, setExportError] = useState<string | null>(null);
@@ -118,6 +122,7 @@ export function MosaicRadarOverlay({
   const [showBreakpoints, setShowBreakpoints] = useState(true);
 
   const changeOptions = useCallback((change: (previous: Required<MosaicRadarConfig>) => MosaicRadarConfig) => {
+    if (storageBusyRef.current) return;
     const state = session.getSnapshot();
     if (state.scope !== scope || !state.dataset) return;
     const next = resolveMosaicRadarConfig(change(optionsRef.current));
@@ -131,6 +136,7 @@ export function MosaicRadarOverlay({
   const setMinSimilarity = useCallback((update: (value: number) => number) => changeOptions(previous => ({ ...previous, minSimilarity: update(previous.minSimilarity) })), [changeOptions]);
 
   const importFile = useCallback((kind: 'panel' | 'import' | 'replay', file: File) => {
+    if (storageBusyRef.current) return;
     setExportError(null);
     void session.run(scope, async signal => {
       const content = await readMosaicFile(file);
@@ -157,7 +163,7 @@ export function MosaicRadarOverlay({
     } catch (cause) { setExportError(cause instanceof Error ? cause.message : String(cause)); }
   }, [accepted, loading]);
   const analyzeRepository = useCallback(() => {
-    if (!repository || !currentPhage) return;
+    if (storageBusyRef.current || !repository || !currentPhage) return;
     setExportError(null);
     void session.run(scope, async signal => ({ kind: 'analyze',
       dataset: await readRepositoryMosaicDataset(repository, currentPhage, signal), options: optionsRef.current }));
@@ -372,29 +378,42 @@ export function MosaicRadarOverlay({
           </div>
         </div>
 
+        <SavedResearchPanel kind="mosaic" suggestedName={`${accepted?.dataset.name ?? 'Reference comparison'} · mosaic`}
+          capture={accepted ? () => serializeAnalysisRecord(accepted.record) : null}
+          disabled={loading} onActivityChange={active => { storageBusyRef.current = active; setStorageBusy(active); }}
+          restore={async (content, signal) => {
+            setExportError(null);
+            await replaySavedResearch(signal, { run: () => session.run(scope, { kind: 'replay', content }),
+              cancel: session.cancel, error: () => session.getSnapshot().error });
+            const current = session.getSnapshot();
+            if (signal.aborted || current.scope !== scope || !current.accepted || !current.verified) {
+              throw new DOMException('Mosaic replay no longer belongs to this workspace.', 'AbortError');
+            }
+            optionsRef.current = current.accepted.options; setOptions(current.accepted.options);
+          }} />
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.75rem', alignItems: 'center', fontSize: '0.8rem' }}>
-          <button type="button" disabled={!repository || !currentPhage} onClick={analyzeRepository}>Use selected genome and repository panel</button>
+          <button type="button" disabled={storageBusy || !repository || !currentPhage} onClick={analyzeRepository}>Use selected genome and repository panel</button>
           <label>Reference FASTA / GenBank
             <input type="file" accept=".fa,.fna,.fasta,.gb,.gbk,.genbank,.txt" aria-label="Import mosaic reference sequences"
-              disabled={!dataset && (!repository || !currentPhage)}
+              disabled={storageBusy || !dataset && (!repository || !currentPhage)}
               onChange={event => { const file = event.currentTarget.files?.[0]; event.currentTarget.value = ''; if (file) importFile('panel', file); }} />
           </label>
           <label>Exact query + reference dataset
-            <input type="file" accept=".json" aria-label="Import mosaic dataset"
+            <input type="file" accept=".json" aria-label="Import mosaic dataset" disabled={storageBusy}
               onChange={event => { const file = event.currentTarget.files?.[0]; event.currentTarget.value = ''; if (file) importFile('import', file); }} />
           </label>
           <label>Saved analysis
-            <input type="file" accept=".json" aria-label="Replay mosaic analysis"
+            <input type="file" accept=".json" aria-label="Replay mosaic analysis" disabled={storageBusy}
               onChange={event => { const file = event.currentTarget.files?.[0]; event.currentTarget.value = ''; if (file) importFile('replay', file); }} />
           </label>
           {loading && <button type="button" onClick={session.cancel}>Cancel mosaic analysis</button>}
         </div>
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.75rem', fontSize: '0.8rem' }}>
-          <label>k-mer length <input aria-label="Mosaic k-mer length" type="number" min={1} max={16} value={k} disabled={!dataset}
+          <label>k-mer length <input aria-label="Mosaic k-mer length" type="number" min={1} max={16} value={k} disabled={storageBusy || !dataset}
             onChange={event => { const value = event.currentTarget.valueAsNumber; if (Number.isInteger(value) && value >= 1 && value <= 16) setK(() => value); }} /></label>
-          <label>Window (bp) <input aria-label="Mosaic window size" type="number" min={200} max={10000} step={100} value={windowSize} disabled={!dataset}
+          <label>Window (bp) <input aria-label="Mosaic window size" type="number" min={200} max={10000} step={100} value={windowSize} disabled={storageBusy || !dataset}
             onChange={event => { const value = event.currentTarget.valueAsNumber; if (Number.isInteger(value) && value >= 200 && value <= 10000) setWindowSize(() => value); }} /></label>
-          <label>Minimum similarity <input aria-label="Mosaic minimum similarity" type="number" min={0} max={1} step={0.01} value={minSimilarity} disabled={!dataset}
+          <label>Minimum similarity <input aria-label="Mosaic minimum similarity" type="number" min={0} max={1} step={0.01} value={minSimilarity} disabled={storageBusy || !dataset}
             onChange={event => { const value = event.currentTarget.valueAsNumber; if (Number.isFinite(value) && value >= 0 && value <= 1) setMinSimilarity(() => value); }} /></label>
         </div>
         <div style={{ color: colors.textMuted, fontSize: '0.75rem' }}>
@@ -407,7 +426,7 @@ export function MosaicRadarOverlay({
         {snapshot.scope === scope && snapshot.phase && !loading && <p role="status">{snapshot.phase}</p>}
         {accepted && (
           <>
-            <div style={{ color: colors.textDim, fontSize: '0.8rem' }}>
+            <div data-testid="mosaic-result" data-result-id={accepted.record.resultId} style={{ color: colors.textDim, fontSize: '0.8rem' }}>
               <strong>Analyzed query: {accepted.dataset.query.label}</strong>
               <div>{accepted.dataset.query.accession ?? 'No accession'} · {accepted.dataset.query.sequence.length.toLocaleString()} bases · {accepted.dataset.query.source}</div>
               <div>Panel: {accepted.dataset.name}. {accepted.dataset.references.length} supplied references; {accepted.dataset.excludedReferences.length} excluded before comparison.</div>

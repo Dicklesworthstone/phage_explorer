@@ -14,6 +14,11 @@ import { hostGeneWorkflowFixture } from '../../../core/src/analysis/host-gene-kn
 import { createCompatibilityExperiment, replayCompatibilityExperiment } from '../../../core/src/analysis/alignment-compatibility';
 import { executeAttachmentRequest, isProphageExcisionWork } from '../workers/ProphageAttachmentSession';
 import { executeCodonSelectionRequest } from '../workers/CodonSelectionSession';
+import { executeRNAStructureRequest, replayRNAStructureRecord } from '../../../core/src/analysis/rna-structure-experiment';
+import { executeSpacerRequest } from '../workers/SpacerReferenceSession';
+import { executeMosaicRequest } from '../workers/MosaicSession';
+import type { SpacerLibrary, SpacerGenome } from '../../../core/src/analysis/spacer-reference';
+import type { MosaicSequenceInput } from '../../../core/src/analysis/recombination-radar';
 import { executeGenomeCdsRequest } from '../workers/GenomeCdsSession';
 import proteinReference from '../../../../data/protein-references/lambda-lamb-v1.json';
 import { parseProteinReferenceBundle, parseProteinAlignmentFasta, prepareProteinCoordinateInput } from '../../../core/src/protein-reference';
@@ -898,5 +903,79 @@ ATOM C CA . ASP A 3 Z 10 A 3 4 0 1 1
     await assert.rejects(store.exportCollection(), /incomplete/);
     assert.equal((await store.read(intact.id, 'genomes')).content, content);
     assert.equal(data.metadata.size, original.metadata.size);
+  }));
+});
+
+describe('saved standalone RNA, spacer and mosaic experiments', () => {
+  it('preserves exact private sources through storage reopening, collection export and fresh numerical replay', () => fixture(async ({ store }) => {
+    const rna = await executeRNAStructureRequest({ sequence: 'GGGTTTCCC',
+      source: { name: 'Private reverse interval', accession: 'RNA_SAVED', source: 'local', coordinateSystem: 'genome-forward',
+        sourceLength: 500, start: 40, end: 49, strand: '-', gene: null },
+      options: { windowSize: 9, stepSize: 9, includeSynonymousStress: false, minLoopSize: 3, allowWobble: false } });
+    assert.equal(rna.analysis.windows[0].structure, '(((...)))');
+    assert.equal(rna.analysis.windows[0].pairCount, 3);
+    const guide = 'ACGATTCGGTACCTAGTGCA';
+    const genome: SpacerGenome = { name: 'Private spacer query', accession: 'SPACER_SAVED', source: 'local', topology: 'linear',
+      sequence: 'TTTT' + guide + 'AGG' };
+    const library: SpacerLibrary = { format: 'phage-explorer-spacer-library', version: 1, name: 'Explicit synthetic host reference',
+      source: { kind: 'demo', reference: 'Hand-constructed coordinate fixture', version: 'fixture-2', license: 'CC0', scope: 'One artificial strain' },
+      hosts: [{ id: 'host', name: 'Test host', strain: 'one', accession: 'synthetic:host' }],
+      spacers: [{ id: 'guide', hostId: 'host', arrayAccession: 'synthetic:array', sequence: guide, system: null,
+        target: 'DNA', orientation: 'guide-equivalent', pam: null, seed: null }] };
+    const spacer = await executeSpacerRequest({ kind: 'analyze', genome, library, options: { hostId: 'host', maxMismatches: 0 } });
+    assert.equal(spacer.result!.hits[0].start, 4);
+    const source = (id: string, sequence: string, sourceStart = 0): MosaicSequenceInput => ({ id, label: id, accession: null, sequence,
+      source: 'local', sourceDescription: 'Explicit private sequence fixture', sourceReference: null, sourceLicense: null,
+      sourceStart, sourceLength: sequence.length + sourceStart + 40 });
+    const mosaic = await executeMosaicRequest({ kind: 'analyze', dataset: {
+      format: 'phage-explorer-mosaic-dataset', version: 1, name: 'Private query and references',
+      query: source('query', 'A'.repeat(600) + 'C'.repeat(600), 100),
+      references: [source('a', 'A'.repeat(600), 20), source('c', 'C'.repeat(600), 30)], excludedReferences: [],
+    }, options: { k: 5, window: 400, step: 200, minSimilarity: .1 } });
+    assert.equal(mosaic.result.windows[0].donor, 'a');
+    assert.equal(mosaic.result.windows.at(-1)!.donor, 'c');
+    const cases = [
+      { kind: 'rna' as const, record: rna.record, replay: async (content: string) => (await replayRNAStructureRecord(content)).record },
+      { kind: 'spacer' as const, record: spacer.record!, replay: async (content: string) => {
+        const work = await executeSpacerRequest({ kind: 'replay-standalone', content });
+        assert.equal(work.verified, true); assert.deepEqual(work.genome, genome); assert.deepEqual(work.library, library);
+        return work.record!;
+      } },
+      { kind: 'mosaic' as const, record: mosaic.record, replay: async (content: string) => {
+        const work = await executeMosaicRequest({ kind: 'replay', content });
+        assert.deepEqual(work.dataset, mosaic.dataset); assert.deepEqual(work.options, mosaic.options);
+        return work.record;
+      } },
+    ];
+    const saved = [];
+    for (const entry of cases) {
+      const content = serializeAnalysisRecord(entry.record);
+      for (const other of cases) if (other.kind !== entry.kind) assert.throws(() => validateResearchSnapshotContent(other.kind, content), /match/);
+      saved.push(await store.save(entry.kind, entry.kind + ' complete private experiment', content));
+    }
+    const reopened = new ResearchStorage('isolated-test');
+    for (const [index, entry] of cases.entries()) {
+      const original = await reopened.read(saved[index].id, entry.kind);
+      const verified = await entry.replay(original.content);
+      assert.equal(original.content, serializeAnalysisRecord(entry.record));
+      assert.notStrictEqual(verified, entry.record);
+      assert.deepEqual(verified, entry.record);
+    }
+    const collection = await parseResearchCollection(await reopened.exportCollection());
+    assert.deepEqual(collection.snapshots.map(row => row.kind).sort(), ['mosaic', 'rna', 'spacer']);
+    assert.equal((await reopened.importCollection(await reopened.previewCollection(JSON.stringify(collection)))).duplicates, 3);
+    for (const [index, entry] of cases.entries()) {
+      const fields = structuredClone(entry.record.fields);
+      fields[Object.keys(fields)[0]].value = { fabricated: true };
+      const forged = await createAnalysisRecord({ ...entry.record, fields });
+      const invalid = await reopened.save(entry.kind, entry.kind + ' rehashed invalid evidence', serializeAnalysisRecord(forged));
+      const retained = await reopened.read(invalid.id, entry.kind);
+      await assert.rejects(entry.replay(retained.content));
+      assert.equal((await reopened.read(invalid.id, entry.kind)).content, retained.content, 'replay failure must not discard saved inputs');
+      assert.equal((await reopened.read(saved[index].id, entry.kind)).content, serializeAnalysisRecord(entry.record));
+    }
+    const controller = new AbortController(); controller.abort();
+    await assert.rejects(replayRNAStructureRecord(serializeAnalysisRecord(rna.record), controller.signal), { name: 'AbortError' });
+    assert.equal((await reopened.read(saved[0].id, 'rna')).content, serializeAnalysisRecord(rna.record));
   }));
 });

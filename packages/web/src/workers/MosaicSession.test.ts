@@ -154,3 +154,31 @@ describe('native mosaic worker', () => {
     } finally { stop(); session.deactivate(); }
   }, 15000);
 });
+
+describe('saved mosaic replacement ownership', () => {
+  it('retains paired accepted inputs and options after a failed or cancelled replay, but clears them on scope change', async () => {
+    const { session, scope, workers } = workspace();
+    const original = await executeMosaicRequest(request());
+    const first = session.run(scope, { kind: 'replay', content: serializeAnalysisRecord(original.record) });
+    await tick(); workers.at(-1)!.emit({ kind: 'result', experiment: original, verified: true });
+    assert.equal(await first, true);
+    const accepted = session.getSnapshot().accepted, dataset = session.getSnapshot().dataset;
+    const failed = session.run(scope, { kind: 'replay', content: serializeAnalysisRecord(original.record) });
+    await tick(); assert.strictEqual(session.getSnapshot().accepted, accepted);
+    workers.at(-1)!.emit({ kind: 'error', message: 'Fresh mosaic evidence differs' });
+    assert.equal(await failed, false);
+    assert.strictEqual(session.getSnapshot().accepted, accepted);
+    assert.strictEqual(session.getSnapshot().dataset, dataset);
+    assert.equal(session.getSnapshot().verified, true);
+    const pending = session.run(scope, { kind: 'replay', content: serializeAnalysisRecord(original.record) });
+    await tick(); const old = workers.at(-1)!, late = old.onmessage!;
+    session.cancel(); assert.equal(await pending, false);
+    late({ data: { kind: 'result', experiment: original, verified: true } } as MessageEvent<MosaicMessage>);
+    assert.strictEqual(session.getSnapshot().accepted, accepted);
+    assert.strictEqual(session.getSnapshot().dataset, dataset);
+    assert.deepEqual(session.getSnapshot().accepted!.options, original.options);
+    session.setScope({});
+    assert.equal(session.getSnapshot().accepted, null); assert.equal(session.getSnapshot().dataset, null);
+    assert.equal(session.getSnapshot().verified, false); session.deactivate();
+  });
+});
