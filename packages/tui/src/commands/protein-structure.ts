@@ -37,6 +37,7 @@ Prepare settings (standalone local mmCIF; no complex/embedding metadata needed):
   --alignment-source TEXT  separate MSA attribution (defaults to the alignment filename)
   --alignment-citation REF optional MSA publication or notebook reference
   --alignment-demo         mark the supplied MSA as a teaching demonstration
+  --partners FILE          optional JSON array of 1–8 explicit same-file partner mappings
 
 Analyze settings:
   --protein ID              protein ID from the reference snapshot
@@ -54,7 +55,12 @@ prepare validates a local mmCIF chain against its explicitly mapped protein and 
 portable input JSON. inspect validates either this local input or the complete
 versioned reference snapshot without running geometry. analyze computes observed alignment diversity and
 C-alpha proximity using the same producer as the browser. Local mmCIF inputs use
-one mapped chain; --scope assembly is available only for validated complex references. replay recomputes every
+one query chain and optional explicitly mapped partners in the same original file/model.
+With partners, the default scope includes query-to-partner pairs; --scope chain
+restricts calculations to the query. No partner-to-partner pairs are evaluated.
+Each --partners JSON entry has protein {id, description, sequence}, labelAsymId,
+proteinStart and alternateLocation (null for unambiguous atoms). Partner files
+cannot change the parent model, mmCIF content or coordinate frame. replay recomputes every
 field and rejects changed source bytes, settings or results. Residue/contact TSV
 exports retain source identity and coordinate conventions.
 An attached alignment supplies observed diversity at exact protein positions, including
@@ -71,6 +77,7 @@ interface CoordinatePreparation {
   sequence: string; labelAsymId: string; proteinStart: number; model: number; alternateLocation: string | null;
   source: ProteinCoordinateInput['source'];
   alignment?: { file: string; proteinId: string; source: ProteinAlignmentInput['source'] };
+  partners?: string;
 }
 export interface ProteinStructureCommand {
   operation: ProteinStructureOperation; input: string; output?: string;
@@ -78,7 +85,8 @@ export interface ProteinStructureCommand {
 }
 export interface ProteinStructureJob {
   operation: ProteinStructureOperation; input: { name: string; text: string }; options?: ProteinStructureOptions;
-  preparation?: Omit<CoordinatePreparation, 'sequence' | 'alignment'> & { proteinFasta: string;
+  preparation?: Omit<CoordinatePreparation, 'sequence' | 'alignment' | 'partners'> & { proteinFasta: string;
+    partners?: ProteinCoordinateInput['partners'];
     alignment?: { fasta: string; name: string; proteinId: string; source: ProteinAlignmentInput['source'] } };
 }
 export interface ProteinStructureJobResult {
@@ -107,11 +115,11 @@ export async function executeProteinStructureJob(job: ProteinStructureJob,
   requireText(job.input.text,job.operation === 'replay' ? RECORD_LIMIT : PROTEIN_COORDINATE_LIMITS.bytes,'Protein input');
   if (job.operation === 'prepare') {
     if (!job.preparation || job.options && Object.keys(job.options).length) throw new Error('prepare requires one protein FASTA and explicit mapping, without analysis settings.');
-    const { proteinFasta, source, alignment, ...mapping } = job.preparation;
+    const { proteinFasta, source, alignment, partners, ...mapping } = job.preparation;
     progress('Validating supplied mmCIF chain, model and explicit protein mapping');
     const attached = alignment ? { proteinId: alignment.proteinId,
       input: parseProteinAlignmentFasta(alignment.fasta, alignment.name, alignment.source) } : undefined;
-    const input = prepareProteinCoordinateInput(job.input.text, proteinFasta, job.input.name, mapping, source, attached);
+    const input = prepareProteinCoordinateInput(job.input.text, proteinFasta, job.input.name, mapping, source, attached, partners);
     parseProteinCoordinates(input);
     return { content:JSON.stringify(input,null,2),residues:null,contacts:null,identity:null,verified:false };
   }
@@ -137,7 +145,7 @@ export async function executeProteinStructureJob(job: ProteinStructureJob,
       if (job.options && Object.keys(job.options).length) throw new Error('inspect validates inputs without analysis settings.');
       return {content:JSON.stringify(input,null,2),residues:null,contacts:null,identity:null,verified:false};
     }
-    progress('Computing supplied within-chain C-alpha geometry');
+    progress('Computing supplied query/partner C-alpha geometry');
     const experiment=await createProteinCoordinateExperiment(input,job.options ?? {});
     return {content:serializeAnalysisRecord(experiment.record),residues:exportProteinCoordinateTsv(experiment.record,'residues'),
       contacts:exportProteinCoordinateTsv(experiment.record,'contacts'),identity:experiment.record.resultId,verified:false};
@@ -190,7 +198,7 @@ export function parseProteinStructureCommand(args: string[]): ProteinStructureCo
   const {values,positionals}=parseArgs({args,strict:true,allowPositionals:true,options:{
     protein:{type:'string'},chain:{type:'string'},scope:{type:'string'},cutoff:{type:'string'},separation:{type:'string'},
     sequence:{type:'string'},'protein-start':{type:'string'},model:{type:'string'},'alt-location':{type:'string'},
-    source:{type:'string'},citation:{type:'string'},demo:{type:'boolean'},
+    source:{type:'string'},citation:{type:'string'},demo:{type:'boolean'},partners:{type:'string'},
     alignment:{type:'string'},'alignment-target':{type:'string'},'alignment-source':{type:'string'},
     'alignment-citation':{type:'string'},'alignment-demo':{type:'boolean'},
     format:{type:'string'},output:{type:'string'},help:{type:'boolean',short:'h'},
@@ -210,7 +218,7 @@ export function parseProteinStructureCommand(args: string[]): ProteinStructureCo
     if (format!=='json' || [values.protein,values.scope,values.cutoff,values.separation].some(value=>value!==undefined)) {
       throw new Error('prepare emits input JSON and accepts no analysis settings.');
     }
-    if ([input,values.sequence,values.alignment].filter(value=>value==='-').length>1) throw new Error('Only one preparation input can use stdin.');
+    if ([input,values.sequence,values.alignment,values.partners].filter(value=>value==='-').length>1) throw new Error('Only one preparation input can use stdin.');
     const hasAlignmentSettings=[values['alignment-target'],values['alignment-source'],values['alignment-citation'],values['alignment-demo']].some(value=>value!==undefined);
     if (values.alignment ? !values['alignment-target'] : hasAlignmentSettings) {
       throw new Error('An optional MSA requires both --alignment FILE and --alignment-target ID; its attribution applies only with that file.');
@@ -220,11 +228,12 @@ export function parseProteinStructureCommand(args: string[]): ProteinStructureCo
     return {operation:'prepare',input,format:'json',output:values.output==='-'?undefined:values.output,options:{},
       preparation:{sequence:values.sequence,labelAsymId:values.chain,proteinStart,model,alternateLocation:values['alt-location']??null,
         source:{kind:values.demo?'demo':'local',description:values.source??basename(input),reference:values.citation??null},
+        ...(values.partners ? { partners: values.partners } : {}),
         ...(values.alignment ? { alignment: { file:values.alignment,proteinId:values['alignment-target']!,
           source:{kind:values['alignment-demo']?'demo' as const:'local' as const,
             description:values['alignment-source']??basename(values.alignment),reference:values['alignment-citation']??null} } } : {})}};
   }
-  if ([values.sequence,values['protein-start'],values.model,values['alt-location'],values.source,values.citation,values.demo,
+  if ([values.sequence,values['protein-start'],values.model,values['alt-location'],values.source,values.citation,values.demo,values.partners,
     values.alignment,values['alignment-target'],values['alignment-source'],values['alignment-citation'],values['alignment-demo']].some(value=>value!==undefined)) {
     throw new Error('Sequence, mapping and source options apply only to prepare; analysis and replay retain the embedded input.');
   }
@@ -282,7 +291,7 @@ export async function runProteinStructureCommand(args: string[],io: ProteinStruc
     const progress=(message:string)=>{void writeStream(io.stderr,JSON.stringify({operation:command!.operation,phase:clean(message)})+'\n').catch(()=>{});};
     let preparation: ProteinStructureJob['preparation'];
     if(command.preparation) {
-      const {sequence,alignment,...settings}=command.preparation;
+      const {sequence,alignment,partners,...settings}=command.preparation;
       const proteinFasta=sequence==='-'?await readAbundanceStdin(io.stdin,PROTEIN_COORDINATE_LIMITS.proteinBytes,io.signal)
         :await readAbundanceFile(sequence,PROTEIN_COORDINATE_LIMITS.proteinBytes,io.signal);
       let attached: NonNullable<ProteinStructureJob['preparation']>['alignment'];
@@ -292,7 +301,14 @@ export async function runProteinStructureCommand(args: string[],io: ProteinStruc
         attached={fasta,name:alignment.file==='-'?'stdin protein alignment':basename(alignment.file),
           proteinId:alignment.proteinId,source:alignment.source};
       }
-      preparation={...settings,proteinFasta,...(attached?{alignment:attached}:{})};
+      let partnerMappings: ProteinCoordinateInput['partners'];
+      if(partners) {
+        const text=partners==='-'?await readAbundanceStdin(io.stdin,PROTEIN_COORDINATE_LIMITS.bytes,io.signal)
+          :await readAbundanceFile(partners,PROTEIN_COORDINATE_LIMITS.bytes,io.signal);
+        partnerMappings=JSON.parse(text.replace(/^\uFEFF/, '')) as ProteinCoordinateInput['partners'];
+        if(!Array.isArray(partnerMappings)) throw new Error('Partner mappings must be a JSON array.');
+      }
+      preparation={...settings,proteinFasta,...(attached?{alignment:attached}:{}),...(partnerMappings?{partners:partnerMappings}:{})};
     }
     check(io.signal);
     const result=await (io.execute??runProteinStructureJob)({operation:command.operation,

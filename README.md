@@ -1507,6 +1507,10 @@ accepts an ordinary mmCIF file plus one protein FASTA. Under **Analyze your own
 mmCIF protein coordinates**, choose the files, declare the label chain, model,
 alternate conformer if needed, and protein position corresponding to polymer
 label position 1. Review the mapping, then compute C-alpha distances and contacts.
+Use **Add partner chain** to supply up to eight additional protein FASTAs and
+explicit chain mappings from the same mmCIF file and model. The result reports
+query-to-partner contacts, chain coverage and original residue identities. Partner
+to partner comparisons and biological assembly expansion are not performed.
 
 Observed amino acids must match the explicitly mapped protein positions. Missing
 coordinates keep their original positions; author residue numbers and insertion
@@ -1539,15 +1543,20 @@ phage-explorer protein-structure replay local-geometry.json \
 
 Omit the alignment flags for coordinate-only analysis. Use `--alignment-citation`
 to retain an independent alignment reference, or `--alignment-demo` for synthetic
-teaching rows. The browser offers the same controls.
+teaching rows. To include other chains, add `--partners partners.json` to
+`prepare`; the [coordinate workflow guide](data/protein-references/README.md#compare-explicitly-mapped-partner-chains)
+shows its explicit protein/chain mapping format. Partner inputs default to
+query-to-partner comparisons; `analyze --scope chain` retains the mappings and
+restricts computation to the query chain. The browser offers the same controls.
 
 Prepared input JSON and complete experiments move between browser and native
 workflows. Replay recomputes geometry and any attached alignment diversity from
 the saved source inputs, mapping and settings; generic `workflow replay-experiment`
 also accepts these experiments. Local snapshots and portable collection backups
-retain both inputs. Coordinate-only experiments retain their version-1 identity;
-combined evidence uses method version 2. The coordinate method describes one selected chain/model and
-does not infer binding affinity, docking energy or host range. See the
+retain all supplied inputs. Single-chain coordinate-only experiments retain
+method version 1; adding query-alignment evidence uses version 2. Explicit
+partner-chain inputs use version 3, with optional query-alignment evidence.
+The coordinate method does not infer binding affinity, docking energy or host range. See the
 [coordinate workflow and supported input profile](data/protein-references/README.md#analyze-your-own-mmcif-coordinates).
 
 ### Parsimonious host-model flux

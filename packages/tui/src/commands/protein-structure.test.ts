@@ -1,8 +1,11 @@
 import { describe, it } from 'bun:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import snapshot from '../../../../data/protein-references/lambda-lamb-v1.json';
-import { parseAnalysisRecord } from '../../../core/src/analysis-result';
-import { executeProteinStructureJob, parseProteinStructureCommand } from './protein-structure';
+import { createAnalysisRecord, parseAnalysisRecord, serializeAnalysisRecord } from '../../../core/src/analysis-result';
+import { replayAnalysisRecord } from '../../../core/src/analysis-replay';
+import { runTerminalResearchWorker } from '../../../../scripts/research-workflow';
+import { executeProteinStructureJob, runProteinStructureJob, parseProteinStructureCommand } from './protein-structure';
 
 const reference=JSON.stringify(snapshot);
 
@@ -105,6 +108,60 @@ describe('native standalone mmCIF prepare/analyze/replay',()=>{
     await assert.rejects(executeProteinStructureJob({operation:'prepare',input:{name:'private.cif',text:cif},
       preparation:{...preparation,alignment:{...preparation.alignment,proteinId:'other'}}}),/complete ungapped alignment target/);
   });
+
+  it('accepts explicit partner mapping files only during preparation and enforces a single stdin',()=>{
+    const args=['prepare','private.cif','--sequence','protein.faa','--chain','A','--protein-start','3'];
+    assert.equal(parseProteinStructureCommand([...args,'--partners','partners.json'])!.preparation!.partners,'partners.json');
+    assert.throws(()=>parseProteinStructureCommand(['replay','saved.json','--partners','partners.json']),/only to prepare/);
+    assert.throws(()=>parseProteinStructureCommand(['analyze','input.json','--partners','partners.json']),/only to prepare/);
+    assert.throws(()=>parseProteinStructureCommand(['prepare','-','--sequence','protein.faa','--chain','A','--protein-start','3',
+      '--partners','-']),/stdin/);
+  });
+
+  it('prepares and freshly replays literal query-to-partner contacts through domain and generic native workers',async()=>{
+    const complex=cif.replace('\n#\n','\nATOM C CA . GLY B 1 Y -8 A 0 0 4 1 1\n#\n');
+    const job={operation:'prepare' as const,input:{name:'complex.cif',text:complex},
+      preparation:{proteinFasta:'>target\nMKACDEFGH\n',labelAsymId:'A',proteinStart:3,model:1,alternateLocation:null,
+        source:{kind:'local' as const,description:'Literal 3-4-5 geometry',reference:'Coordinate notebook'},
+        partners:[{protein:{id:'partner',description:'Own partner',sequence:'MGAT'},labelAsymId:'B',proteinStart:2,alternateLocation:null}]}};
+    const prepared=await runProteinStructureJob(job);
+    assert.equal(JSON.parse(prepared.content).partners[0].protein.sequence,'MGAT');
+    const analyzed=await runProteinStructureJob({operation:'analyze',input:{name:'input.json',text:prepared.content},
+      options:{contactCutoffAngstrom:5,minSequenceSeparation:1}});
+    const record=await parseAnalysisRecord(analyzed.content),geometry=record.fields.geometry.value as any;
+    assert.equal(record.method.version,'3');
+    assert.deepEqual(geometry.contacts.map((row:any)=>[row.kind,row.query.proteinPosition,row.partner.proteinPosition,row.distanceAngstrom]),
+      [['intrachain',3,5,5],['interchain',3,2,4]]);
+    assert.equal(geometry.partners[0].unmappedResidues,3);
+    assert.ok(analyzed.contacts!.includes('interchain\ttarget\tA\tZ\t3\t1\t-2\t\tA\tpartner\tB\tY\t2\t1\t-8\tA\tG\t4'));
+    const replay=await runProteinStructureJob({operation:'replay',input:{name:'saved.json',text:analyzed.content}});
+    assert.equal(replay.verified,true);assert.equal(replay.content,analyzed.content);assert.equal(replay.contacts,analyzed.contacts);
+    // The shared/browser dispatcher and the generic native worker must both
+    // delegate v3 validation to the domain producer without a version whitelist.
+    const submitted='\uFEFF\n'+analyzed.content+'\n';
+    const inputSha256=createHash('sha256').update(submitted,'utf8').digest('hex');
+    const shared=await replayAnalysisRecord(submitted,'json');
+    assert.equal(shared.record.method.version,'3');
+    assert.equal(shared.exportText,analyzed.content);
+    assert.equal(shared.inputSha256,inputSha256);
+    assert.deepEqual(shared.formats,['json','tsv']);
+    const generic=await runTerminalResearchWorker({type:'replay-experiment',content:submitted,outputFormat:'tsv'},
+      AbortSignal.timeout(15000));
+    if(generic.type!=='experiment-replayed') throw new Error('Expected a generic native experiment replay.');
+    assert.equal(generic.report.verified,true);
+    assert.equal(generic.report.method.version,'3');
+    assert.equal(generic.report.resultId,record.resultId);
+    assert.equal(generic.report.inputRecordSha256,inputSha256);
+    assert.equal(generic.exportText,analyzed.residues);
+    assert.ok(generic.exportText!.includes('interchain_neighbors'));
+    const forged=structuredClone(record);
+    (forged.fields.geometry.value as any).contacts[1].distanceAngstrom=2;
+    const rehashed=serializeAnalysisRecord(await createAnalysisRecord(forged));
+    await assert.rejects(runTerminalResearchWorker({type:'replay-experiment',content:rehashed,outputFormat:'json'},
+      AbortSignal.timeout(15000)),/differ|recomput/i);
+    const invalid=structuredClone(job);invalid.preparation.partners[0].labelAsymId='missing';
+    await assert.rejects(executeProteinStructureJob(invalid),/Partner chain missing/);
+  },30000);
 
   it('prepares ordinary input, computes literal geometry and verifies a fresh native replay',async()=>{
     const prepared=await executeProteinStructureJob({operation:'prepare',input:{name:'private.cif',text:cif},

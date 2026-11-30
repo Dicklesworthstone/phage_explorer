@@ -212,7 +212,8 @@ phage-explorer workflow replay-experiment \
 ```
 
 `prepare` validates the selected C-alpha residues before emitting portable input
-JSON; it does not calculate geometry. `analyze` computes within-chain distances.
+JSON; it does not calculate geometry. `analyze` computes within-chain distances
+and, when explicit partner mappings are supplied, query-to-partner distances.
 Both native replay commands recompute the saved method. Browser input/experiment
 exports use these same formats, so they can move between native and browser
 workflows. The exact mmCIF text, protein sequence, declared source, chain, model,
@@ -256,6 +257,67 @@ These conventions follow the wwPDB
 [mmCIF syntax](https://mmcif.wwpdb.org/docs/tutorials/mechanics/pdbx-mmcif-syntax.html)
 and [coordinate categories](https://mmcif.wwpdb.org/docs/user-guide/resources/coordinate_section.html).
 
+### Compare explicitly mapped partner chains
+
+Supply each partner's complete canonical protein sequence and its own mapping
+to another label chain in the **same original mmCIF file and selected model**.
+Each chain keeps its own polymer offset and alternate-location selection.
+The query and partner chains must be distinct. Repeated protein IDs may identify
+different structural copies only when their supplied sequences are identical.
+
+For native preparation, `--partners partners.json` reads an array in this form
+(replace the example protein sequence with the sequence for your chain):
+
+```json
+[
+  {
+    "protein": {
+      "id": "partner_protein",
+      "description": "My supplied partner sequence",
+      "sequence": "ACDEFG"
+    },
+    "labelAsymId": "B",
+    "proteinStart": 1,
+    "alternateLocation": null
+  }
+]
+```
+
+```sh
+phage-explorer protein-structure prepare complex.cif \
+  --sequence query.faa --chain A --protein-start 1 --model 1 \
+  --partners partners.json --output complex-input.json
+phage-explorer protein-structure analyze complex-input.json \
+  --cutoff 8 --separation 3 --output complex-geometry.json
+phage-explorer protein-structure replay complex-geometry.json \
+  --format contacts --output complex-contacts.tsv
+```
+
+The default scope for an input with partners includes the query's eligible
+within-chain pairs and every query-to-partner C-alpha pair. The inclusive distance
+cutoff applies to both. Minimum sequence separation applies only within the query
+chain; it does not discard nearby-numbered residues belonging to different chains.
+Partner-to-partner pairs are not evaluated.
+
+Use `analyze --scope chain` to retain and validate partner mappings while
+calculating only query-chain geometry. Partner contact counts then remain
+unavailable (`null`), as do per-query interchain neighbor counts; zero is reserved
+for a performed comparison with no retained contacts.
+
+The browser's **Add partner chain** controls accept one FASTA, label chain,
+protein offset and optional alternate location per partner. Review the complete
+mapping, then leave **Include query-to-partner contacts** selected to compute
+interchain geometry. Imported prepared JSON and replayed experiments retain the
+same mappings. Coverage reports observed and missing residues for every partner,
+and contact JSON/TSV retains both proteins' chain IDs, polymer positions, author
+residue labels and distance. The residue TSV also reports interchain neighbors.
+
+Partners cannot supply independent mmCIF files, models or coordinate transforms.
+A close pair in the supplied frame does not establish a biological interaction;
+symmetry mates and biological assembly operators are not generated. These inputs
+use method version 3, optionally with the existing query-target MSA. No-partner
+coordinate-only and MSA-attached inputs retain method versions 1 and 2.
+
 ### Results, limits and browser use
 
 Every supplied protein position appears in residue JSON/TSV. Missing geometry is
@@ -264,18 +326,21 @@ means none of its eligible compared C-alpha pairs met the cutoff. Distances use
 the same Euclidean kernel and inclusive cutoff as the deposited-reference
 workflow. Minimum sequence separation uses polymer positions, including missing
 residues. Each within-chain contact is retained once with both protein positions,
-label/author identifiers, insertion codes and distance. Other chains and models
-are unexamined. Alignment evidence is unavailable for this input.
+label/author identifiers, insertion codes and distance. Explicit partner mappings
+add query-to-partner comparisons; all other chains and models are unexamined.
+Alignment evidence is unavailable unless an explicit exact-target MSA is attached.
 
-The method is `supplied-mmcif-protein-geometry`, version 1. Its geometry is
+The method is `supplied-mmcif-protein-geometry`: version 1 for coordinates alone,
+version 2 with a query MSA, or version 3 with explicit partner mappings. Its geometry is
 descriptive; imported coordinates may be predicted or experimental and their
 declared source is not authenticated. It does not estimate binding, host range,
 affinity, docking energy, mutation effects or solvent-accessible area. Use
 `--demo` or the browser's **Synthetic teaching coordinates** checkbox for
 user-declared teaching inputs; this label is retained through replay.
 
-Limits are 4 MiB for raw mmCIF and prepared input JSON, 128 KiB for the single
-protein FASTA, 20,000 protein residues and 4,096 selected C-alpha atoms. The
+Limits are 4 MiB for raw mmCIF and the entire prepared input JSON, 128 KiB per
+protein FASTA, 20,000 residues and 4,096 selected C-alpha atoms per chain, with
+up to eight partners. The
 prepared JSON includes the escaped raw text, so its limit can be reached before
 the raw-file limit. The existing 20-million-pair, 20,000-contact and 10-MiB
 experiment budgets also apply. Exceeding a budget fails the operation without
@@ -288,8 +353,10 @@ In **Host Interactions → Protein alignment and structural evidence**, use
 1. Choose **Local mmCIF file** and **Coordinate protein FASTA**, enter the label
    chain and protein position corresponding to polymer label 1, and choose the
    model/alternate location when needed.
-2. Enter source attribution and choose **Review local mmCIF mapping**.
-3. Set cutoff and minimum sequence separation, then **Analyze local mmCIF
+2. Optionally choose **Add partner chain** for each same-file partner and enter
+   its protein FASTA and explicit mapping. Enter source attribution and choose
+   **Review local mmCIF mapping**.
+3. Set cutoff, minimum sequence separation and partner scope, then **Analyze local mmCIF
    geometry**. Inspect mapped/missing residues and the contact preview.
 4. Export prepared input JSON, experiment JSON, complete residue TSV or complete
    contact TSV. **Load prepared coordinate input JSON** imports the native

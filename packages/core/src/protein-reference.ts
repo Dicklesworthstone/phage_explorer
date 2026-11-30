@@ -221,6 +221,12 @@ export function parseProteinAlignmentFasta(content: string, name: string,
  * The supplied offset maps label_seq_id 1 to proteinStart; author residue numbers
  * are labels only. No sequence alignment, accession or assembly is inferred.
  */
+export interface ProteinCoordinatePartner {
+  protein: { id: string; description: string; sequence: string };
+  labelAsymId: string;
+  proteinStart: number;
+  alternateLocation: string | null;
+}
 export interface ProteinCoordinateInput {
   format: 'phage-explorer-protein-coordinates';
   version: 1;
@@ -233,14 +239,20 @@ export interface ProteinCoordinateInput {
   alignment?: { input: ProteinAlignmentInput; proteinId: string };
   structure: { format: 'mmcif'; content: string; labelAsymId: string; proteinStart: number;
     model: number; alternateLocation: string | null };
+  /** Explicit partners share the original mmCIF document and selected model.
+   * No independently positioned structure or generated symmetry mate is admitted.
+   */
+  partners?: ProteinCoordinatePartner[];
 }
 export const PROTEIN_COORDINATE_LIMITS = { bytes: 4 * 1024 * 1024, proteinBytes: 128 * 1024,
-  residues: 20_000, observedResidues: 4096, columns: 128 } as const;
+  residues: 20_000, observedResidues: 4096, columns: 128, partners: 8 } as const;
 export interface ParsedProteinCoordinates {
   input: ProteinCoordinateInput;
   chain: Pick<ReferenceChain, 'proteinId' | 'labelAsymId' | 'authAsymId' | 'start' | 'coordinates'>;
   selection: { dataBlock: string; model: number; alternateLocation: string | null;
     minimumLabelSeqId: number; maximumLabelSeqId: number; omittedAlternateAtoms: number; zeroOccupancyAtoms: number };
+  partners?: Array<{ protein: ProteinCoordinatePartner['protein'];
+    chain: ParsedProteinCoordinates['chain']; selection: ParsedProteinCoordinates['selection'] }>;
 }
 
 export function validateProteinCoordinateInput(value: unknown): ProteinCoordinateInput {
@@ -248,7 +260,7 @@ export function validateProteinCoordinateInput(value: unknown): ProteinCoordinat
     throw new Error('Unsupported protein coordinate format/version.');
   }
   alignmentKeys(value, ['format', 'version', 'name', 'source', 'protein', 'structure',
-    ...('alignment' in value ? ['alignment'] : [])], 'Protein coordinate input');
+    ...('alignment' in value ? ['alignment'] : []), ...('partners' in value ? ['partners'] : [])], 'Protein coordinate input');
   const name = alignmentText(value.name, 'Coordinate input name');
   if (!alignmentObject(value.source)) throw new Error('Coordinate source attribution is required.');
   alignmentKeys(value.source, ['kind', 'description', 'reference'], 'Coordinate source');
@@ -294,6 +306,28 @@ export function validateProteinCoordinateInput(value: unknown): ProteinCoordinat
   const input: ProteinCoordinateInput = { format: 'phage-explorer-protein-coordinates', version: 1, name, source,
     protein: { id, description, sequence }, structure: { format: 'mmcif', content: structure.content, labelAsymId,
       proteinStart: structure.proteinStart, model: structure.model, alternateLocation }, ...(alignment ? { alignment } : {}) };
+  if ('partners' in value) {
+    if (!Array.isArray(value.partners) || !value.partners.length || value.partners.length > PROTEIN_COORDINATE_LIMITS.partners) {
+      throw new Error('Provide 1–8 explicit partner-chain mappings, or omit partners for single-chain analysis.');
+    }
+    const chains = new Set([labelAsymId]), proteins = new Map([[id, sequence]]);
+    input.partners = value.partners.map(partner => {
+      if (!alignmentObject(partner)) throw new Error('A partner requires its protein, label chain, polymer offset and alternate location.');
+      alignmentKeys(partner, ['protein', 'labelAsymId', 'proteinStart', 'alternateLocation'], 'Coordinate partner');
+      // Reuse the exact single-chain contract. Content, source and model always
+      // come from the parent; a partner cannot substitute a coordinate frame.
+      const mapped = validateProteinCoordinateInput({ format: input.format, version: input.version,
+        name, source, protein: partner.protein, structure: { ...input.structure,
+          labelAsymId: partner.labelAsymId, proteinStart: partner.proteinStart, alternateLocation: partner.alternateLocation } });
+      if (chains.has(mapped.structure.labelAsymId)) throw new Error('Partner label chains must be distinct and cannot repeat the query chain.');
+      chains.add(mapped.structure.labelAsymId);
+      const previous = proteins.get(mapped.protein.id);
+      if (previous !== undefined && previous !== mapped.protein.sequence) throw new Error('A repeated protein ID must retain exactly the same supplied sequence across chains.');
+      proteins.set(mapped.protein.id, mapped.protein.sequence);
+      return { protein: mapped.protein, labelAsymId: mapped.structure.labelAsymId,
+        proteinStart: mapped.structure.proteinStart, alternateLocation: mapped.structure.alternateLocation };
+    }).sort((a, b) => a.labelAsymId < b.labelAsymId ? -1 : a.labelAsymId > b.labelAsymId ? 1 : 0);
+  }
   if (new TextEncoder().encode(JSON.stringify(input)).length > PROTEIN_COORDINATE_LIMITS.bytes) throw new Error('Protein coordinate input, including sequence and escaped mmCIF text, exceeds 4 MiB.');
   return input;
 }
@@ -301,7 +335,7 @@ export function validateProteinCoordinateInput(value: unknown): ProteinCoordinat
 export function prepareProteinCoordinateInput(content: string, fasta: string, name: string,
   mapping: { labelAsymId: string; proteinStart: number; model?: number; alternateLocation?: string | null },
   source: ProteinCoordinateInput['source'] = { kind: 'local', description: name, reference: null },
-  alignment?: ProteinCoordinateInput['alignment']): ProteinCoordinateInput {
+  alignment?: ProteinCoordinateInput['alignment'], partners?: ProteinCoordinatePartner[]): ProteinCoordinateInput {
   if (typeof fasta !== 'string' || fasta.length > PROTEIN_COORDINATE_LIMITS.proteinBytes ||
       new TextEncoder().encode(fasta).length > PROTEIN_COORDINATE_LIMITS.proteinBytes) throw new Error('Protein FASTA exceeds 128 KiB.');
   if (!alignmentObject(mapping) || Object.keys(mapping).some(key => !['labelAsymId', 'proteinStart', 'model', 'alternateLocation'].includes(key))) throw new Error('Unsupported protein coordinate mapping.');
@@ -320,7 +354,8 @@ export function prepareProteinCoordinateInput(content: string, fasta: string, na
   }
   return validateProteinCoordinateInput({ format: 'phage-explorer-protein-coordinates', version: 1, name, source, protein,
     structure: { format: 'mmcif', content, labelAsymId: mapping.labelAsymId, proteinStart: mapping.proteinStart,
-      model: mapping.model ?? 1, alternateLocation: mapping.alternateLocation ?? null }, ...(alignment ? { alignment } : {}) });
+      model: mapping.model ?? 1, alternateLocation: mapping.alternateLocation ?? null }, ...(alignment ? { alignment } : {}),
+      ...(partners ? { partners } : {}) });
 }
 
 interface CoordinateCifToken { text: string; bare: boolean }
@@ -457,10 +492,20 @@ export function parseProteinCoordinates(value: unknown): ParsedProteinCoordinate
   if (!atomLoop || !coordinates.length || authors.size !== 1) throw new Error('No uniquely identified C-alpha chain remains for the selected model, label chain and alternate location.');
   if (structure.alternateLocation !== null && !requestedAlternateSeen) throw new Error('The requested alternate location is absent from the selected chain/model.');
   coordinates.sort((a, b) => a.labelSeqId - b.labelSeqId);
+  const partners = input.partners?.map(partner => {
+    try {
+      const parsed = parseProteinCoordinates({ format: input.format, version: input.version, name: input.name, source: input.source,
+        protein: partner.protein, structure: { ...structure, labelAsymId: partner.labelAsymId,
+          proteinStart: partner.proteinStart, alternateLocation: partner.alternateLocation } });
+      return { protein: partner.protein, chain: parsed.chain, selection: parsed.selection };
+    } catch (cause) {
+      throw new Error('Partner chain ' + partner.labelAsymId + ': ' + (cause instanceof Error ? cause.message : String(cause)));
+    }
+  });
   return { input, chain: { proteinId: protein.id, labelAsymId: structure.labelAsymId, authAsymId: [...authors][0], start: structure.proteinStart, coordinates },
     selection: { dataBlock, model: structure.model, alternateLocation: structure.alternateLocation,
       minimumLabelSeqId: coordinates[0].labelSeqId, maximumLabelSeqId: coordinates[coordinates.length - 1].labelSeqId,
-      omittedAlternateAtoms, zeroOccupancyAtoms } };
+      omittedAlternateAtoms, zeroOccupancyAtoms }, ...(partners ? { partners } : {}) };
 }
 
 const AA = /^[ACDEFGHIKLMNPQRSTVWY]+$/;

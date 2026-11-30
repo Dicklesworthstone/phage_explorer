@@ -236,6 +236,60 @@ describe('standalone mmCIF input and exact polymer mapping', () => {
     expect(() => parseProteinCoordinates(value)).toThrow(/4 MiB/);
   });
 
+  test('maps explicit partner chains in the same file/model and retains omitted polymer positions', () => {
+    const value = { ...input(cif([...rows,
+      'ATOM C CA . GLY B 1 Y -8 A 0 0 4 1 1',
+      'ATOM C CA . THR B 3 Y -8 B 3 0 0 1 1',
+      'ATOM C CA . GLY B 1 Y -8 A 900 900 900 1 2',
+    ])), partners: [{ protein: { id: 'partner', description: 'Supplied partner', sequence: 'MGAT' },
+      labelAsymId: 'B', proteinStart: 2, alternateLocation: null }] };
+    const parsed = parseProteinCoordinates(value);
+    expect(parsed.chain.coordinates).toEqual(parseProteinCoordinates(input()).chain.coordinates);
+    expect(parsed.partners![0].chain).toEqual({ proteinId: 'partner', labelAsymId: 'B', authAsymId: 'Y', start: 2,
+      coordinates: [
+        { labelSeqId: 1, authSeqId: -8, insertionCode: 'A', aminoAcid: 'G', x: 0, y: 0, z: 4 },
+        { labelSeqId: 3, authSeqId: -8, insertionCode: 'B', aminoAcid: 'T', x: 3, y: 0, z: 0 },
+      ] });
+    expect(parsed.partners![0].selection.model).toBe(1);
+    expect(parsed.partners![0].selection.dataBlock).toBe(parsed.selection.dataBlock);
+    expect(parsed.input.structure.content).toBe(value.structure.content);
+    value.partners[0].protein.sequence = 'MGAQ';
+    expect(parsed.input.partners![0].protein.sequence).toBe('MGAT');
+    expect(() => parseProteinCoordinates(value)).toThrow(/Partner chain B.*does not match/);
+  });
+
+  test('rejects absent, duplicate and remapped partners instead of accepting a different coordinate frame', () => {
+    const base = input(cif([...rows, 'ATOM C CA . GLY B 1 Y -8 A 0 0 4 1 1']));
+    const partner = { protein: { id: 'partner', description: '', sequence: 'MGAT' }, labelAsymId: 'B', proteinStart: 2, alternateLocation: null };
+    for (const partners of [[], Array(9).fill(partner), [partner, partner], [{ ...partner, labelAsymId: 'A' }],
+      [{ ...partner, model: 2 }], [{ ...partner, content: cif() }], [{ ...partner, structure: base.structure }],
+      [{ ...partner, protein: { ...partner.protein, id: base.protein.id } }]]) {
+      expect(() => validateProteinCoordinateInput({ ...base, partners })).toThrow();
+    }
+    expect(() => parseProteinCoordinates({ ...base, partners: [{ ...partner, labelAsymId: 'C' }] })).toThrow(/Partner chain C.*No uniquely/);
+    expect(() => parseProteinCoordinates({ ...base, partners: [{ ...partner, proteinStart: 1 }] })).toThrow(/Partner chain B.*does not match/);
+    expect(() => parseProteinCoordinates({ ...base, partners: [{ ...partner, alternateLocation: 'B' }] })).toThrow(/Partner chain B.*absent/);
+    const conformers = input(cif([...rows,
+      'ATOM C CA A GLY B 1 Y -8 A 0 0 4 0.5 1',
+      'ATOM C CA B GLY B 1 Y -8 A 90 0 4 0.5 1',
+      'ATOM C CA . ALA B 2 Y -7 ? 0 0 0 0 1',
+    ]));
+    expect(() => parseProteinCoordinates({ ...conformers, partners: [partner] })).toThrow(/Partner chain B.*alternate/);
+    const selected = parseProteinCoordinates({ ...conformers, partners: [{ ...partner, alternateLocation: 'A' }] });
+    expect(selected.partners![0].selection).toMatchObject({ omittedAlternateAtoms: 1, zeroOccupancyAtoms: 1, alternateLocation: 'A' });
+    expect(selected.partners![0].chain.coordinates[0].x).toBe(0);
+  });
+
+  test('canonicalizes partner order while allowing exact same-protein structural copies', () => {
+    const base = input(cif([...rows, ...rows.map(row => row.replace(' A ', ' B ')), ...rows.map(row => row.replace(' A ', ' C '))]));
+    const partner = (labelAsymId: string) => ({ protein: base.protein, labelAsymId, proteinStart: 3, alternateLocation: null });
+    const first = parseProteinCoordinates({ ...base, partners: [partner('C'), partner('B')] });
+    const second = parseProteinCoordinates({ ...base, partners: [partner('B'), partner('C')] });
+    expect(first).toEqual(second);
+    expect(first.partners!.map(row => row.chain.labelAsymId)).toEqual(['B', 'C']);
+    expect(first.partners!.map(row => row.chain.proteinId)).toEqual(['target', 'target']);
+  });
+
   test('does not weaken the independent deposited-complex validation contract', async () => {
     await expect(parseProteinReferenceBundle(input())).rejects.toThrow();
   });

@@ -1,7 +1,7 @@
 import { describe, it } from 'bun:test';
 import assert from 'node:assert/strict';
 import snapshot from '../../../../data/protein-references/lambda-lamb-v1.json';
-import { createAnalysisRecord, serializeAnalysisRecord } from '../../../core/src/analysis-result';
+import { analysisJson, createAnalysisRecord, serializeAnalysisRecord } from '../../../core/src/analysis-result';
 import { parseProteinReferenceBundle, parseProteinAlignmentFasta, PROTEIN_ALIGNMENT_LIMITS, prepareProteinCoordinateInput, PROTEIN_COORDINATE_LIMITS } from '../../../core/src/protein-reference';
 import { type ProteinStructureOptions } from '../../../core/src/analysis/tail-fiber-structure';
 import { replaySavedResearch } from '../db/research-storage';
@@ -483,6 +483,49 @@ ATOM C CA . GLY A 6 Z 10 B 0 0 12 1 1
       assert.equal(await pending, false); assert.equal(workers[0].terminated, 1);
       late({ data: reply } as MessageEvent<ProteinEvidenceMessage>);
       assert.equal(session.getSnapshot().coordinateAccepted, null);
+    } finally { session.deactivate(); }
+  });
+
+  it('binds same-file partner geometry to exact submitted mappings and preserves accepted output on rejected or cancelled replacements', async () => {
+    const complex = input();
+    complex.structure.content = cif.replace('\n#\n', '\nATOM C CA . GLY B 1 Y -8 A 0 0 4 1 1\n#\n');
+    complex.partners = [{ protein: { id: 'partner', description: 'Own partner sequence', sequence: 'MGAT' },
+      labelAsymId: 'B', proteinStart: 2, alternateLocation: null }];
+    const request: ProteinEvidenceRequest = { kind: 'analyze-coordinates', input: complex,
+      options: { contactCutoffAngstrom: 5, minSequenceSeparation: 1 } };
+    const { session, workers, scope } = workspace();
+    try {
+      const good = session.run(scope, request, origin); await tick();
+      const answer = await executeProteinEvidenceRequest(workers[0].requests[0]);
+      if (answer.kind !== 'coordinate-experiment') throw new Error('Expected coordinate result');
+      assert.equal(answer.experiment.record.method.version, '3');
+      assert.equal(answer.experiment.result.coverage.interchainContacts, 1);
+      workers[0].emit(answer);
+      assert.equal(await good, true, session.getSnapshot().error ?? '');
+      const accepted = session.getSnapshot().coordinateAccepted!.record.resultId;
+      const changed = structuredClone(request);
+      changed.input.partners![0].protein.id = 'foreign';
+      const replacement = session.run(scope, request, origin); await tick();
+      workers[1].emit(await executeProteinEvidenceRequest(changed));
+      assert.equal(await replacement, false);
+      assert.match(session.getSnapshot().error!, /source|mapping|settings|identity/);
+      assert.equal(session.getSnapshot().coordinateAccepted!.record.resultId, accepted);
+
+      const forged = structuredClone(answer);
+      forged.experiment.result.partners![0].structure.labelAsymId = 'unsubmitted';
+      forged.experiment.record.fields.geometry.value = analysisJson(forged.experiment.result);
+      forged.experiment.record = await createAnalysisRecord(forged.experiment.record);
+      const wrongMetadata = session.run(scope, request, origin); await tick(); workers[2].emit(forged);
+      assert.equal(await wrongMetadata, false);
+      assert.equal(session.getSnapshot().coordinateAccepted!.record.resultId, accepted);
+
+      const pending = session.run(scope, request, origin); await tick();
+      const late = workers[3].onmessage!;
+      session.cancel(); assert.equal(await pending, false);
+      late({ data: answer } as MessageEvent<ProteinEvidenceMessage>);
+      assert.equal(session.getSnapshot().coordinateAccepted!.record.resultId, accepted);
+      const replay = await executeProteinEvidenceRequest({ kind: 'replay-coordinates', content: serializeAnalysisRecord(answer.experiment.record) });
+      assert.equal(replay.kind === 'coordinate-experiment' && replay.verified, true);
     } finally { session.deactivate(); }
   });
 

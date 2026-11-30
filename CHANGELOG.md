@@ -6,6 +6,34 @@ All notable changes to [Phage Explorer](https://github.com/Dicklesworthstone/pha
 
 ## Unreleased
 
+### Explicit partner-chain geometry from supplied mmCIF
+
+- Map up to eight partner protein chains from the same supplied mmCIF file,
+  model and coordinate frame. Prepare the mappings in the browser or with
+  `protein-structure prepare --partners`; retain explicit protein offsets,
+  alternate conformers and original residue identities.
+- Compute query-to-partner C-alpha distances and contacts with per-chain coverage.
+  Distinguish uncomputed comparisons from computed zero contacts; permit
+  query-chain-only analysis without discarding the partner inputs.
+- Capture and replay complete version-3 experiments, including optional query
+  alignment evidence, through the domain and shared browser/native workflows.
+  Keep single-chain version-1/2 construction and exports unchanged. Supplied
+  coordinates do not establish a biological assembly or binding affinity.
+  [Input format, controls and exports](data/protein-references/README.md#compare-explicitly-mapped-partner-chains).
+
+### Direct terminal result handoff and reference-codon replay
+
+- Open the exact selected workflow analysis in the standalone terminal experiment
+  pane with **B**, from either the result list or its field view. Preserve the
+  workflow, unfinished draft and captured source evidence; require explicit fresh
+  numerical verification before verified exports.
+  [Direct result handoff](https://github.com/Dicklesworthstone/phage_explorer/commit/a5a3251fc782c1efe7158def58028dd29094a55a).
+- Add reference-codon adaptation to the shared standalone dispatcher for count
+  references and captured source corpora, including supported recoded genetic
+  codes and method versions 1–4. Retain complete JSON and reject unsupported
+  projections before creating output files.
+  [Reference-codon replay](https://github.com/Dicklesworthstone/phage_explorer/commit/2279dda449e37799f75192f790ddfb09733a82fb).
+
 ### Complete phylogenetic chains in standalone replay
 
 - Reopen explicitly rooted phylogenies, direct or linked temporal diagnostics,

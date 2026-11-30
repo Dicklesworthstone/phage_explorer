@@ -73,7 +73,7 @@ export async function executeProteinEvidenceRequest(request: ProteinEvidenceRequ
     return { kind: 'coordinates', input: parseProteinCoordinates(request.input).input };
   }
   if (request.kind === 'analyze-coordinates') {
-    progress('Computing supplied within-chain C-alpha geometry and any exactly matched alignment diversity');
+    progress('Computing mapped query/partner C-alpha geometry and any exactly matched alignment diversity');
     return { kind: 'coordinate-experiment', experiment: await createProteinCoordinateExperiment(request.input, request.options), verified: false };
   }
   if (request.kind === 'replay-coordinates') {
@@ -234,6 +234,18 @@ export class ProteinEvidenceSession {
                       && record.fields.alignment?.kind === (demo ? 'demo' : 'sequence-score')
                       && same(record.fields.alignment.value, result.alignment)
                     : result.alignment === undefined && record.fields.alignment?.kind === 'unavailable';
+                  const partnersMatch = input.partners
+                    ? Array.isArray(result.partners) && result.partners.length === input.partners.length &&
+                      result.partners.every((partner, index) => {
+                        const expected = input.partners![index];
+                        return partner.protein.id === expected.protein.id && partner.protein.description === expected.protein.description &&
+                          partner.protein.length === expected.protein.sequence.length &&
+                          partner.structure.labelAsymId === expected.labelAsymId && partner.structure.proteinStart === expected.proteinStart &&
+                          partner.structure.model === input.structure.model && partner.structure.dataBlock === result.structure.dataBlock &&
+                          partner.structure.alternateLocation === expected.alternateLocation &&
+                          partner.compared === (experiment.options.contactScope === 'assembly');
+                      })
+                    : result.partners === undefined;
                   if (!same(record.method, proteinCoordinateMethod(input)) || record.seed !== null || record.inputs.length !== 1 ||
                       record.inputs[0].id !== 'coordinates' || record.inputs[0].accession !== null || record.inputs[0].source !== input.source.kind ||
                       result.protein.id !== input.protein.id || result.protein.length !== input.protein.sequence.length ||
@@ -241,9 +253,9 @@ export class ProteinEvidenceSession {
                       result.structure.model !== input.structure.model || result.structure.alternateLocation !== input.structure.alternateLocation ||
                       !same(record.inputs[0].data, input) || !same(record.parameters, experiment.options) ||
                       record.fields.geometry?.kind !== (demo ? 'demo' : 'sequence-score') ||
-                      !same(record.fields.geometry.value, result) || !alignmentMatches ||
+                      !same(record.fields.geometry.value, result) || !alignmentMatches || !partnersMatch ||
                       (expectedCoordinates !== null && (!same(expectedCoordinates, input) || !same(expectedCoordinateOptions, experiment.options))) ||
-                      (saved !== null && saved.resultId !== record.resultId)) {
+                      (saved !== null && !same(saved, record))) {
                     throw new Error('Local mmCIF reply differs from its submitted source, mapping, settings or saved identity.');
                   }
                   finish(message);

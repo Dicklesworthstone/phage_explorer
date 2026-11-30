@@ -19,7 +19,7 @@ import {
   PROTEIN_ALIGNMENT_METHOD, createProteinAlignmentExperiment, replayProteinAlignmentExperiment,
   resolveProteinAlignmentOptions, exportProteinAlignmentTsv,
   createProteinCoordinateExperiment, replayProteinCoordinateExperiment, exportProteinCoordinateTsv, PROTEIN_COORDINATE_METHOD,
-  ALIGNED_PROTEIN_COORDINATE_METHOD,
+  ALIGNED_PROTEIN_COORDINATE_METHOD, PARTNER_PROTEIN_COORDINATE_METHOD,
 } from './tail-fiber-structure';
 
 function createMockPhage(overrides: Partial<PhageFull> = {}): PhageFull {
@@ -873,6 +873,93 @@ describe('local mmCIF geometry, exact exports and replay', () => {
     expect(supplied.result.contacts).toEqual(deposited.result.contacts);
     expect(supplied.result.residues.map(row => row.coordinate)).toEqual(deposited.result.residues.map(row => row.coordinate));
     expect(supplied.result.coverage.coordinateResidues).toBe(420);
+  });
+
+  const partnerInput = () => ({ ...input(),
+    structure: { ...input().structure, content: content.replace('\n#\n', '\n' + [
+      'ATOM C CA . GLY B 1 Y -8 A 0 0 4 1 1',
+      'ATOM C CA . THR B 3 Y -8 B 3 0 0 1 1',
+      'ATOM C CA . ALA C 1 W 1 ? 0 0 0 1 1', // Unselected chain cannot enter geometry.
+    ].join('\n') + '\n#\n') },
+    partners: [{ protein: { id: 'partner', description: 'Literal partner protein', sequence: 'MGAT' },
+      labelAsymId: 'B', proteinStart: 2, alternateLocation: null }] });
+
+  it('computes independent query-to-partner distances with exact chain, protein and author identities', async () => {
+    const experiment = await createProteinCoordinateExperiment(partnerInput(), { contactCutoffAngstrom: 5, minSequenceSeparation: 1 });
+    const { result, record } = experiment;
+    expect(record.method).toEqual(PARTNER_PROTEIN_COORDINATE_METHOD);
+    expect(experiment.options.contactScope).toBe('assembly');
+    expect(result.contacts.map(row => [row.kind, row.query.proteinPosition, row.partner.proteinPosition, row.distanceAngstrom])).toEqual([
+      ['intrachain', 3, 5, 5], ['interchain', 3, 2, 4], ['interchain', 3, 4, 3], ['interchain', 5, 4, 4],
+    ]);
+    expect(result.contacts[1].partner).toEqual({ proteinId: 'partner', labelAsymId: 'B', authAsymId: 'Y',
+      proteinPosition: 2, labelSeqId: 1, authSeqId: -8, insertionCode: 'A', aminoAcid: 'G' });
+    expect(result.residues.filter(row => row.coordinate).map(row => [row.interchainNeighbors, row.comparedResidues, row.nearestNonlocalDistanceAngstrom]))
+      .toEqual([[2, 4, 3], [1, 4, 4], [0, 4, 8]]);
+    expect(result.residues[3].interchainNeighbors).toBeNull();
+    expect(result.coverage).toEqual({ proteinResidues: 9, coordinateResidues: 3, unmappedResidues: 6,
+      intrachainContacts: 1, partnerChains: 1, partnerCoordinateResidues: 2, interchainContacts: 3 });
+    expect(result.partners![0]).toMatchObject({ protein: { id: 'partner', length: 4 }, coordinateResidues: 2,
+      unmappedResidues: 2, compared: true, contacts: 3, structure: { labelAsymId: 'B', authAsymId: 'Y', model: 1, proteinStart: 2 } });
+    const tsv = exportProteinCoordinateTsv(record, 'contacts').split('\n').filter(line => line && !line.startsWith('#'));
+    expect(tsv[0].split('\t')[0]).toBe('kind');
+    expect(tsv[2]).toBe('interchain\ttarget\tA\tZ\t3\t1\t-2\t\tA\tpartner\tB\tY\t2\t1\t-8\tA\tG\t4');
+    expect(exportProteinCoordinateTsv(record)).toContain('interchain_neighbors');
+    expect(exportProteinCoordinateTsv(record)).toContain('partner_coverage=');
+  });
+
+  it('applies sequence separation only within chains and distinguishes uncomputed partner contacts from zero', async () => {
+    const experiment = await createProteinCoordinateExperiment(partnerInput(), { contactCutoffAngstrom: 3, minSequenceSeparation: 10000 });
+    expect(experiment.result.contacts.map(row => [row.kind, row.query.proteinPosition, row.partner.proteinPosition, row.distanceAngstrom]))
+      .toEqual([['interchain', 3, 4, 3]]);
+    const tighter = await createProteinCoordinateExperiment(partnerInput(), { contactCutoffAngstrom: 2.999, minSequenceSeparation: 10000 });
+    expect(tighter.result.coverage.interchainContacts).toBe(0);
+    expect(tighter.result.partners![0].contacts).toBe(0);
+    const chainOnly = await createProteinCoordinateExperiment(partnerInput(), { contactScope: 'chain', contactCutoffAngstrom: 5, minSequenceSeparation: 1 });
+    expect(chainOnly.result.coverage.interchainContacts).toBeNull();
+    expect(chainOnly.result.partners![0].compared).toBe(false);
+    expect(chainOnly.result.partners![0].contacts).toBeNull();
+    expect(chainOnly.result.residues.every(row => row.interchainNeighbors === null)).toBe(true);
+    expect(chainOnly.result.contacts.map(row => row.kind)).toEqual(['intrachain']);
+  });
+
+  it('replays partner evidence and rejects rehashed source, coverage, geometry and method substitutions', async () => {
+    const original = await createProteinCoordinateExperiment(partnerInput(), { contactCutoffAngstrom: 5, minSequenceSeparation: 1 });
+    const saved = serializeAnalysisRecord(original.record);
+    const replay = await replayProteinCoordinateExperiment(saved);
+    expect(serializeAnalysisRecord(replay.record)).toBe(saved);
+    expect(exportProteinCoordinateTsv(replay.record, 'contacts')).toBe(exportProteinCoordinateTsv(original.record, 'contacts'));
+    const edits: Array<(record: AnalysisRecord) => void> = [
+      record => { (record.fields.geometry.value as any).contacts[1].distanceAngstrom = 2; },
+      record => { (record.fields.geometry.value as any).partners[0].coordinateResidues = 4; },
+      record => { (record.inputs[0].data as any).partners[0].protein.sequence = 'MGAA'; },
+      record => { (record.inputs[0].data as any).structure.content += '# changed source bytes\n'; },
+      record => { record.inputs[0].description = 'A different source identity'; },
+      record => { record.method = ALIGNED_PROTEIN_COORDINATE_METHOD; },
+    ];
+    for (const edit of edits) {
+      const changed = structuredClone(original.record); edit(changed);
+      const forged = await createAnalysisRecord(changed);
+      await expect(replayProteinCoordinateExperiment(serializeAnalysisRecord(forged))).rejects.toThrow();
+    }
+    const aligned = { ...partnerInput(), alignment: alignedInput().alignment };
+    const combined = await createProteinCoordinateExperiment(aligned, original.options);
+    expect(combined.record.method.version).toBe('3');
+    expect(combined.result.contacts).toEqual(original.result.contacts);
+    expect(combined.result.residues[4].alignment!.entropyBits).toBe(1);
+    expect(serializeAnalysisRecord((await replayProteinCoordinateExperiment(serializeAnalysisRecord(combined.record))).record))
+      .toBe(serializeAnalysisRecord(combined.record));
+    expect(exportProteinCoordinateTsv(combined.record)).toContain('alignment_column_1based');
+  });
+
+  it('keeps numerical geometry independent of atom row ordering without discarding raw input identity', async () => {
+    const original = partnerInput(), reversed = structuredClone(original);
+    reversed.structure.content = original.structure.content.replace(
+      'ATOM C CA . GLY B 1 Y -8 A 0 0 4 1 1\nATOM C CA . THR B 3 Y -8 B 3 0 0 1 1',
+      'ATOM C CA . THR B 3 Y -8 B 3 0 0 1 1\nATOM C CA . GLY B 1 Y -8 A 0 0 4 1 1');
+    const first = await createProteinCoordinateExperiment(original), second = await createProteinCoordinateExperiment(reversed);
+    expect(first.result).toEqual(second.result);
+    expect(first.record.resultId).not.toBe(second.record.resultId);
   });
 
   it('honors cancellation and refuses budgets without returning partial geometry', async () => {

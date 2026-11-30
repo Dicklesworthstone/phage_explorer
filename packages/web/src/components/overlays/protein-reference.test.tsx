@@ -214,6 +214,8 @@ describe('standalone local mmCIF presentation', () => {
       expect(html).toContain('aria-label="' + control + '"');
     }
     expect(html).toContain('No receptor, embedding, publication or homolog alignment is required');
+    expect(html).toContain('Add partner chain');
+    expect(html).toContain('Optional partner chains in this mmCIF file');
     expect(html).toContain('label_seq_id 1');
     expect(html).toMatch(/<button[^>]*disabled=""[^>]*>Review local mmCIF mapping/);
     expect(html).toMatch(/<button[^>]*disabled=""[^>]*>Analyze local mmCIF geometry/);
@@ -280,5 +282,24 @@ ATOM C CA . GLY A 6 Z 10 B 0 0 12 1 1
     expect(mapped).toContain('D:1, N:1');
     expect(mapped).toContain('6 / 10B');
     expect(mapped).toContain('unavailable');
+    const complex = { ...input,
+      structure: { ...input.structure, content: cif.replace('\n#\n', '\nATOM C CA . GLY B 1 Y -8 A 0 0 4 1 1\n#\n') },
+      partners: [{ protein: { id: '<i>partner</i>', description: 'Own sequence', sequence: 'MGAT' },
+        labelAsymId: 'B', proteinStart: 2, alternateLocation: null }] };
+    const complexExperiment = await createProteinCoordinateExperiment(complex, { contactCutoffAngstrom: 5, minSequenceSeparation: 1 });
+    const complexHtml = renderToStaticMarkup(<ProteinCoordinateResults experiment={complexExperiment} verified={true} />);
+    expect(complexHtml).toContain('Supplied partner chain coverage');
+    expect(complexHtml).toContain('&lt;i&gt;partner&lt;/i&gt;');
+    expect(complexHtml).not.toContain('<i>partner</i>');
+    expect(complexHtml).toContain('Partner-chain neighbors');
+    expect(complexHtml).toContain('interchain');
+    expect(complexHtml).toContain('4.000');
+    expect(complexHtml).toContain('Query-to-partner C-alpha contacts are included');
+    expect(complexHtml).toContain('Notebook 23');
+    expect(complexHtml).toContain('explicitly matched target aligned-target');
+    const chainOnly = await createProteinCoordinateExperiment(complex, { contactScope: 'chain' });
+    const restrictedHtml = renderToStaticMarkup(<ProteinCoordinateResults experiment={chainOnly} verified={false} />);
+    expect(restrictedHtml).toContain('partner contacts were not computed');
+    expect(restrictedHtml).toContain('unavailable');
   });
 });

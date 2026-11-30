@@ -283,6 +283,104 @@ test('local protein alignment and mmCIF evidence survive export, saved replay an
   } finally { await finalize(); }
 });
 
+test('explicit local partner chains compute literal contacts, replay exact sources and retain missing coverage', async ({ page }, testInfo) => {
+  test.setTimeout(120000);
+  const { finalize } = setupTestHarness(page, testInfo);
+  await page.addInitScript(() => localStorage.setItem('phage-explorer-main-prefs', JSON.stringify({ experienceLevel: 'power' })));
+  const cif = 'data_partner_fixture\nloop_\n' + ['group_PDB', 'type_symbol', 'label_atom_id', 'label_alt_id', 'label_comp_id', 'label_asym_id',
+    'label_seq_id', 'auth_asym_id', 'auth_seq_id', 'pdbx_PDB_ins_code', 'Cartn_x', 'Cartn_y', 'Cartn_z', 'occupancy', 'pdbx_PDB_model_num']
+    .map(name => '_atom_site.' + name).join('\n') + '\n' + [
+      'ATOM C CA . ALA A 1 Z -2 ? 0 0 0 1 1', 'ATOM C CA . ASP A 3 Z 10 A 3 4 0 1 1', 'ATOM C CA . GLY A 6 Z 10 B 0 0 12 1 1',
+      'ATOM C CA . GLY B 1 Y -8 A 0 0 4 1 1', 'ATOM C CA . THR B 3 Y -8 B 3 0 0 1 1',
+      'ATOM C CA . GLY B 1 Y -8 A 0 0 90 1 2', 'ATOM C CA . GLY C 1 Y -8 ? 0 0 0 1 1',
+    ].join('\n') + '\n#\n';
+  try {
+    await page.goto('/?phage=lambda&model=0');
+    await expectExplorerIdentity(page, testInfo);
+    const welcome = page.getByRole('dialog', { name: 'Welcome to Phage Explorer' });
+    if (await welcome.isVisible()) await welcome.getByRole('button', { name: 'Skip', exact: true }).click();
+    const overlay = await openReferences(page);
+    const workbench = overlay.getByRole('region', { name: 'Local mmCIF coordinate workbench', exact: true });
+    await workbench.getByLabel('Local mmCIF file', { exact: true }).setInputFiles({ name: 'complex.cif', mimeType: 'text/plain', buffer: Buffer.from(cif) });
+    await workbench.getByLabel('Coordinate protein FASTA', { exact: true }).setInputFiles({ name: 'query.faa', mimeType: 'text/plain', buffer: Buffer.from('>query\nMKACDEFGH\n') });
+    await workbench.getByLabel('mmCIF label chain ID', { exact: true }).fill('A');
+    await workbench.getByLabel('Protein position for polymer label 1', { exact: true }).fill('3');
+    await workbench.getByLabel('Coordinate source description', { exact: true }).fill('Supplied literal complex');
+    await workbench.getByLabel('Coordinate source citation', { exact: true }).fill('Complex notebook');
+    await workbench.getByRole('button', { name: 'Add partner chain', exact: true }).click();
+    await expect(workbench.getByRole('button', { name: 'Review local mmCIF mapping', exact: true })).toBeDisabled();
+    await workbench.getByLabel('Partner protein FASTA 1', { exact: true }).setInputFiles({ name: 'partner.faa', mimeType: 'text/plain', buffer: Buffer.from('>partner\nMGAT\n') });
+    await workbench.getByLabel('Partner label chain 1', { exact: true }).fill('B');
+    await workbench.getByLabel('Partner protein start 1', { exact: true }).fill('2');
+    await workbench.getByRole('button', { name: 'Review local mmCIF mapping', exact: true }).click();
+    await expect(workbench).toContainText('Explicit partners: partner / B');
+    await expect(workbench.getByLabel('Include query-to-partner contacts', { exact: true })).toBeChecked();
+    await workbench.getByLabel('Local CA distance cutoff', { exact: true }).fill('5');
+    await workbench.getByLabel('Local minimum sequence separation', { exact: true }).fill('1');
+    await workbench.getByRole('button', { name: 'Analyze local mmCIF geometry', exact: true }).click();
+    const result = workbench.getByRole('region', { name: 'Local mmCIF geometry results', exact: true });
+    await expect(result.getByRole('region', { name: 'Supplied partner chain coverage', exact: true })).toContainText('2 / 4');
+    await expect(result).toContainText('3 / 9');
+    await expect(result).toContainText('Complex notebook');
+    await result.getByText('Supplied-chain contact pairs (4)', { exact: true }).click();
+    await expect(result).toContainText('query / A → partner / B');
+    const save = async (name: string, filename: string) => {
+      const pending = page.waitForEvent('download');
+      await result.getByRole('button', { name, exact: true }).click();
+      const downloaded = await pending;
+      expect(await downloaded.failure()).toBeNull();
+      const path = testInfo.outputPath(filename); await downloaded.saveAs(path);
+      return { path, content: await readFile(path, 'utf8') };
+    };
+    const saved = await save('Export local coordinate experiment JSON', 'partner-experiment.json');
+    const record = JSON.parse(saved.content), evidence = record.fields.geometry.value;
+    expect(record.method.version).toBe('3');
+    expect(evidence.coverage).toMatchObject({ coordinateResidues: 3, partnerChains: 1, partnerCoordinateResidues: 2, interchainContacts: 3 });
+    expect(evidence.partners[0]).toMatchObject({ protein: { id: 'partner', length: 4 }, coordinateResidues: 2, unmappedResidues: 2, contacts: 3 });
+    expect(evidence.contacts.map((contact: { kind: string; query: { proteinPosition: number }; partner: { proteinPosition: number }; distanceAngstrom: number }) =>
+      [contact.kind, contact.query.proteinPosition, contact.partner.proteinPosition, contact.distanceAngstrom])).toEqual([
+        ['intrachain', 3, 5, 5], ['interchain', 3, 2, 4], ['interchain', 3, 4, 3], ['interchain', 5, 4, 4],
+      ]);
+    expect(evidence.residues[3].coordinate).toBeNull();
+    expect(evidence.residues[3].interchainNeighbors).toBeNull();
+    expect(evidence.residues[7].interchainNeighbors).toBe(0);
+    const contacts = await save('Export local coordinate contact TSV', 'partner-contacts.tsv');
+    expect(contacts.content).toContain('kind\tquery_protein\t');
+    expect(contacts.content).toContain('interchain\tquery\tA\tZ\t3\t1\t-2\t\tA\tpartner\tB\tY\t2\t1\t-8\tA\tG\t4\n');
+    const prepared = await save('Export prepared coordinate input JSON', 'partner-input.json');
+    const input = JSON.parse(prepared.content);
+    expect(input.structure.content).toBe(cif);
+    expect(input.partners[0]).toMatchObject({ labelAsymId: 'B', proteinStart: 2, protein: { id: 'partner', sequence: 'MGAT' } });
+    await workbench.getByLabel('Replay local coordinate experiment JSON', { exact: true }).setInputFiles(saved.path);
+    await expect(result).toContainText('Fresh replay verified');
+    expect((await save('Export local coordinate experiment JSON', 'partner-replayed.json')).content).toBe(saved.content);
+    input.partners[0].labelAsymId = 'missing';
+    await workbench.getByLabel('Load prepared coordinate input JSON', { exact: true }).setInputFiles({ name: 'missing-partner.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(input)) });
+    await expect(workbench.getByRole('alert')).toContainText('Partner chain missing');
+    expect((await save('Export local coordinate experiment JSON', 'partner-after-failure.json')).content).toBe(saved.content);
+    await workbench.getByLabel('Include query-to-partner contacts', { exact: true }).uncheck();
+    await workbench.getByRole('button', { name: 'Analyze local mmCIF geometry', exact: true }).click();
+    await expect(result).toContainText('partner contacts were not computed');
+    const chainSaved = await save('Export local coordinate experiment JSON', 'partner-chain-only.json');
+    const chain = JSON.parse(chainSaved.content).fields.geometry.value;
+    expect(chain.coverage.interchainContacts).toBeNull();
+    expect(chain.partners[0].contacts).toBeNull();
+    expect(chain.contacts).toHaveLength(1);
+    expect(chain.residues[2].interchainNeighbors).toBeNull();
+    // Inspecting a new mapping defaults to its available partners; manual edits
+    // and saved experiment options retain the user's explicit scope.
+    await workbench.getByLabel('Load prepared coordinate input JSON', { exact: true }).setInputFiles(prepared.path);
+    await expect(workbench.getByLabel('Include query-to-partner contacts', { exact: true })).toBeChecked();
+    await workbench.getByLabel('Include query-to-partner contacts', { exact: true }).uncheck();
+    await workbench.getByLabel('Local CA distance cutoff', { exact: true }).fill('4');
+    await expect(workbench.getByLabel('Include query-to-partner contacts', { exact: true })).not.toBeChecked();
+    await workbench.getByLabel('Replay local coordinate experiment JSON', { exact: true }).setInputFiles(chainSaved.path);
+    await expect(result).toContainText('Fresh replay verified');
+    await expect(workbench.getByLabel('Include query-to-partner contacts', { exact: true })).not.toBeChecked();
+    await testInfo.attach('partner-geometry-evidence', { path: saved.path, contentType: 'application/json' });
+  } finally { await finalize(); }
+});
+
 test('closing and changing phage while the real protein worker is loading cannot accept stale evidence', async ({ page }, testInfo) => {
   const { finalize } = setupTestHarness(page, testInfo);
   await page.addInitScript(() => localStorage.setItem('phage-explorer-main-prefs', JSON.stringify({ experienceLevel: 'power' })));
