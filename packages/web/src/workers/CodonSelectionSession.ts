@@ -66,14 +66,14 @@ export class CodonSelectionSession {
     const old = this.owner; this.owner = null; old?.abort();
     this.publish({ busy: false, phase: '', ...(old ? { notice: 'Codon work cancelled; accepted evidence was preserved.' } : {}) });
   };
-  run = async (input: CodonSelectionRequest | Promise<CodonSelectionRequest>): Promise<void> => {
-    if (!this.active) { if (input instanceof Promise) void input.catch(() => {}); return; }
+  run = async (input: CodonSelectionRequest | Promise<CodonSelectionRequest>): Promise<boolean> => {
+    if (!this.active) { if (input instanceof Promise) void input.catch(() => {}); return false; }
     this.cancel(); const owner = new AbortController(); this.owner = owner;
     const current = () => this.active && this.owner === owner && !owner.signal.aborted;
     this.publish({ busy: true, phase: 'Reading local codon input', error: null, notice: null });
     try {
       const request = await read(input instanceof Promise ? input.then(v => structuredClone(v)) : Promise.resolve(structuredClone(input)), owner.signal);
-      if (!current()) return;
+      if (!current()) return false;
       const value = await new Promise<CodonSelectionWork>((resolve, reject) => {
         const worker = this.factory(); let done = false;
         const finish = (value?: CodonSelectionWork, error?: Error) => {
@@ -93,9 +93,11 @@ export class CodonSelectionSession {
         try { if (!current()) cancel(); else worker.postMessage(request); }
         catch (cause) { finish(undefined, cause instanceof Error ? cause : new Error(String(cause))); }
       });
-      if (current()) this.publish({ accepted: value, notice: value.verified ? 'Verified codon replay: fresh counts, distances and evidence identity match.'
+      if (!current()) return false;
+      this.publish({ accepted: value, notice: value.verified ? 'Verified codon replay: fresh counts, distances and evidence identity match.'
         : value.result ? 'Aligned codon comparison complete. Inspect exclusions and unavailable ratios.' : 'Codon alignment loaded. Review the inputs, then run a comparison.' });
-    } catch (cause) { if (current()) this.publish({ error: cause instanceof Error ? cause.message : String(cause) }); }
+      return true;
+    } catch (cause) { if (current()) this.publish({ error: cause instanceof Error ? cause.message : String(cause) }); return false; }
     finally { if (current()) { this.owner = null; this.publish({ busy: false, phase: '' }); } }
   };
 }

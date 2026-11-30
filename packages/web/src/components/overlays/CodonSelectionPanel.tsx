@@ -6,6 +6,8 @@ import { CodonSelectionSession, type CodonSelectionRequest } from '../../workers
 import { useTheme } from '../../hooks/useTheme';
 import { downloadString } from '../../utils/export';
 import { AnalysisRecordDetails } from './primitives/OverlayProvenance';
+import { SavedResearchPanel } from './SavedResearchPanel';
+import { replaySavedResearch } from '../../db/research-storage';
 
 const number = (v: number | null): string => v === null ? 'Unavailable' : v.toPrecision(8);
 function EstimateCells({ value }: { value: CodonEstimate }): React.ReactElement {
@@ -35,7 +37,9 @@ function WindowPlot({ pair }: { pair: CodonPairResult }): React.ReactElement {
 export function CodonSelectionPanel(): React.ReactElement {
   const id = useId(), { theme } = useTheme();
   const session = useMemo(() => new CodonSelectionSession(() => new Worker(new URL('../../workers/codon-selection.worker.ts', import.meta.url), { type: 'module' })), []);
-  const { accepted, busy, phase, error, notice } = useSyncExternalStore(session.subscribe, session.getSnapshot, session.getSnapshot);
+  const { accepted, busy: analysisBusy, phase, error, notice } = useSyncExternalStore(session.subscribe, session.getSnapshot, session.getSnapshot);
+  const [storageBusy, setStorageBusy] = useState(false);
+  const busy = analysisBusy || storageBusy;
   const [fasta, setFasta] = useState(''), [file, setFile] = useState<File | null>(null);
   const [name, setName] = useState(''), [description, setDescription] = useState(''), [reference, setReference] = useState(''), [license, setLicense] = useState('');
   const [method, setMethod] = useState(''), [homology, setHomology] = useState(''), [confirmed, setConfirmed] = useState(false);
@@ -58,13 +62,18 @@ export function CodonSelectionPanel(): React.ReactElement {
   return <section aria-label="Private aligned codon comparison" style={{ display: 'grid', gap: '1rem', color: theme.colors.text, overflowWrap: 'anywhere' }}>
     <h3>Explicit coding-alignment dN/dS</h3>
     <p>Load homologous CDS sequences already aligned by codons in coding 5′→3′ orientation. The selected raw genome and diff reference are not used as an alignment.
-      Inputs remain local. Counts and distances are descriptive; a large ratio alone is not evidence of positive selection. Export before closing.</p>
+      Inputs remain local. Counts and distances are descriptive; a large ratio alone is not evidence of positive selection. Save an accepted experiment locally or export before closing.</p>
+    <SavedResearchPanel kind="codon-selection" suggestedName={`${accepted?.input.name ?? 'Aligned CDS'} · dN/dS`}
+      capture={accepted?.record ? () => serializeAnalysisRecord(accepted.record!) : null}
+      disabled={analysisBusy} onActivityChange={setStorageBusy}
+      restore={(content, signal) => replaySavedResearch(signal, { run: () => session.run({ kind: 'import', content }),
+        cancel: session.cancel, error: () => session.getSnapshot().error })} />
     <label htmlFor={`${id}-saved`}>Import codon dataset or saved comparison JSON</label>
     <input id={`${id}-saved`} type="file" accept=".json,application/json" disabled={busy} onChange={event => {
       const selected = event.currentTarget.files?.[0]; event.currentTarget.value = ''; if (!selected) return;
       run(selected.size > 10 * 1024 * 1024 ? Promise.reject(new Error('Saved codon input exceeds 10 MiB.')) : selected.text().then(content => ({ kind: 'import' as const, content })));
     }} />
-    <button type="button" disabled={!busy} onClick={session.cancel}>Cancel codon work</button>
+    <button type="button" disabled={!analysisBusy} onClick={session.cancel}>Cancel codon work</button>
     <p role="status" data-testid="codon-status">{busy ? `${phase}. Accepted evidence remains unchanged.` : notice ?? 'No aligned CDS data loaded.'}</p>
     {(error || exportError) && <p role="alert">{error ?? exportError}</p>}
     <details open={!accepted}><summary>Prepare aligned CDS input</summary>

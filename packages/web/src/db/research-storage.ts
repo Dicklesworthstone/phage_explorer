@@ -10,6 +10,7 @@ export const RESEARCH_SNAPSHOT_TYPES = {
   workflow: { title: 'command workflows', format: 'phage-explorer-commands', methods: [] },
   views: { title: 'named explorer views', format: 'phage-explorer-saved-views', methods: [] },
   'codon-reference': { title: 'reference experiments', format: 'phage-explorer-analysis', methods: ['reference-codon-adaptation'] },
+  'codon-selection': { title: 'aligned CDS dN/dS experiments', format: 'phage-explorer-analysis', methods: ['aligned-codon-dnds'] },
   pangenome: { title: 'pangenome experiments', format: 'phage-explorer-analysis', methods: ['alignment-pangenome'] },
   synteny: { title: 'synteny experiments', format: 'phage-explorer-analysis', methods: ['annotation-order-synteny'] },
   compatibility: { title: 'aligned-site compatibility experiments', format: 'phage-explorer-analysis', methods: ['aligned-dna-site-compatibility'] },

@@ -4,6 +4,7 @@ import { CodonSelectionSession, executeCodonSelectionRequest, type CodonSelectio
   type CodonSelectionMessage, type CodonSelectionWork } from './CodonSelectionSession';
 import type { CodonAlignmentInput } from '../../../core/src/analysis/codon-selection';
 import { createAnalysisRecord, serializeAnalysisRecord } from '../../../core/src/analysis-result';
+import { replaySavedResearch } from '../db/research-storage';
 const fixture = (): CodonAlignmentInput => ({ format:'phage-explorer-codon-alignment',version:1,name:'Session test',
   source:{kind:'local',description:'Synthetic test supplied locally',reference:'Hand-derived fixture',license:'CC0'},
   alignment:{fasta:'>a\n'+'GCT'.repeat(10)+'\n>b\nGCCGAT'+'GCT'.repeat(8),homologousCodons:true,orientation:'coding-5to3',frame:0,geneticCode:11,method:'Aligned by construction',reference:'Test CDS columns'} });
@@ -24,6 +25,45 @@ const load = async () => {
   await session.run({kind:'load',input:fixture()}); return {session,workers};
 };
 describe('coding alignment worker requests and lifecycle',()=>{
+  it('saved-library replay reports fresh completion and cannot publish a cancelled or failed replacement', async () => {
+    let automatic = true;
+    const workers: FakeWorker[] = [];
+    const session = new CodonSelectionSession(() => {
+      const worker = new FakeWorker(automatic); workers.push(worker); return worker;
+    });
+    session.activate();
+    try {
+      assert.equal(await session.run({ kind: 'analyze', input: fixture(), options: { windowCodons: 2 } }), true);
+      const original = session.getSnapshot().accepted!;
+      const json = serializeAnalysisRecord(original.record!);
+      const reopen = (content: string, signal: AbortSignal) => replaySavedResearch(signal, {
+        run: () => session.run({ kind: 'import', content }), cancel: session.cancel,
+        error: () => session.getSnapshot().error,
+      });
+      await reopen(json, new AbortController().signal);
+      const accepted = session.getSnapshot().accepted!;
+      assert.equal(accepted.verified, true);
+      assert.deepEqual(accepted.record, original.record);
+      assert.deepEqual(accepted.result, original.result);
+      await assert.rejects(reopen('{}', new AbortController().signal));
+      assert.strictEqual(session.getSnapshot().accepted, accepted);
+      automatic = false;
+      const controller = new AbortController();
+      const pending = reopen(json, controller.signal);
+      await flush();
+      const worker = workers.at(-1)!;
+      assert.equal(worker.automatic, false);
+      const late = worker.onmessage!;
+      controller.abort();
+      await assert.rejects(pending, { name: 'AbortError' });
+      assert.equal(worker.stopped, true);
+      late({ data: { kind: 'result', value: original } } as MessageEvent<CodonSelectionMessage>);
+      assert.strictEqual(session.getSnapshot().accepted, accepted);
+      assert.equal(session.getSnapshot().busy, false);
+      session.deactivate();
+      assert.equal(await session.run({ kind: 'import', content: json }), false);
+    } finally { session.deactivate(); }
+  });
   it('loads without computing and then returns the actual hand-derived result',async()=>{
     const {session,workers}=await load();assert.equal(session.getSnapshot().accepted?.result,null);
     await session.run({kind:'analyze',input:fixture(),options:{}});

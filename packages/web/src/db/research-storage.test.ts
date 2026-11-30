@@ -13,6 +13,7 @@ import { executeHostMetabolismRequest } from '../workers/HostMetabolismSession';
 import { hostGeneWorkflowFixture } from '../../../core/src/analysis/host-gene-knockout.fixture';
 import { createCompatibilityExperiment, replayCompatibilityExperiment } from '../../../core/src/analysis/alignment-compatibility';
 import { executeAttachmentRequest, isProphageExcisionWork } from '../workers/ProphageAttachmentSession';
+import { executeCodonSelectionRequest } from '../workers/CodonSelectionSession';
 
 import { readLocalTextFile } from '../utils/fileSystem';
 
@@ -520,6 +521,46 @@ async function savedCollection(rows: Array<{ kind: ResearchSnapshotKind; name: s
 }
 
 describe('portable saved research collections', () => {
+  it('transfers exact aligned-CDS experiments with private genomes and recomputes rather than trusting saved counts', async () => {
+    const original = await executeCodonSelectionRequest({ kind: 'analyze', input: {
+      format: 'phage-explorer-codon-alignment', version: 1, name: 'Literal coding comparison',
+      source: { kind: 'demo', description: 'Ten constructed codon columns', reference: 'One synonymous and one nonsynonymous single-base edit', license: 'CC0' },
+      alignment: { fasta: '>a\n' + 'GCT'.repeat(10) + '\n>b\nGCCGAT' + 'GCT'.repeat(8),
+        homologousCodons: true, orientation: 'coding-5to3', frame: 0, geneticCode: 11,
+        method: 'Aligned by construction', reference: 'Explicit synthetic codon correspondence' },
+    }, options: { windowCodons: 2 } });
+    assert(original.record && original.result);
+    const json = serializeAnalysisRecord(original.record);
+    assert.throws(() => validateResearchSnapshotContent('codon-reference', json), /match/);
+    const collection = await savedCollection([
+      { kind: 'genomes', name: 'Unmodified private source', content },
+      { kind: 'codon-selection', name: 'Complete coding experiment', content: json },
+    ]);
+    const exported = await parseResearchCollection(collection);
+    const coding = exported.snapshots.find(row => row.kind === 'codon-selection')!;
+    await fixture(async ({ store }) => {
+      await store.importCollection(await store.previewCollection(collection));
+      const reopened = new ResearchStorage('isolated-test');
+      const saved = await reopened.read(coding.id, 'codon-selection');
+      assert.equal(saved.content, json);
+      const replay = await executeCodonSelectionRequest({ kind: 'import', content: saved.content });
+      assert.equal(replay.verified, true);
+      assert.deepEqual(replay.input, original.input);
+      assert.deepEqual(replay.options, original.options);
+      assert.deepEqual(replay.record, original.record);
+      assert.equal(replay.result!.pairs[0].overall.synonymousDifferences, 1);
+      assert.equal(replay.result!.pairs[0].overall.nonsynonymousDifferences, 1);
+      assert.equal(replay.result!.pairs[0].windows.length, 5);
+      const changed = structuredClone(original.record!);
+      changed.fields.comparisons.value = { altered: true };
+      const forged = await createAnalysisRecord({ ...changed, inputs: changed.inputs.map(({ sha256: _sha, ...input }) => input) });
+      const bad = await reopened.save('codon-selection', 'Altered saved calculation', serializeAnalysisRecord(forged));
+      // Byte integrity and routing are not numerical verification.
+      await assert.rejects(executeCodonSelectionRequest({ kind: 'import', content: (await reopened.read(bad.id, 'codon-selection')).content }), /differs/);
+      assert.equal((await reopened.read(coding.id, 'codon-selection')).content, json);
+      assert.equal((await reopened.list('genomes')).length, 1);
+    });
+  });
   it('moves exact private sources and a real experiment into another library, preserving existing snapshots and fresh replay', async () => {
     const dataset = createDemoEnvironmentalDataset();
     const record = await createEnvironmentalAnalysisRecord(dataset, analyzeEnvironmentalDataset(dataset));
