@@ -1,5 +1,5 @@
 /** Private sequence-graph workspace, with the existing annotation illustration kept explicitly separate. */
-import React, { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { exportPangenomeVcf, exportPangenomeReferenceFasta, constructPangenomeGraph, exportPangenomeOriginalFasta, mapPangenomeNodeToOriginal, exportAlignmentGfa, exportPangenomeAlignment, serializePangenomeInput, serializeAnalysisRecord,
   DEFAULT_AFFINE_PENALTIES, resolveAffinePenalties, type AffinePenalties,
   type AlignmentGraphOptions, type AlignmentPangenome, type AlignmentVariant } from '@phage-explorer/core';
@@ -11,8 +11,10 @@ import { Overlay } from './Overlay';
 import { useOverlay } from './OverlayProvider';
 import { AnalysisRecordDetails } from './primitives/OverlayProvenance';
 import { downloadString } from '../../utils/export';
-import { PangenomeSession, pangenomeRequestFromLocalGenomes, type PangenomeRequest } from '../../workers/PangenomeSession';
+import { PangenomeSession, pangenomeLocalLocus, pangenomeVariantNode, pangenomeRequestFromLocalGenomes,
+  type PangenomeLocus, type PangenomeRequest } from '../../workers/PangenomeSession';
 import { useLocalGenomes } from '../../db/local-genomes';
+import { browserViewSource, type BrowserNavigationSession } from '../../hooks/BrowserNavigationSession';
 import { PangenomeCdsPanel } from './PangenomeCdsPanel';
 import { SavedResearchPanel } from './SavedResearchPanel';
 
@@ -63,8 +65,8 @@ function SequenceGraph({ graph, pathId, page, inspect }: {
   </figure>;
 }
 
-export function PangenomeGraphOverlay(): React.ReactElement | null {
-  const { isOpen, toggle } = useOverlay(), { theme } = useTheme(), colors = theme.colors;
+export function PangenomeGraphOverlay({ navigationSession }: { navigationSession: BrowserNavigationSession }): React.ReactElement | null {
+  const { isOpen, toggle, close } = useOverlay(), { theme } = useTheme(), colors = theme.colors;
   const open = isOpen('pangenomeGraph');
   const phage = usePhageStore(state => state.currentPhage);
   const localGenomes = useLocalGenomes(state => state.genomes);
@@ -77,7 +79,9 @@ export function PangenomeGraphOverlay(): React.ReactElement | null {
   useHotkey(ActionIds.OverlayPangenomeGraph, () => toggle('pangenomeGraph'));
   const { accepted, busy: computeBusy, phase, error, notice } = useSyncExternalStore(session.subscribe, session.getSnapshot, session.getSnapshot);
   const [libraryBusy, setLibraryBusy] = useState(false);
-  const busy = computeBusy || libraryBusy;
+  const [navigationBusy, setNavigationBusy] = useState(false);
+  const navigationOwner = useRef<AbortController | null>(null);
+  const busy = computeBusy || libraryBusy || navigationBusy;
   const [pasted, setPasted] = useState('');
   const [draft, setDraft] = useState<AlignmentGraphOptions | null>(null);
   const [pathId, setPathId] = useState('');
@@ -89,6 +93,12 @@ export function PangenomeGraphOverlay(): React.ReactElement | null {
   const [pathOnly, setPathOnly] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
   useEffect(() => { if (open) session.activate(); else session.deactivate(); return session.deactivate; }, [open]);
+  useEffect(() => {
+    setNavigationBusy(false);
+    return () => {
+      const owner = navigationOwner.current; navigationOwner.current = null; owner?.abort();
+    };
+  }, [open, accepted]);
   useEffect(() => {
     if (accepted) setDraft({ ...accepted.options });
     setPathId(accepted?.graph?.paths.find(p => p.sequenceId === accepted.options.referenceId)?.id ?? '');
@@ -144,12 +154,39 @@ export function PangenomeGraphOverlay(): React.ReactElement | null {
       if (next.accepted === previous || !next.accepted?.verified) throw new DOMException('Pangenome restore cancelled', 'AbortError');
     } finally { signal.removeEventListener('abort', cancel); }
   };
+  const openLocus = async (locus: PangenomeLocus) => {
+    if (!accepted || busy) return;
+    const owner = new AbortController(); navigationOwner.current = owner;
+    const origin = usePhageStore.getState();
+    setNavigationBusy(true); setExportError(null);
+    try {
+      const target = pangenomeLocalLocus(accepted, useLocalGenomes.getState().genomes, locus);
+      const source = await browserViewSource({ phage: target.genome.phage, sequence: target.genome.sequence });
+      if (owner.signal.aborted || navigationOwner.current !== owner) return;
+      const current = usePhageStore.getState();
+      if (session.getSnapshot().accepted !== accepted || current.phages !== origin.phages || current.currentPhage !== origin.currentPhage
+        || current.currentPhageIndex !== origin.currentPhageIndex || current.scrollPosition !== origin.scrollPosition
+        || current.viewMode !== origin.viewMode || current.readingFrame !== origin.readingFrame || current.selectedGeneId !== origin.selectedGeneId) {
+        throw new Error('The graph or explorer view changed before navigation. Choose the locus again.');
+      }
+      // The local workspace can change while its source fingerprint is computed.
+      pangenomeLocalLocus(accepted, useLocalGenomes.getState().genomes, locus);
+      const restored = await navigationSession.restoreView({ source, view: { ...target.view, geneId: null } }, owner.signal);
+      if (owner.signal.aborted || navigationOwner.current !== owner) return;
+      if (!restored) throw new Error(navigationSession.getSnapshot().error ?? navigationSession.getSnapshot().notice ?? 'Locus navigation was cancelled.');
+      close('pangenomeGraph');
+    } catch (cause) {
+      if (!owner.signal.aborted && navigationOwner.current === owner) setExportError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      if (navigationOwner.current === owner) { navigationOwner.current = null; setNavigationBusy(false); }
+    }
+  };
   return <Overlay id="pangenomeGraph" title="SEQUENCE PANGENOME & VARIANTS" size="xl"
     provenanceBadge={<span data-testid="pangenome-source">{!accepted ? 'No sequence input' : accepted.input.source === 'demo' ? 'Synthetic sequence example' : 'Local sequence input'}</span>}>
     <div style={{ display: 'grid', gap: '1rem', color: colors.text, overflowWrap: 'anywhere', minWidth: 0 }}>
       <p>Build graphs from your own sequences, not annotation templates. Inputs remain in browser memory and are not uploaded by this tool.
         This workspace is independent of the catalog selection. Save a completed experiment locally or export JSON before reloading.</p>
-      <SavedResearchPanel kind="pangenome" suggestedName={accepted?.input.name ?? 'Pangenome experiment'} disabled={computeBusy}
+      <SavedResearchPanel kind="pangenome" suggestedName={accepted?.input.name ?? 'Pangenome experiment'} disabled={computeBusy || navigationBusy}
         capture={record ? () => serializeAnalysisRecord(record) : null} restore={restoreLocal} onActivityChange={setLibraryBusy} />
       {!accepted && <p>Comparative sequence evidence has not been supplied. Import sequences below to construct a real graph.</p>}
       {localGenomes.length > 0 && <fieldset disabled={busy} style={{ display: 'grid', gap: '.5rem' }}>
@@ -183,6 +220,9 @@ export function PangenomeGraphOverlay(): React.ReactElement | null {
       </details>
       <div><button type="button" disabled={busy} onClick={() => void session.run({ kind: 'demo' })}>Load synthetic sequence example</button>
         <button type="button" disabled={!computeBusy} onClick={session.cancel}>Cancel pangenome work</button></div>
+      {navigationBusy && <p role="status">Verifying the original genome before opening its locus… <button type="button" onClick={() => {
+        const owner = navigationOwner.current; navigationOwner.current = null; owner?.abort(); setNavigationBusy(false);
+      }}>Cancel locus navigation</button></p>}
       {computeBusy && <p role="status">{phase}. The last accepted input and result remain unchanged.</p>}
       {notice && <p role="status">{notice}</p>}
       {(error || exportError) && <p role="alert">{error ?? exportError}</p>}
@@ -349,6 +389,13 @@ export function PangenomeGraphOverlay(): React.ReactElement | null {
           {originalSegments && <p aria-label="Original input node coordinates">Original coordinates on {pathName(pathId)}:
             {' '}{originalSegments.map(segment => `[${segment.start}, ${segment.end}) strand ${segment.strand}`).join(' then ')}.
             {' '}Coordinates are 0-based, half-open and listed in path traversal order; reverse-strand segments are reverse-complemented.</p>}
+          {originalSegments && accepted.input.source === 'local' && <div>
+            <p>Open a span in the original genome's forward-coordinate DNA view. Wrapped spans remain separate; no strand or origin is silently changed.</p>
+            {originalSegments.map((segment, segmentIndex) => <button key={`${segment.start}:${segment.end}`} type="button" disabled={busy}
+              onClick={() => void openLocus({ kind: 'node', pathId, nodeId: selectedNode.id, segmentIndex })}>
+              Open original span [{segment.start}, {segment.end}) in explorer
+            </button>)}
+          </div>}
           {!originalSegments && <p>The highlighted path does not traverse this node. Choose a supporting input path to inspect its original coordinates.</p>}
         </aside>}
         <h3>Reference-relative variant cards</h3>
@@ -364,8 +411,9 @@ export function PangenomeGraphOverlay(): React.ReactElement | null {
           <tbody>{variants.slice(currentVariantPage * 100, (currentVariantPage + 1) * 100).map(v => <tr key={v.id} data-testid="pangenome-variant">
             <td><button type="button" onClick={() => {
               setVariantId(v.id);
-              const node = graph.nodes.find(n => n.referenceStart <= v.referenceStart && n.referenceEnd >= v.referenceStart);
-              if (node) { setBlockPage(Math.floor(node.block / BLOCKS_PER_PAGE)); setNodeId(node.id); }
+              const selected = pangenomeVariantNode(graph, v.id);
+              const node = selected && graph.nodes.find(n => n.id === selected.nodeId);
+              if (node && selected) { setBlockPage(Math.floor(node.block / BLOCKS_PER_PAGE)); setNodeId(node.id); setPathId(selected.pathId); }
             }}>{v.id}</button></td><td>{v.type}</td><td>[{v.referenceStart}, {v.referenceEnd})</td>
             <td><code>{v.reference.length > 30 ? `${v.reference.slice(0, 30)}…` : v.reference || '∅'}</code></td>
             <td><code>{v.alternate.length > 30 ? `${v.alternate.slice(0, 30)}…` : v.alternate || '∅'}</code></td>
@@ -378,6 +426,10 @@ export function PangenomeGraphOverlay(): React.ReactElement | null {
         {selectedVariant && <aside aria-label="Variant allele details"><h4>{selectedVariant.id}: exact allele evidence</h4>
           <p>Reference: <code>{shortSequence(selectedVariant.reference)}</code></p><p>Alternate: <code>{shortSequence(selectedVariant.alternate)}</code></p>
           <p>Net length change: {selectedVariant.alternate.length - selectedVariant.reference.length} bases. Supporting input sequences: {selectedVariant.pathIds.map(pathName).join(', ')}.</p>
+          {accepted.input.source === 'local' && <>
+            <button type="button" disabled={busy} onClick={() => void openLocus({ kind: 'variant', variantId: selectedVariant.id })}>Open reference locus in explorer</button>
+            {selectedVariant.referenceStart === graph.referenceLength && <p>This insertion is at the end boundary. The viewer opens the last reference base, not an invented base beyond the genome.</p>}
+          </>}
         </aside>}
         <h3>Comparison coverage</h3>
         <div style={{ overflowX: 'auto' }}><table aria-label="Pangenome comparison coverage"><thead><tr><th>Sequence</th><th>Comparable columns</th><th>Ambiguous columns</th><th>Missing terminal columns</th></tr></thead>

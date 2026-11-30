@@ -1,10 +1,10 @@
 /** Private sequence-graph workspace. Only accepted results replace the visible experiment. */
 import { buildAlignmentPangenome, createAlignmentPangenomeRecord, parsePangenomeInput, replayAlignmentPangenome,
-  resolveAlignmentGraphOptions, validatePangenomeInput, type AlignmentGraphOptions, type AlignmentPangenome,
+  mapPangenomeNodeToOriginal, resolveAlignmentGraphOptions, validatePangenomeInput, type AlignmentGraphOptions, type AlignmentPangenome,
   createAnnotatedAlignmentPangenome, type PangenomeCdsSelection, type PangenomeInput } from '../../../core/src/analysis/alignment-pangenome';
 import type { AnalysisRecord } from '../../../core/src/analysis-result';
 import type { CdsConsequenceExperiment } from '../../../core/src/analysis/cds-consequences';
-import type { GenomeInput } from '../../../core/src/genome-import';
+import type { GenomeInput, LocalGenome, LocalGenomeView } from '../../../core/src/genome-import';
 
 export type PangenomeRequest =
   | { kind: 'import'; content: string; filename: string }
@@ -39,6 +39,111 @@ export function pangenomeRequestFromLocalGenomes(genomes: readonly {
   });
   return { kind: 'local-genomes', input: { format: 'phage-explorer-pangenome', version: 1,
     name: 'Imported genome comparison', source: 'local', sequences } };
+}
+
+/** Follow the surviving allele's alignment columns after the caller's minimal
+ * suffix/prefix trimming. Reference-coordinate overlap alone is insufficient:
+ * trimming can move an insertion away from its original boundary or remove an
+ * insertion that precedes a substitution. Deletions select the reference path.
+ */
+export function pangenomeVariantNode(graph: AlignmentPangenome, variantId: string): { nodeId: string; pathId: string } | null {
+  const variant = graph.variants.find(value => value.id === variantId);
+  const reference = graph.paths.find(path => path.sequenceId === graph.options.referenceId);
+  const ref = graph.alignment.find(row => row.id === graph.options.referenceId)?.sequence;
+  if (!variant || !reference || !ref) return null;
+  const known = (base: string) => base === '-' || base === 'A' || base === 'C' || base === 'G' || base === 'T';
+  const bounds = (sequence: string): [number, number] => {
+    let first = 0, last = sequence.length - 1;
+    while (sequence[first] === '-') first++;
+    while (sequence[last] === '-') last--;
+    return [first, last];
+  };
+  const [refFirst, refLast] = bounds(ref);
+  for (const supportingPathId of variant.pathIds) {
+    const path = graph.paths.find(value => value.id === supportingPathId);
+    const query = graph.alignment.find(row => row.id === path?.sequenceId)?.sequence;
+    if (!path || !query || query.length !== ref.length) continue;
+    const [queryFirst, queryLast] = bounds(query);
+    let referenceOffset = 0, runPosition = -1, referenceBases = '', alternateBases = '';
+    let referenceColumns: number[] = [], alternateColumns: number[] = [];
+    const finish = (): { nodeId: string; pathId: string } | null => {
+      if (runPosition < 0) return null;
+      let refEnd = referenceBases.length, altEnd = alternateBases.length;
+      while (refEnd && altEnd && referenceBases[refEnd - 1] === alternateBases[altEnd - 1]) { refEnd--; altEnd--; }
+      let prefix = 0;
+      while (prefix < refEnd && prefix < altEnd && referenceBases[prefix] === alternateBases[prefix]) prefix++;
+      const matches = runPosition + prefix === variant.referenceStart
+        && referenceBases.slice(prefix, refEnd) === variant.reference
+        && alternateBases.slice(prefix, altEnd) === variant.alternate;
+      const column = variant.alternate ? alternateColumns[prefix] : referenceColumns[prefix];
+      runPosition = -1; referenceBases = ''; alternateBases = ''; referenceColumns = []; alternateColumns = [];
+      if (!matches || column === undefined) return null;
+      const pathId = variant.alternate ? path.id : reference.id;
+      const node = graph.nodes.find(value => value.pathIds.includes(pathId)
+        && value.alignmentStart <= column && column < value.alignmentEnd);
+      return node ? { nodeId: node.id, pathId } : null;
+    };
+    for (let column = 0; column < ref.length; column++) {
+      const a = ref[column], b = query[column], position = referenceOffset;
+      if (a !== '-') referenceOffset++;
+      if (a === '-' && b === '-') continue;
+      if (!known(a) || !known(b) || a === b || graph.options.terminalGaps === 'missing'
+        && (column < Math.max(refFirst, queryFirst) || column > Math.min(refLast, queryLast))) {
+        const selected = finish(); if (selected) return selected;
+        continue;
+      }
+      if (runPosition < 0) runPosition = position;
+      if (a !== '-') { referenceBases += a; referenceColumns.push(column); }
+      if (b !== '-') { alternateBases += b; alternateColumns.push(column); }
+    }
+    const selected = finish(); if (selected) return selected;
+  }
+  return null;
+}
+
+export type PangenomeLocus = { kind: 'variant'; variantId: string }
+  | { kind: 'node'; pathId: string; nodeId: string; segmentIndex: number };
+/** Resolve against exact imported originals before requesting explorer navigation.
+ * A matching accession, display name or numeric catalog ID is never sufficient.
+ * Node spans use the existing reversible strand/circular maps. The explorer
+ * opens the original forward-coordinate DNA view; strand remains explicit in
+ * the graph's span label, and a circular wrap is offered as separate spans.
+ */
+export function pangenomeLocalLocus(accepted: PangenomeAccepted, genomes: readonly LocalGenome[], locus: PangenomeLocus): {
+  genome: LocalGenome; view: LocalGenomeView; start: number; end: number; strand: '+' | '-';
+} {
+  const graph = accepted.graph;
+  if (!graph || !accepted.record || accepted.input.source !== 'local') throw new Error('Build a graph from imported local genomes before opening a locus.');
+  let sequenceId: string, span: { start: number; end: number; strand: '+' | '-' };
+  if (locus.kind === 'variant') {
+    const variant = graph.variants.find(value => value.id === locus.variantId);
+    if (!variant) throw new Error('The selected variant is no longer in this graph.');
+    sequenceId = graph.options.referenceId;
+    span = { start: variant.referenceStart, end: variant.referenceEnd, strand: '+' };
+  } else {
+    const path = graph.paths.find(value => value.id === locus.pathId);
+    if (!path) throw new Error('The selected input path is no longer in this graph.');
+    const segments = mapPangenomeNodeToOriginal(graph, path.id, locus.nodeId);
+    if (!Number.isSafeInteger(locus.segmentIndex) || locus.segmentIndex < 0 || locus.segmentIndex >= segments.length) {
+      throw new Error('Choose an original-coordinate span belonging to this node and path.');
+    }
+    sequenceId = path.sequenceId;
+    span = segments[locus.segmentIndex];
+  }
+  const identity = /^local-([a-f0-9]{64})$/.exec(sequenceId);
+  if (!identity) throw new Error('This graph input is not linked to an imported genome. Build a graph using the imported-genome selection to open its loci.');
+  const contentId = identity[1], matches = genomes.filter(genome => genome.phage.localGenome?.contentId === contentId);
+  if (matches.length !== 1) throw new Error('The exact original local genome is unavailable. Reimport its original file or local genome bundle first; matching accessions are not substituted.');
+  const genome = matches[0], original = accepted.input.sequences.find(row => row.id === sequenceId);
+  if (!original || original.sequence.replaceAll('-', '') !== genome.sequence
+    || genome.sequence.length !== genome.phage.genomeLength) {
+    throw new Error('The original genome bases differ from the graph input. The explorer view was preserved.');
+  }
+  if (!Number.isSafeInteger(span.start) || !Number.isSafeInteger(span.end) || span.start < 0
+    || span.end < span.start || span.end > genome.sequence.length) throw new Error('The selected locus is outside its original genome.');
+  return { genome, ...span, view: { contentId, viewMode: 'dna', readingFrame: 0,
+    // An end-of-sequence insertion is an interbase boundary, not an extra base.
+    scrollPosition: Math.min(span.start, genome.sequence.length - 1) } };
 }
 
 export async function executePangenomeRequest(request: PangenomeRequest, report: (phase: string) => void = () => {}): Promise<PangenomeAccepted> {

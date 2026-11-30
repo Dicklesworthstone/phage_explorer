@@ -1,7 +1,9 @@
 import { describe, it } from 'bun:test';
 import assert from 'node:assert/strict';
 import { createAnalysisRecord, serializeAnalysisRecord } from '../../../core/src/analysis-result';
-import { PangenomeSession, executePangenomeRequest, type PangenomeWorker, type PangenomeRequest, type PangenomeMessage } from './PangenomeSession';
+import { importLocalGenomes } from '../../../core/src/genome-import';
+import { PangenomeSession, executePangenomeRequest, pangenomeLocalLocus, pangenomeVariantNode, pangenomeRequestFromLocalGenomes,
+  type PangenomeWorker, type PangenomeRequest, type PangenomeMessage } from './PangenomeSession';
 
 const content = '>ref\nACGT--ACGT\n>q1\nACGTGGAC-T\n>q2\nATGT--ACGT';
 const request: PangenomeRequest = { kind: 'import', content, filename: 'private.fasta' };
@@ -41,6 +43,99 @@ async function analyzed() {
 }
 
 describe('private sequence graph workspace', () => {
+  it('selects the actual alternate allele or deleted reference at half-open block boundaries', async () => {
+    const f = await analyzed(), graph = f.session.getSnapshot().accepted!.graph!;
+    for (const [id, sequence, source] of [['v1', 'T', 'q2'], ['v2', 'GG', 'q1'], ['v3', 'G', 'ref']]) {
+      const selected = pangenomeVariantNode(graph, id)!;
+      assert.equal(graph.nodes.find(node => node.id === selected.nodeId)!.sequence, sequence);
+      assert.equal(graph.paths.find(path => path.id === selected.pathId)!.sequenceId, source);
+    }
+    assert.equal(pangenomeVariantNode(graph, 'absent'), null);
+    f.session.deactivate();
+  });
+  it('finds the supporting insertion node when suffix trimming moves its reference boundary', async () => {
+    const loaded = await executePangenomeRequest({ kind: 'import', filename: 'trimmed-insertion.fa', content: '>ref\nA--C\n>alt\n-AAC' });
+    const accepted = await executePangenomeRequest({ kind: 'analyze', input: loaded.input,
+      options: { ...loaded.options, referenceId: 'ref', terminalGaps: 'alleles' } });
+    const graph = accepted.graph!;
+    assert.equal(graph.variants.length, 1);
+    const variant = graph.variants[0];
+    assert.deepEqual([variant.type, variant.referenceStart, variant.referenceEnd, variant.reference, variant.alternate],
+      ['insertion', 0, 0, '', 'A']);
+    const selected = pangenomeVariantNode(graph, variant.id)!;
+    assert.ok(selected);
+    const node = graph.nodes.find(value => value.id === selected.nodeId)!;
+    assert.deepEqual([node.sequence, node.alignmentStart, node.alignmentEnd, node.referenceStart, node.referenceEnd],
+      ['AA', 1, 3, 1, 1]);
+    assert.equal(graph.paths.find(path => path.id === selected.pathId)!.sequenceId, 'alt');
+  });
+  it('skips an adjacent insertion removed by prefix trimming when selecting a substitution', async () => {
+    const loaded = await executePangenomeRequest({ kind: 'import', filename: 'trimmed-substitution.fa', content: '>ref\nA-C\n>alt\n-AA' });
+    const accepted = await executePangenomeRequest({ kind: 'analyze', input: loaded.input,
+      options: { ...loaded.options, referenceId: 'ref', terminalGaps: 'alleles' } });
+    const graph = accepted.graph!;
+    assert.equal(graph.variants.length, 1);
+    const variant = graph.variants[0];
+    assert.deepEqual([variant.type, variant.referenceStart, variant.referenceEnd, variant.reference, variant.alternate],
+      ['snv', 1, 2, 'C', 'A']);
+    const selected = pangenomeVariantNode(graph, variant.id)!;
+    assert.ok(selected);
+    const node = graph.nodes.find(value => value.id === selected.nodeId)!;
+    assert.deepEqual([node.sequence, node.alignmentStart, node.alignmentEnd, node.referenceStart, node.referenceEnd],
+      ['A', 2, 3, 1, 2]);
+    assert.equal(graph.paths.find(path => path.id === selected.pathId)!.sequenceId, 'alt');
+  });
+  it('opens only the exact imported reference and treats terminal insertions as boundaries', async () => {
+    const first = await importLocalGenomes({ name: 'first.fa', text: '>same\nACGT' });
+    const second = await importLocalGenomes({ name: 'second.fa', text: '>same\nACGTGG' });
+    const genomes = [...first.genomes, ...second.genomes];
+    const loaded = await executePangenomeRequest(pangenomeRequestFromLocalGenomes(genomes, genomes.map(g => g.phage.localGenome!.contentId)));
+    const accepted = await executePangenomeRequest({ kind: 'analyze', input: loaded.input,
+      options: { ...loaded.options, referenceId: `local-${genomes[0].phage.localGenome!.contentId}`, terminalGaps: 'alleles' } });
+    assert.equal(accepted.graph!.variants.length, 1);
+    const locus = { kind: 'variant' as const, variantId: accepted.graph!.variants[0].id };
+    const target = pangenomeLocalLocus(accepted, genomes, locus);
+    assert.equal(target.genome, genomes[0]);
+    assert.deepEqual([target.start, target.end, target.strand], [4, 4, '+']);
+    assert.deepEqual(target.view, { contentId: genomes[0].phage.localGenome!.contentId, viewMode: 'dna', readingFrame: 0, scrollPosition: 3 });
+    assert.throws(() => pangenomeLocalLocus(accepted, second.genomes, locus), /exact original local genome is unavailable/);
+    assert.throws(() => pangenomeLocalLocus(accepted, [...genomes, genomes[0]], locus), /unavailable/);
+    const replaced = structuredClone(genomes); replaced[0].sequence = 'TGCA';
+    assert.throws(() => pangenomeLocalLocus(accepted, replaced, locus), /bases differ/);
+    assert.equal(genomes[0].sequence, 'ACGT');
+  });
+  it('maps reverse and origin-wrapping nodes to each original source span without relabeling the displayed DNA strand', async () => {
+    const reference = 'ACGTTGCAAGTCCTAGGATC';
+    const complements: Record<string, string> = { A: 'T', C: 'G', G: 'C', T: 'A' };
+    const rc = (sequence: string) => [...sequence].reverse().map(base => complements[base]).join('');
+    for (const reverse of [false, true]) {
+      const oriented = reverse ? rc(reference) : reference;
+      const query = oriented.slice(5) + oriented.slice(0, 5);
+      const { genomes } = await importLocalGenomes({ name: 'circular.fa', text: `>ref [topology=circular]\n${reference}\n>query [topology=circular]\n${query}` });
+      const loaded = await executePangenomeRequest(pangenomeRequestFromLocalGenomes(genomes, genomes.map(g => g.phage.localGenome!.contentId)));
+      const accepted = await executePangenomeRequest({ kind: 'analyze', input: loaded.input, options: { ...loaded.options,
+        referenceId: `local-${genomes[0].phage.localGenome!.contentId}`, terminalGaps: 'alleles', normalization: 'circular' } });
+      const graph = accepted.graph!, path = graph.paths.find(p => p.sequenceId === `local-${genomes[1].phage.localGenome!.contentId}`)!;
+      assert.equal(path.nodes.length, 1);
+      const spans = [0, 1].map(segmentIndex => pangenomeLocalLocus(accepted, genomes,
+        { kind: 'node', pathId: path.id, nodeId: path.nodes[0], segmentIndex }));
+      assert.equal(spans.map(span => span.strand === '-' ? rc(query.slice(span.start, span.end)) : query.slice(span.start, span.end)).join(''), reference);
+      for (const span of spans) {
+        assert.equal(span.genome, genomes[1]); assert.equal(span.view.scrollPosition, span.start);
+        assert.equal(span.strand, reverse ? '-' : '+'); assert.equal(span.view.viewMode, 'dna'); assert.equal(span.view.readingFrame, 0);
+      }
+      assert.throws(() => pangenomeLocalLocus(accepted, genomes, { kind: 'node', pathId: path.id, nodeId: path.nodes[0], segmentIndex: 2 }), /Choose an original-coordinate span/);
+    }
+  });
+  it('refuses to guess an explorer genome from unrelated FASTA names or demo records', async () => {
+    const f = await analyzed(), accepted = f.session.getSnapshot().accepted!;
+    const { genomes } = await importLocalGenomes({ name: 'same-names.fa', text: '>ref\nACGTACGT\n>q1\nACGTGGACT' });
+    assert.throws(() => pangenomeLocalLocus(accepted, genomes, { kind: 'variant', variantId: 'v1' }), /not linked to an imported genome/);
+    const demo = await executePangenomeRequest({ kind: 'demo' });
+    const computed = await executePangenomeRequest({ kind: 'analyze', input: demo.input, options: demo.options });
+    assert.throws(() => pangenomeLocalLocus(computed, genomes, { kind: 'variant', variantId: 'v1' }), /imported local genomes/);
+    f.session.deactivate();
+  });
   it('separates local ingestion from explicit graph computation', async () => {
     const f = fixture(); await f.session.run(request);
     const accepted = f.session.getSnapshot().accepted!;

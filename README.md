@@ -1502,6 +1502,28 @@ solve before accepting the saved identity. Changed model/medium or genome
 annotations invalidate previously selected mapping IDs. Inputs stay local;
 limits are 24 records, 1 million bases, 2,000 CDS and 2 MiB of GenBank text.
 
+### Open pangenome loci in original genomes
+
+In **Sequence Pangenome & Variants**, choose genomes already imported into the
+explorer, build the graph, and select a variant card to highlight its supporting
+sequence node. **Open reference locus in explorer** opens that variant's reference
+position. **Open original span [start, end) in explorer** opens a selected node on
+its highlighted input path.
+
+Navigation opens the exact original genome in DNA view and retains ordinary Back
+history. Original spans use zero-based, half-open coordinates. Strand and circular
+origin mappings remain explicit; wrapped nodes offer separate span buttons. An
+insertion at the reference's end opens the final real base. Variant highlighting
+follows the surviving allele's alignment columns, including alleles whose reported
+reference boundary moved during prefix or suffix trimming.
+
+Saved analyses require their exact original local inputs. Reimport the original
+file or local genome bundle when a source is missing; a matching accession alone
+does not replace it. Missing or changed inputs preserve the current explorer view.
+**Cancel locus navigation**, or closing the panel during source verification,
+cancels the handoff. Reopening retains the accepted graph and allows another
+navigation attempt.
+
 ### Run command plans in the browser
 
 The browser can create, edit and compute portable command plans. A

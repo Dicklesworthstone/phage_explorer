@@ -6,6 +6,19 @@ All notable changes to [Phage Explorer](https://github.com/Dicklesworthstone/pha
 
 ## Unreleased
 
+### Pangenome loci linked to original local sequences
+
+- Open a variant's reference locus or a selected node's original-coordinate span
+  in the sequence explorer, preserving exact local content identity, DNA
+  coordinates and Back history.
+- Map reverse-strand and circular-origin nodes through their original spans.
+  Select the surviving allele node after prefix/suffix trimming instead of a
+  nearby shared block or an unrelated insertion at the same reference boundary.
+- Recheck original sources before publishing navigation, preserve the current
+  view on missing or changed inputs, and cancel pending handoffs when closing
+  the graph panel.
+  [Navigation and coordinates](README.md#open-pangenome-loci-in-original-genomes).
+
 ### Editable browser command plans
 
 - Create a draft from imported genomes, import a portable plan, or make an

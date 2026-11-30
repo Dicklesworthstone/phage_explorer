@@ -165,3 +165,109 @@ test('global locus alignment, local errors and actual worker cancellation remain
     expect(pageErrors).toEqual([]);
   } finally { release?.(); await finalize(); }
 });
+
+test('variant and original-node loci open the exact imported genome and refuse a same-accession replacement after replay', async ({ page }, info) => {
+  const { pageErrors, finalize } = setupTestHarness(page, info);
+  const reference = 'ACGT'.repeat(2500), query = reference.slice(0, 8000) + 'T' + reference.slice(8001);
+  const fasta = `>SAME Original local reference\n${reference}\n>SAME Private alternate\n${query}\n`;
+  const localPanel = async () => {
+    await page.keyboard.press('Control+k');
+    const palette = page.getByTestId('overlay-commandPalette');
+    await palette.getByRole('combobox').fill('Local genomes: import or export');
+    await palette.getByRole('option').filter({ hasText: 'Local genomes: import or export' }).first().click();
+    return page.getByTestId('overlay-genomeImport');
+  };
+  const addLocal = async (text: string, collisions = false) => {
+    const panel = await localPanel();
+    await panel.getByRole('textbox', { name: 'Paste genome data', exact: true }).fill(text);
+    await panel.getByRole('button', { name: 'Parse records', exact: true }).click();
+    await expect(panel.getByRole('button', { name: 'Add records to explorer', exact: true })).toBeVisible();
+    if (collisions) await panel.getByRole('checkbox', { name: /Keep different records separately/ }).check();
+    await panel.getByRole('button', { name: 'Add records to explorer', exact: true }).click();
+    await expect(panel).not.toBeVisible();
+  };
+  const requests: string[] = [];
+  page.on('request', request => requests.push(`${request.url()} ${request.postData() ?? ''}`));
+  try {
+    await page.addInitScript(() => {
+      Object.defineProperty(window, 'showSaveFilePicker', { value: undefined, configurable: true });
+    });
+    await expect(await openGraph(page, info)).toBeVisible(); await page.keyboard.press('Escape');
+    await addLocal(fasta, true);
+    await expect(page.getByTestId('phage-list-item-selected')).toContainText('Original local reference');
+    await page.keyboard.press('Shift+p');
+    const graph = page.getByTestId('overlay-pangenomeGraph');
+    await graph.getByRole('checkbox', { name: /Original local reference/ }).check();
+    await graph.getByRole('checkbox', { name: /Private alternate/ }).check();
+    await graph.getByRole('button', { name: 'Load selected genomes into pangenome workspace', exact: true }).click();
+    await expect(graph).toContainText('Input loaded locally');
+    const referenceId = await graph.locator('#pangenome-reference option').filter({ hasText: 'Original local reference' }).getAttribute('value');
+    // The selector's labels retain the imported description alongside its content ID.
+    if (!referenceId) throw new Error('Imported reference option unavailable.');
+    await graph.getByLabel('Pangenome reference sequence', { exact: true }).selectOption(referenceId);
+    await graph.getByRole('button', { name: 'Build sequence graph', exact: true }).click();
+    await expect(graph.getByTestId('pangenome-variant')).toHaveCount(1);
+    await expect(graph.getByTestId('pangenome-variant')).toContainText('[8000, 8001)');
+    const saved = await download(page, graph.getByRole('button', { name: 'Export pangenome analysis', exact: true }));
+    await graph.getByTestId('pangenome-variant').getByRole('button', { name: 'v1', exact: true }).click();
+    const node = graph.getByRole('complementary', { name: 'Sequence node details', exact: true });
+    await expect(node).toContainText('reference span [8000, 8001)');
+    await expect(node.locator('code')).toHaveText('T');
+    // Keep source verification pending while the overlay closes. Reopening must
+    // allow another navigation, and the retired request must not change genomes.
+    await page.evaluate(() => {
+      const originalDigest = crypto.subtle.digest.bind(crypto.subtle);
+      const gate = new Promise<void>(resolve => {
+        (window as unknown as { releaseLocusDigest: () => void }).releaseLocusDigest = resolve;
+      });
+      crypto.subtle.digest = async (algorithm, data) => {
+        crypto.subtle.digest = originalDigest;
+        await gate;
+        return originalDigest(algorithm, data);
+      };
+    });
+    await node.getByRole('button', { name: 'Open original span [8000, 8001) in explorer', exact: true }).click();
+    await expect(graph.getByRole('button', { name: 'Cancel locus navigation', exact: true })).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(graph).not.toBeVisible();
+    await page.evaluate(() => {
+      const state = window as unknown as { releaseLocusDigest?: () => void };
+      state.releaseLocusDigest?.(); delete state.releaseLocusDigest;
+    });
+    await expect(page.getByTestId('phage-list-item-selected')).toContainText('Original local reference');
+    await page.keyboard.press('Shift+p');
+    await expect(graph.getByRole('button', { name: 'Cancel locus navigation', exact: true })).toHaveCount(0);
+    await expect(node.getByRole('button', { name: 'Open original span [8000, 8001) in explorer', exact: true })).toBeEnabled();
+    await node.getByRole('button', { name: 'Open original span [8000, 8001) in explorer', exact: true }).click();
+    await expect(graph).not.toBeVisible();
+    await expect(page.getByTestId('phage-list-item-selected')).toContainText('Private alternate');
+    let local = await localPanel();
+    let bundle = JSON.parse(await download(page, local.getByRole('button', { name: 'Export local genome bundle', exact: true })));
+    expect(bundle.view.contentId).not.toBe(referenceId.slice('local-'.length));
+    expect(bundle.view.viewMode).toBe('dna');
+    expect(bundle.view.scrollPosition).toBeGreaterThan(7500);
+    expect(bundle.view.scrollPosition).toBeLessThanOrEqual(8000);
+    await page.keyboard.press('Escape'); await page.keyboard.press('Shift+p');
+    await graph.getByTestId('pangenome-variant').getByRole('button', { name: 'v1', exact: true }).click();
+    await graph.getByRole('button', { name: 'Open reference locus in explorer', exact: true }).click();
+    await expect(graph).not.toBeVisible();
+    await expect(page.getByTestId('phage-list-item-selected')).toContainText('Original local reference');
+    local = await localPanel();
+    bundle = JSON.parse(await download(page, local.getByRole('button', { name: 'Export local genome bundle', exact: true })));
+    expect(bundle.view.contentId).toBe(referenceId.slice('local-'.length));
+    expect(bundle.view.scrollPosition).toBeGreaterThan(7500);
+    await page.reload(); await expectExplorerIdentity(page, info);
+    await addLocal(`>SAME Different local reference\nC${reference.slice(1)}\n`);
+    await expect(page.getByTestId('phage-list-item-selected')).toContainText('Different local reference');
+    await page.keyboard.press('Shift+p');
+    await upload(graph, saved, 'saved-local-pangenome.json');
+    await expect(graph).toContainText('Verified pangenome replay');
+    await graph.getByTestId('pangenome-variant').getByRole('button', { name: 'v1', exact: true }).click();
+    await graph.getByRole('button', { name: 'Open reference locus in explorer', exact: true }).click();
+    await expect(graph.getByRole('alert')).toContainText('exact original local genome is unavailable');
+    await expect(graph).toBeVisible();
+    await expect(page.getByTestId('phage-list-item-selected')).toContainText('Different local reference');
+    expect(requests.some(request => request.includes('Original local reference') || request.includes(reference))).toBe(false);
+    expect(pageErrors).toEqual([]);
+  } finally { await finalize(); }
+});

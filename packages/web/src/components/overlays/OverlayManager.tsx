@@ -497,7 +497,7 @@ function renderLazyOverlay(
 
     // Pan-Phage Graph Pangenome & Variant Cards (Roadmap Top-10 #3)
     case 'pangenomeGraph':
-      return <PangenomeGraphOverlay />;
+      return <PangenomeGraphOverlay navigationSession={navigationSession} />;
 
     // Feature Tour Onboarding
     case 'tour':

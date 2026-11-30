@@ -244,6 +244,10 @@ export class BrowserNavigationSession {
     if (!entry) { this.fail(new Error('Choose an existing saved view.')); return false; }
     return this.restore({ source: entry.source, view: entry.view });
   };
+  /** Analysis-to-explorer handoffs use the same verify-before-publish transaction
+   * as saved views, without adding a synthetic named bookmark.
+   */
+  restoreView = (entry: SavedView, signal?: AbortSignal): Promise<boolean> => this.restore(entry, undefined, signal);
   /** Only a complete public catalog view may leave this tab through live sync. */
   currentCatalogView = (): SavedView | null => {
     if (this.operation || this.active?.source.kind !== 'catalog') return null;
@@ -266,7 +270,7 @@ export class BrowserNavigationSession {
     this.cancel(); this.flush();
     const entry = structuredClone(value), origin = usePhageStore.getState(), snapshot = this.selection.getSnapshot();
     let op: Restore | null = null, timer: ReturnType<typeof setTimeout> | undefined;
-    const cancel = () => { if (op && this.operation === op) this.cancel('Stopped following the other tab.'); };
+    const cancel = () => { if (op && this.operation === op) this.cancel('View restoration cancelled.'); };
     try {
       validateNamedSavedView({ name: 'Restore', ...entry });
       if (!snapshot.repository) throw new Error('Load the catalog or a local genome workspace first.');

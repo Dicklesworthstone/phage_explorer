@@ -57,6 +57,51 @@ async function fixture(runtime: BrowserNavigationRuntime = {}, local = false) {
 }
 
 describe('ordinary browser navigation and portable named views', () => {
+  test('analysis locus handoffs verify local source content and publish coordinates atomically without creating bookmarks', async () => {
+    const f = await fixture({}, true);
+    const source = await browserViewSource({ phage: f.phages[0], sequence: f.sequences[0] });
+    await f.select(1);
+    usePhageStore.setState({ viewMode: 'aa', readingFrame: -3, scrollPosition: 13 }); await tick();
+    const observed: unknown[] = [];
+    const unsubscribe = usePhageStore.subscribe((state, previous) => {
+      if (state.currentPhage !== previous.currentPhage) observed.push([state.currentPhage?.localGenome?.contentId,
+        state.viewMode, state.readingFrame, state.scrollPosition, state.selectedGeneId]);
+    });
+    try {
+      const entry = { source, view: { contentId: source.contentId, viewMode: 'dna' as const, readingFrame: 0 as const, scrollPosition: 37, geneId: null } };
+      assert.equal(await f.session.restoreView(entry, new AbortController().signal), true);
+      assert.deepEqual(observed, [[source.contentId, 'dna', 0, 37, null]]);
+      assert.equal(f.session.getSnapshot().saved.length, 0);
+      assert.equal(await f.session.moveHistory(-1), true);
+      assert.deepEqual(usePhageStore.getState().currentPhage, f.phages[1]);
+      assert.equal(usePhageStore.getState().viewMode, 'aa');
+      assert.equal(usePhageStore.getState().readingFrame, -3);
+      assert.equal(usePhageStore.getState().scrollPosition, 13);
+      const departure = f.selection.getSnapshot().selection;
+      f.sequences[0] = 'A'.repeat(f.sequences[0].length);
+      assert.equal(await f.session.restoreView(entry), false);
+      assert.equal(f.selection.getSnapshot().selection, departure);
+      assert.equal(usePhageStore.getState().scrollPosition, 13);
+      assert.match(f.session.getSnapshot().error!, /local genome bases no longer match/);
+    } finally { unsubscribe(); }
+  });
+
+  test('cancelled analysis navigation cannot publish a late local source read', async () => {
+    const f = await fixture({}, true);
+    const source = await browserViewSource({ phage: f.phages[0], sequence: f.sequences[0] });
+    await f.select(1);
+    const departure = f.selection.getSnapshot().selection, read = deferred<PhageFull | null>();
+    f.repository.getPhageByIndex = () => read.promise;
+    const controller = new AbortController();
+    const pending = f.session.restoreView({ source, view: { contentId: source.contentId,
+      viewMode: 'dna', readingFrame: 0, scrollPosition: 37, geneId: null } }, controller.signal);
+    controller.abort();
+    assert.equal(await pending, false);
+    read.resolve(f.phages[0]); await tick();
+    assert.equal(f.selection.getSnapshot().selection, departure);
+    assert.equal(usePhageStore.getState().currentPhage, departure!.phage);
+    assert.equal(f.session.getSnapshot().busy, false);
+  });
   test('follows verified catalog views across reordered IDs and reuses the loaded source while scrolling', async () => {
     const f = await fixture();
     usePhageStore.setState({ viewMode: 'aa', readingFrame: -2, scrollPosition: 7, selectedGeneId: 7 });
