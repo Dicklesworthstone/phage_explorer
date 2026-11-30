@@ -23,6 +23,7 @@ import { FoldQuickview } from './FoldQuickview';
 import { GelView } from './GelView';
 import { RepeatOverlay } from './RepeatOverlay';
 import { GCOverlay, computeTerminalGCSkew } from './GCOverlay';
+import { StructureConstraintOverlay } from './StructureConstraintOverlay';
 import { computeRepeatMarks, findTerminalPalindromes, type NumericOverlay } from '../overlay-computations';
 
 describe('terminal analysis cache source identity', () => {
@@ -63,6 +64,66 @@ describe('terminal analysis cache source identity', () => {
 });
 
 describe('native terminal cache publication', () => {
+
+  it('lets Escape close structural analysis even when no protein result is available', async () => {
+    const prior = usePhageStore.getState();
+    let inputReady = false;
+    const stdout = Object.assign(new Writable({ write(_chunk, _encoding, done) { done(); } }), { columns: 100, rows: 30 });
+    const stdin = Object.assign(new PassThrough(), { isTTY: true, setRawMode() { inputReady = true; }, ref() {}, unref() {} });
+    usePhageStore.setState({ overlays: ['structureConstraints'] });
+    const ui = render(React.createElement(StructureConstraintOverlay, { proteinReport: null }), {
+      stdout: stdout as unknown as NodeJS.WriteStream, stdin: stdin as unknown as NodeJS.ReadStream,
+      stderr: stdout as unknown as NodeJS.WriteStream, debug: true, patchConsole: false, exitOnCtrlC: false,
+    });
+    try {
+      const deadline = Date.now() + 2000;
+      while (!inputReady && Date.now() < deadline) await new Promise(done => setTimeout(done, 10));
+      expect(inputReady).toBe(true);
+      stdin.write('\u001b');
+      const closeDeadline = Date.now() + 2000;
+      while (usePhageStore.getState().overlays.length && Date.now() < closeDeadline) await new Promise(done => setTimeout(done, 10));
+      expect(usePhageStore.getState().overlays).toEqual([]);
+    } finally { ui.unmount(); usePhageStore.setState(prior); }
+  });
+
+  it('renders freshly computed structural proteins on the first visit, before any cache hit', async () => {
+    const prior = usePhageStore.getState();
+    const imported = await importLocalGenomes({ name: 'capsid.gb', text: [
+      'LOCUS       capsid                    14 bp    DNA     linear',
+      'ACCESSION   CAPS.1',
+      'FEATURES             Location/Qualifiers',
+      '     CDS             join(1..6,9..14)',
+      '                     /product="capsid protein"',
+      'ORIGIN',
+      '        1 atgaaaccgcttaa',
+      '//', '',
+    ].join('\n') });
+    const repository = createLocalGenomeRepository(null, imported.genomes);
+    let output = '';
+    const stdout = Object.assign(new Writable({ write(chunk, _encoding, done) { output += chunk.toString(); done(); } }), { columns: 100, rows: 30 });
+    const stdin = Object.assign(new PassThrough(), { isTTY: true, setRawMode() {}, ref() {}, unref() {} });
+    usePhageStore.setState({ phages: [], currentPhage: null, currentPhageIndex: 0, overlays: [], overlayData: {},
+      error: null, isLoadingPhage: false, show3DModel: false, model3DFullscreen: false, diffEnabled: false,
+      viewMode: 'dna', readingFrame: 0, scrollPosition: 0, quitConfirmPending: false });
+    const ui = render(React.createElement(App, { repository }), {
+      stdout: stdout as unknown as NodeJS.WriteStream, stdin: stdin as unknown as NodeJS.ReadStream,
+      stderr: stdout as unknown as NodeJS.WriteStream, debug: true, patchConsole: false, exitOnCtrlC: false,
+    });
+    try {
+      const deadline = Date.now() + 5000;
+      while (!usePhageStore.getState().overlayData.tropism && Date.now() < deadline) await new Promise(done => setTimeout(done, 10));
+      expect(usePhageStore.getState().error).toBeNull();
+      expect(usePhageStore.getState().overlayData.structureConstraints).toBeDefined();
+      output = '';
+      usePhageStore.getState().openOverlay('structureConstraints');
+      while (!stripVTControlCharacters(output).includes('Avg composition score:') && Date.now() < deadline) {
+        await new Promise(done => setTimeout(done, 10));
+      }
+      expect(stripVTControlCharacters(output)).toContain('Avg composition score:');
+      expect(stripVTControlCharacters(output)).toContain('capsid protein');
+    } finally { ui.unmount(); await repository.close(); usePhageStore.setState(prior); }
+  }, 10000);
+
   it('renders a measured zero GC fraction without treating it as missing or emitting raw text', async () => {
     const prior = usePhageStore.getState();
     const imported = await importLocalGenomes({ name: 'zero.fa', text: '>zero\nAAAATTTT' });

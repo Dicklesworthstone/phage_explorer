@@ -1,10 +1,11 @@
 import type { GeneInfo, AminoAcid } from './types';
-import { translateSequence, reverseComplement } from './codons';
+import { reconstructCdsReference } from './analysis/cds-consequences';
 import { hasPartialFeatureBounds } from './genome-import';
 
 // Lightweight structural fragility heuristics for capsid/tail proteins.
-// Intent: provide fast, no-dependency scoring to highlight fragile regions and
-// risky mutations, not to replace detailed structural models.
+// Scores combine residue hydrophobicity, volume and glycine/proline weights.
+// They are descriptive composition heuristics, not measured structural constraints
+// or calibrated mutation/stability predictions.
 
 export interface ResidueConstraint {
   position: number;
@@ -95,18 +96,19 @@ export function analyzeStructuralConstraints(
   genes: GeneInfo[]
 ): StructuralConstraintReport {
   const proteins: ProteinConstraint[] = [];
+  // Normalize ASCII bases once without shifting coordinates of malformed input.
+  const sequence = genomeSequence.replace(/[a-z]/g, base => base.toUpperCase());
 
   for (const gene of genes) {
-    if (hasPartialFeatureBounds(gene)) continue;
+    if (gene.type !== 'CDS' || hasPartialFeatureBounds(gene)) continue;
     const role = classifyRole(gene);
     if (role === 'other') continue; // focus on structural genes
-    const start = Math.max(0, gene.startPos);
-    const end = Math.min(genomeSequence.length, gene.endPos);
-    if (end <= start) continue;
-
-    const rawGeneSeq = genomeSequence.slice(start, end);
-    const geneSeq = gene.strand && gene.strand.startsWith('-') ? reverseComplement(rawGeneSeq) : rawGeneSeq;
-    const aaSeq = translateSequence(geneSeq, 0);
+    // Use the same validated transcript as CDS export and protein quickview.
+    // Bounding-interval slicing invents residues between joined segments and
+    // ignores codon_start, nonstandard genetic codes and unsupported recoding.
+    const cds = reconstructCdsReference(gene, sequence);
+    if (cds.reasons.length || !cds.protein) continue;
+    const aaSeq = cds.protein.replace(/\*$/, '');
     if (!aaSeq.length) continue;
 
     const residues = computeResidueFragility(aaSeq);

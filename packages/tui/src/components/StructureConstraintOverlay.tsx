@@ -1,5 +1,5 @@
 import React from 'react';
-import { Box, Text } from 'ink';
+import { Box, Text, useInput } from 'ink';
 import { useOverlayWidth } from './terminal-size';
 import { usePhageStore } from '@phage-explorer/state';
 import type { StructuralConstraintReport } from '@phage-explorer/core';
@@ -19,19 +19,26 @@ function fragilityBlock(score: number): string {
 
 export function StructureConstraintOverlay({ proteinReport }: Props): React.ReactElement {
   const theme = usePhageStore(s => s.currentTheme);
+  const closeOverlay = usePhageStore(s => s.closeOverlay);
+  useInput((_, key) => {
+    if (key.escape) closeOverlay('structureConstraints');
+  });
   const colors = theme.colors;
   const noProteins = !proteinReport || proteinReport.proteins.length === 0;
 
   return (
     <Box flexDirection="column" borderStyle="round" borderColor={colors.borderFocus} padding={1} width={useOverlayWidth(92)}>
       <Text color={colors.primary} bold>
-        Structure-Informed Constraint Scanner
+        Structural Protein Composition Scan
       </Text>
-      <Text color={colors.textDim}>Fragility: ░ robust → █ fragile</Text>
+      <Text color={colors.textDim}>Esc to close • Composition heuristic: ░ lower → █ higher</Text>
+      <Text color={colors.textMuted}>Sequence properties only; no measured structure, mutation effect or stability prediction.</Text>
 
       {noProteins && (
         <Box flexDirection="column" marginTop={1}>
-          <Text color={colors.textMuted}>No capsid/tail proteins detected for this phage.</Text>
+          <Text color={colors.textMuted}>{proteinReport
+            ? 'No supported capsid/tail CDS translations available for this phage.'
+            : 'Structural analysis is not available yet.'}</Text>
         </Box>
       )}
 
@@ -46,7 +53,7 @@ export function StructureConstraintOverlay({ proteinReport }: Props): React.Reac
                 {protein.name} {protein.locusTag ? `(${protein.locusTag})` : ''} • {protein.role}
               </Text>
               <Text color={colors.textDim}>
-                Avg fragility: {(protein.avgFragility * 100).toFixed(1)}%
+                Avg composition score: {(protein.avgFragility * 100).toFixed(1)}%
               </Text>
 
               <Text color={colors.text}>

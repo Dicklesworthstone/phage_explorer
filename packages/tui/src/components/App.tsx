@@ -285,7 +285,6 @@ export function App({ repository, foldEmbeddings = [], navigation: suppliedNavig
   const theme = usePhageStore(s => s.currentTheme);
   const overlayStack = useOverlayStack();
   const activeOverlay = savedViewsOpen ? 'savedViews' : overlayStack.at(-1) ?? null;
-  const [structureReport, setStructureReport] = useState<StructuralConstraintReport | null>(null);
   const terminalCols = usePhageStore(s => s.terminalCols);
   const terminalRows = usePhageStore(s => s.terminalRows);
   const setTerminalSize = usePhageStore(s => s.setTerminalSize);
@@ -326,6 +325,13 @@ export function App({ repository, foldEmbeddings = [], navigation: suppliedNavig
   const experienceLevel = usePhageStore(s => s.experienceLevel);
   const promoteExperienceLevel = usePhageStore(s => s.promoteExperienceLevel);
   const currentPhage = usePhageStore(s => s.currentPhage);
+  // Fresh incremental jobs and cache hits publish to the same source-owned data.
+  // A separate report state only updated on cache hits hid the first result.
+  const structureSource = acceptedSourceRef.current;
+  const structureReport = structureSource !== null && structureSource.repository === repository
+    && structureSource.phage === currentPhage && structureSource.index === currentPhageIndex
+    && structureSource.phages === phages
+    ? (overlayData[STRUCTURE_ID] as StructuralConstraintReport | undefined) ?? null : null;
   const quitConfirmPending = usePhageStore(s => s.quitConfirmPending);
   const setQuitConfirmPending = usePhageStore(s => s.setQuitConfirmPending);
 
@@ -568,7 +574,6 @@ export function App({ repository, foldEmbeddings = [], navigation: suppliedNavig
       setLoadingPhage(true);
       setAnalysisProgress('Loading sequence...');
       acceptedSourceRef.current = null;
-      setStructureReport(null);
       usePhageStore.setState({ overlayData: {} });
       try {
         const prepared = navigation.takePreparedSource(repository, phages, currentPhageIndex);
@@ -609,7 +614,6 @@ export function App({ repository, foldEmbeddings = [], navigation: suppliedNavig
              overlayCacheRef.current.set(phage.id, cache);
              
              usePhageStore.setState({ overlayData: cache.data });
-             setStructureReport(cache.data[STRUCTURE_ID] as StructuralConstraintReport ?? null);
              setAnalysisProgress('');
              setLoadingPhage(false);
           } else {

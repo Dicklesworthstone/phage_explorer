@@ -51,6 +51,50 @@ describe('analyzeStructuralConstraints', () => {
     const protein = report.proteins[0];
     expect(protein.residues.length).toBeGreaterThan(0);
   });
+
+  test('scores exact joined, reverse and offset CDS residues without a terminal stop', () => {
+    const expected = analyzeStructuralConstraints('ATGAAAGCTTAA', [makeGene(0, 12, '+')]).proteins[0];
+    expect(expected.residues.map(residue => residue.aa).join('')).toBe('MKA');
+    const fixtures: Array<[string, GeneInfo]> = [
+      ['atGAaaGcttAa', makeGene(0, 12, '+')],
+      ['ttAaGcTTtcAT', makeGene(0, 12, '-')],
+      ['ATGAAACCGCTTAA', { ...makeGene(0, 14, '+'), qualifiers: { _segments: [
+        { start: 0, end: 6, strand: '+' }, { start: 8, end: 14, strand: '+' },
+      ] } }],
+      ['TTAAGCGGTTTCAT', { ...makeGene(0, 14, '-'), qualifiers: { _segments: [
+        { start: 8, end: 14, strand: '-' }, { start: 0, end: 6, strand: '-' },
+      ] } }],
+      ['AATGAAAGCTTAA', { ...makeGene(0, 13, '+'), qualifiers: { codon_start: 2 } }],
+      ['AAAGCTTAACCATG', { ...makeGene(0, 14, '+'), qualifiers: { _segments: [
+        { start: 11, end: 14, strand: '+' }, { start: 0, end: 9, strand: '+' },
+      ] } }],
+    ];
+    for (const [sequence, gene] of fixtures) {
+      expect(analyzeStructuralConstraints(sequence, [gene]).proteins[0]).toEqual(expected);
+    }
+  });
+
+  test('honors explicit recoding tables and does not score unresolved or unsupported proteins', () => {
+    const gene = makeGene(0, 12, '+');
+    const recoded = analyzeStructuralConstraints('GTGTGAGCTTAA', [{ ...gene, qualifiers: { transl_table: 25 } }]);
+    expect(recoded.proteins[0].residues.map(residue => residue.aa).join('')).toBe('MGA');
+    for (const annotation of [
+      { ...gene, type: 'gene' },
+      { ...gene, strand: null },
+      { ...gene, startPos: -1 },
+      { ...gene, endPos: 15 },
+      { ...gene, qualifiers: { transl_table: 2 } },
+      { ...gene, qualifiers: { pseudo: '' } },
+      { ...gene, qualifiers: { transl_except: '(pos:1..3,aa:Sec)' } },
+      { ...gene, qualifiers: { translation: 'WRONG' } },
+    ]) {
+      expect(analyzeStructuralConstraints('ATGAAAGCTTAA', [annotation]).proteins).toEqual([]);
+    }
+    for (const sequence of ['ATGNNNGCTTAA', 'ATGTAGGCTTAA', 'ATGAAAGCTTA']) {
+      expect(analyzeStructuralConstraints(sequence, [makeGene(0, sequence.length, '+')]).proteins).toEqual([]);
+    }
+  });
+
 });
 
 describe('predictMutationEffect', () => {
