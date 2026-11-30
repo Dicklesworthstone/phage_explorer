@@ -1,7 +1,7 @@
 /** Conditional integration and excision from explicit sourced sequences and declared attachment cores. */
 import React, { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { usePhageStore } from '@phage-explorer/state';
-import type { PhageFull } from '@phage-explorer/core';
+import { resolveGenomeTopology, type PhageFull } from '@phage-explorer/core';
 import { serializeAnalysisRecord } from '../../../../core/src/analysis-result';
 import {
   ATTACHMENT_LIMITS, resolveAttachmentOptions, validateProphageExcisionInput,
@@ -50,13 +50,14 @@ function checkInput(signal: AbortSignal, isCurrent: () => boolean = () => true):
 }
 
 /** Read one complete selected genome, bounded before allocation and tied to its exact source owner. */
-export async function readAttachmentPhage(repository: AttachmentRepository, phage: Pick<PhageFull, 'id' | 'name' | 'accession' | 'genomeLength' | 'localGenome'>,
+export async function readAttachmentPhage(repository: AttachmentRepository, phage: Pick<PhageFull, 'id' | 'name' | 'accession' | 'genomeLength' | 'localGenome' | 'topology'>,
   signal: AbortSignal, isCurrent: () => boolean): Promise<AttachmentSequenceInput> {
   checkInput(signal, isCurrent);
   const contentVersion = repository.getOfflineDataset?.()?.describe().contentVersion ?? null;
   const source = {
     id: phage.id, name: phage.name, accession: phage.accession || null, genomeLength: phage.genomeLength,
     localGenome: phage.localGenome ? structuredClone(phage.localGenome) : null,
+    topology: resolveGenomeTopology(phage),
   };
   const current = () => {
     checkInput(signal, isCurrent);
@@ -75,7 +76,7 @@ export async function readAttachmentPhage(repository: AttachmentRepository, phag
   if (sequence.length !== length) throw new Error('The selected phage read is incomplete. No partial sequence was accepted.');
   return {
     name: source.name, accession: source.accession, sequence,
-    topology: source.localGenome?.topology ?? 'unknown',
+    topology: source.topology,
     source: {
       kind: source.localGenome ? 'local' : 'catalog',
       reference: source.localGenome ? 'Private genome accepted in this explorer'
@@ -379,7 +380,7 @@ export function AttachmentExperimentPanel({ repository, currentPhage }: {
     }}><fieldset disabled={busy} style={{ display: 'grid', gap: '.75rem', minWidth: 0 }}>
       <legend>New reconstruction draft</legend>
       {operation === 'integration' && <p data-testid="attachment-selected-phage">Selected phage for this draft: {selectionReady ? currentPhage!.name : 'Unavailable or still loading'}.
-        {' '}Declared topology: {currentPhage?.localGenome?.topology ?? 'unknown'}.
+        {' '}Declared topology: {resolveGenomeTopology(currentPhage)}.
         {' '}Each submission captures the complete current sequence. Saved results below keep their own accepted sources.</p>}
       <label style={field}>{operation === 'excision' ? 'Integrated locus name' : 'Host locus name'}<input value={hostName} maxLength={500} onChange={event => setHostName(event.target.value)} /></label>
       <label style={field}>{operation === 'excision' ? 'Integrated locus accession (optional)' : 'Host locus accession (optional)'}<input value={accession} maxLength={500} onChange={event => setAccession(event.target.value)} /></label>
@@ -404,7 +405,7 @@ export function AttachmentExperimentPanel({ repository, currentPhage }: {
       {operation === 'integration' && <label style={field}>Phage circularization declaration<select value={circularization}
         onChange={event => setCircularization(event.target.value as AttachmentReconstructionInput['circularization'] | '')}>
         <option value="">Choose a declaration</option>
-        <option value="already-circular" disabled={currentPhage?.localGenome?.topology !== 'circular'}>Input is annotated as circular</option>
+        <option value="already-circular" disabled={resolveGenomeTopology(currentPhage) !== 'circular'}>Input is annotated as circular</option>
         <option value="assumed-circularized">Assume this supplied phage sequence has circularized</option>
       </select></label>}
       <label style={field}>Junction flank bases (0–1000)<input inputMode="numeric" value={flanks} onChange={event => setFlanks(event.target.value)} /></label>

@@ -9,7 +9,7 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { AlphabetType, PhageFull } from '@phage-explorer/core';
-import { buildGeneStartAlignment, computeSequenceLogo, GENE_START_LOGO_WINDOW, GENE_START_LOGO_EXCLUSION_LABELS } from '@phage-explorer/core';
+import { resolveGenomeTopology, buildGeneStartAlignment, computeSequenceLogo, GENE_START_LOGO_WINDOW, GENE_START_LOGO_EXCLUSION_LABELS } from '@phage-explorer/core';
 import type { GeneStartLogoAlignment, LogoColumn } from '@phage-explorer/core';
 import type { PhageRepository } from '../../db';
 import { useTheme } from '../../hooks/useTheme';
@@ -264,7 +264,7 @@ export function LogoOverlay({ repository, currentPhage }: LogoOverlayProps): Rea
         if (cancelled) return;
         if (genome.length !== len) throw new Error('The complete genome could not be read. Retry after the sequence has loaded.');
 
-        const result = buildGeneStartAlignment(genome, genes, currentPhage.localGenome?.topology ?? 'unknown');
+        const result = buildGeneStartAlignment(genome, genes, resolveGenomeTopology(currentPhage));
         setSnapshot({ ...input, result, loading: false, error: null });
       } catch (e) {
         if (cancelled) return;

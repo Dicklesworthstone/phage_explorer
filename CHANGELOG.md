@@ -6,6 +6,19 @@ All notable changes to [Phage Explorer](https://github.com/Dicklesworthstone/pha
 
 ## Unreleased
 
+### Catalog topology through analysis and portable captures
+
+- Retain accession/version-matched source topology through native, browser and
+  progressive repositories. Read progressive topology from catalog metadata;
+  missing, malformed or foreign declarations remain unknown.
+- Use that same source declaration for sequence search, restriction digests,
+  spacer matching, gene-start logos and attachment experiments. Private input
+  declarations take precedence; replacing a terminal digest source resets its
+  manual topology override.
+- Preserve known source topology in version-2 catalog captures and exported
+  bundles. Keep legacy/unknown version-1 bytes and identities unchanged.
+  [Source semantics and capture format](README.md#use-a-public-ncbi-catalog).
+
 ### Configurable public NCBI database catalogs
 
 - Accept a versioned public catalog in the base and complete annotated database

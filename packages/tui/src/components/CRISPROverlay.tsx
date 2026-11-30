@@ -2,6 +2,7 @@ import React, { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncEx
 import { Box, Text, useInput } from 'ink';
 import TextInput from 'ink-text-input';
 import { usePhageStore } from '@phage-explorer/state';
+import { resolveGenomeTopology } from '@phage-explorer/core';
 import { serializeAnalysisRecord } from '../../../core/src/analysis-result';
 import { SPACER_LIMITS, type SpacerGenome, type SpacerSearchResult } from '../../../core/src/analysis/spacer-reference';
 import { SpacerReferenceSession, readSpacerGenome, type SpacerRepository, type SpacerRequest, type SpacerWorkResult } from '../../../web/src/workers/SpacerReferenceSession';
@@ -43,7 +44,7 @@ export function CRISPROverlay({ repository }: { repository: SpacerRepository | n
   const result = accepted?.result;
   const [hostId, setHostId] = useState<string | null>(null);
   const [mismatches, setMismatches] = useState(0);
-  const [topology, setTopology] = useState<SpacerGenome['topology']>(phage?.localGenome?.topology ?? 'unknown');
+  const [topology, setTopology] = useState<SpacerGenome['topology']>(resolveGenomeTopology(phage));
   const [tab, setTab] = useState<Tab>('hits');
   const [offset, setOffset] = useState(0);
   const [prompt, setPrompt] = useState<Prompt | null>(null);
@@ -60,7 +61,7 @@ export function CRISPROverlay({ repository }: { repository: SpacerRepository | n
 
   useLayoutEffect(() => {
     generation.current++;
-    session.setScope(scope); setTopology(phage?.localGenome?.topology ?? 'unknown');
+    session.setScope(scope); setTopology(resolveGenomeTopology(phage));
     setPrompt(null); setInput(''); setOffset(0); setFileNotice(null); setSaving(false);
   }, [scope, session, phage]);
   useLayoutEffect(() => {
@@ -229,8 +230,8 @@ export function CRISPROverlay({ repository }: { repository: SpacerRepository | n
     if (key === '+' || key === '=') setMismatches(value => Math.min(5, value + 1));
     if (key === '-' || key === '_') setMismatches(value => Math.max(0, value - 1));
     if (key === 'o') {
-      const declared = phage?.localGenome?.topology;
-      if (declared && declared !== 'unknown') setFileNotice(`Imported topology is ${declared}; the source metadata is preserved.`);
+      const declared = resolveGenomeTopology(phage);
+      if (declared !== 'unknown') setFileNotice(`Source topology is ${declared}; the source metadata is preserved.`);
       else setTopology(value => value === 'unknown' ? 'linear' : value === 'linear' ? 'circular' : 'unknown');
     }
     if (key === '1') setTab('hits');

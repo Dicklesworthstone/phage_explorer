@@ -204,7 +204,7 @@ test.describe('SearchOverlay Keyboard UX', () => {
   });
 });
 
-test('search owns its input, annotations, circular topology and late worker replies across repository replacement', async ({ page }, info) => {
+for (const sourceKind of ['local', 'catalog'] as const) test(`search owns ${sourceKind} input, annotations, circular topology and late replies across repository replacement`, async ({ page }, info) => {
   const root = process.cwd(), fixtureId = resolve(root, 'src/search-identity-fixture.tsx');
   const loaded = await loadConfigFromFile({ command: 'serve', mode: 'development' }, resolve(root, 'vite.config.ts'));
   if (!loaded) throw new Error('Could not load search fixture configuration');
@@ -258,6 +258,11 @@ test('search owns its input, annotations, circular topology and late worker repl
             genome.phage = { ...genome.phage, id: -1, genes: [{ id: 1, startPos: 0, endPos: 3,
               name: geneName, locusTag: null, product: 'Example', type: 'CDS', strand: '+' }] };
             const repository = createLocalGenomeRepository(null, [genome]);
+            // Keep the exact bases/annotations while exercising the public
+            // catalog topology shape separately from private imported metadata.
+            const phage = ${sourceKind === 'catalog'}
+              ? { ...genome.phage, localGenome: undefined, topology } : genome.phage;
+            repository.getPhageById = async id => id === phage.id ? phage : null;
             const read = repository.getSequenceWindow.bind(repository);
             repository.getSequenceWindow = async (...args) => {
               if (name === 'b' && fixture.holdRead) {
@@ -266,7 +271,7 @@ test('search owns its input, annotations, circular topology and late worker repl
               }
               return read(...args);
             };
-            return { repository, phage: genome.phage };
+            return { repository, phage };
           }
           const entries = {
             a: await entry('a', 'AAAAACCC', 'AlphaBridgeCore'),

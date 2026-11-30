@@ -6,6 +6,7 @@ import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { BunSqliteRepository } from '@phage-explorer/db-runtime';
+import { resolveGenomeTopology, type GenomeTopology } from '@phage-explorer/core';
 import initSqlJs from 'sql.js';
 import { publishProgressiveDataset, type DatasetSqlite } from '../../../../scripts/progressive-dataset';
 import { SqlJsRepository } from './SqlJsRepository';
@@ -317,3 +318,74 @@ for (const backend of ['native', 'browser'] as const) {
     });
   });
 }
+
+describe('catalog source topology across published SQLite layouts', () => {
+  const source = (accession: string, version: string, topology: unknown) => JSON.stringify({
+    accession, metadata: { version, topology, molecule: 'DNA' }, retainedFeatures: [],
+  });
+  const cases: Array<{ name: string; metadata: string | null; expected: GenomeTopology; missingTable?: boolean }> = [
+    { name: 'preserves a declared circular molecule', metadata: source('SYNTHETIC_1', 'SYNTHETIC_1.2', 'circular'), expected: 'circular' },
+    { name: 'preserves a declared linear molecule', metadata: source('SYNTHETIC_1', 'SYNTHETIC_1.2', 'linear'), expected: 'linear' },
+    { name: 'keeps an absent source record unknown', metadata: null, expected: 'unknown' },
+    { name: 'keeps a legacy database without annotation_meta unknown', metadata: null, expected: 'unknown', missingTable: true },
+    { name: 'refuses a different accession even with a matching claimed version', metadata: source('SYNTHETIC_2', 'SYNTHETIC_1.2', 'circular'), expected: 'unknown' },
+    { name: 'refuses the wrong version of the same accession', metadata: source('SYNTHETIC_1', 'SYNTHETIC_1.3', 'circular'), expected: 'unknown' },
+    { name: 'refuses malformed source JSON', metadata: '{invalid', expected: 'unknown' },
+    { name: 'refuses a malformed topology value', metadata: source('SYNTHETIC_1', 'SYNTHETIC_1.2', ['circular']), expected: 'unknown' },
+  ];
+  for (const example of cases) {
+    test(example.name, async () => {
+      const published = await publish(db => {
+        // Native full-record queries use the complete shared phages schema.
+        db.exec(`ALTER TABLE phages ADD COLUMN genus TEXT;
+          ALTER TABLE phages ADD COLUMN tags TEXT;
+          ALTER TABLE phages ADD COLUMN last_updated INTEGER;
+          UPDATE phages SET accession='SYNTHETIC_1.2' WHERE id=1;`);
+        if (example.metadata !== null) db.query('INSERT INTO annotation_meta VALUES (?,?)')
+          .run('catalog_features:1', example.metadata);
+        if (example.missingTable) db.exec('ALTER TABLE annotation_meta RENAME TO legacy_annotation_meta');
+      });
+      const openRepository = await sqlite();
+      const directory = await mkdtemp(join(tmpdir(), 'phage-catalog-topology-'));
+      const path = join(directory, 'fixture.db');
+      await writeFile(path, published.monolithic);
+      const native = new BunSqliteRepository(path, { readonly: true });
+      const original = openRepository(published.monolithic);
+      const requests: string[] = [];
+      const cache = new MemoryCache();
+      const store = new VerifiedArtifactStore({ manifestUrl: base, openCache: async () => cache, fetch: async input => {
+        const url = String(input); requests.push(url);
+        const bytes = published.artifacts.get(url);
+        return bytes ? new Response(new Uint8Array(bytes).buffer) : new Response('missing', { status: 404 });
+      } });
+      let progressive: ProgressivePhageRepository | null = null;
+      try {
+        progressive = await ProgressivePhageRepository.open({ manifest: published.manifest, store, openRepository,
+          residentBytes: published.manifest.catalog.bytes + Math.max(...published.manifest.genomes.map(item => item.artifact.bytes)) });
+        assert.deepEqual(requests, [dataArtifactUrl(base, published.manifest.catalog)]);
+        // Global metadata belongs to the catalog, not to a genome shard.
+        const shardBytes = published.artifacts.get(dataArtifactUrl(base, published.manifest.genomes[0].artifact));
+        assert.ok(shardBytes);
+        const shard = openRepository(shardBytes);
+        try { assert.equal(await shard.getAnnotationMeta('catalog_features:1'), null); }
+        finally { await shard.close(); }
+        for (const [label, repository] of [['native', native], ['monolithic', original], ['progressive', progressive]] as const) {
+          const phage = await repository.getPhageById(1);
+          assert.ok(phage, label);
+          assert.equal(phage.accession, 'SYNTHETIC_1.2', label);
+          assert.equal(phage.localGenome, undefined, label + ' must preserve catalog ownership');
+          assert.equal(resolveGenomeTopology(phage), example.expected, label);
+          const other = await repository.getPhageById(2);
+          assert.ok(other, label);
+          assert.equal(resolveGenomeTopology(other), 'unknown', label + ' must not share another genome metadata');
+        }
+        assert.equal(requests.length, 3, 'one catalog and the two requested genome shards only');
+      } finally {
+        if (progressive) await progressive.close();
+        else await store.close();
+        await native.close();
+        await original.close();
+      }
+    });
+  }
+});

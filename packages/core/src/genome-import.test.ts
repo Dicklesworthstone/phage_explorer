@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { exportCatalogGenomeSnapshot, exportLocalGenomeBundle, getGeneMapSegments, importLocalGenomes, parseGenBankFeatures, parseLocalFeatureLocation, type CatalogGenomeSnapshot } from './genome-import';
+import { readCatalogGenomeTopology, resolveGenomeTopology, exportCatalogGenomeSnapshot, exportLocalGenomeBundle, getGeneMapSegments, importLocalGenomes, parseGenBankFeatures, parseLocalFeatureLocation, type CatalogGenomeSnapshot } from './genome-import';
 import { prepareSelectedCds, selectedCdsExport } from './selected-cds';
 import type { PhageFull } from './types';
 
@@ -305,6 +305,8 @@ describe('catalog genome session snapshots', () => {
         sequenceSha256: createHash('sha256').update(sequence).digest('hex'),
       },
     });
+    expect(JSON.parse(input.text).version).toBe(1);
+    expect(JSON.parse(input.text).genome).not.toHaveProperty('topology');
     expect(JSON.parse(input.text).provenance).toEqual({ phageId: 17, slug: 'catalog-alpha', contentVersion: version });
     expect(genome.warnings.join(' ')).toContain('not the original GenBank');
     const canonical = (value: unknown): unknown => Array.isArray(value) ? value.map(canonical)
@@ -314,6 +316,37 @@ describe('catalog genome session snapshots', () => {
     // The source snapshot is already canonical; no production hashing helper is reused.
     const ordered = canonical(JSON.parse(input.text));
     expect(genome.phage.localGenome!.contentId).toBe(createHash('sha256').update(JSON.stringify(ordered)).digest('hex'));
+  });
+
+  test('known source topology survives capture and changes the portable input identity', async () => {
+    const catalog = source();
+    const identities: string[] = [];
+    for (const topology of ['linear', 'circular'] as const) {
+      catalog.topology = topology;
+      const input = await exportCatalogGenomeSnapshot(catalog, sequence);
+      const snapshot = JSON.parse(input.text);
+      expect(snapshot.version).toBe(2);
+      expect(snapshot.genome.topology).toBe(topology);
+      const imported = await importLocalGenomes(input);
+      const genome = imported.genomes[0];
+      expect(genome.sequence).toBe(sequence);
+      expect(genome.phage.localGenome?.topology).toBe(topology);
+      expect(genome.phage.genes).toEqual([...catalog.genes].sort((a, b) => a.id - b.id));
+      expect(genome.warnings.join(' ')).toContain('supplied catalog declaration');
+      identities.push(genome.phage.localGenome!.contentId);
+      expect(await importLocalGenomes({ name: 'portable.json', text: exportLocalGenomeBundle(imported.genomes) })).toEqual(imported);
+      const legacy = { ...snapshot, version: 1 };
+      await expect(importLocalGenomes({ name: 'injected-v1.json', text: JSON.stringify(legacy) })).rejects.toThrow('field');
+      for (const invalid of [undefined, null, '', 'CIRCULAR', ['circular'], true]) {
+        const changed = { ...snapshot, genome: { ...snapshot.genome, topology: invalid } };
+        await expect(importLocalGenomes({ name: 'bad-v2.json', text: JSON.stringify(changed) })).rejects.toThrow('topology');
+      }
+    }
+    expect(identities[0]).not.toBe(identities[1]);
+    catalog.topology = 'unknown';
+    const legacy = await exportCatalogGenomeSnapshot(catalog, sequence);
+    expect(legacy).toEqual(await exportCatalogGenomeSnapshot(source(), sequence));
+    expect((await importLocalGenomes(legacy)).genomes[0].phage.localGenome?.topology).toBe('unknown');
   });
 
   test('catalog snapshots retain partial-end segment metadata and exclude malformed flags', async () => {
@@ -395,11 +428,46 @@ describe('catalog genome session snapshots', () => {
       mutate(changed);
       await expect(importLocalGenomes({ name: 'invalid.json', text: JSON.stringify(changed) })).rejects.toThrow();
     }
-    const version = { ...JSON.parse(input.text), version: 2 };
+    const version = { ...JSON.parse(input.text), version: 3 };
     await expect(importLocalGenomes({ name: 'version.json', text: JSON.stringify(version) })).rejects.toThrow();
     const unknown = { ...JSON.parse(input.text), references: ['never accepted'] };
     await expect(importLocalGenomes({ name: 'unknown.json', text: JSON.stringify(unknown) })).rejects.toThrow();
     const { genomes } = await importLocalGenomes(input);
     await expect(exportCatalogGenomeSnapshot(genomes[0].phage, sequence)).rejects.toThrow('catalog genome');
+  });
+});
+
+describe('source-owned genome topology', () => {
+  test('requires consistent deposited accession and version without coercing metadata', () => {
+    const phage = { accession: 'NC_001422.1' };
+    const source = { accession: 'NC_001422', metadata: { version: 'NC_001422.1', topology: 'circular' } };
+    expect(readCatalogGenomeTopology(phage, source)).toBe('circular');
+    expect(readCatalogGenomeTopology({ accession: 'NC_001422' }, source)).toBe('circular');
+    expect(readCatalogGenomeTopology(phage, { ...source, accession: 'NC_001422.1' })).toBe('circular');
+    expect(readCatalogGenomeTopology(phage, { ...source, metadata: { ...source.metadata, topology: 'linear' } })).toBe('linear');
+    for (const invalid of [
+      null, [], true, 'circular', {}, { ...source, metadata: [] }, { ...source, metadata: null },
+      { ...source, accession: 'NC_001423' }, { ...source, accession: 'NC_001422.2' },
+      { ...source, metadata: { ...source.metadata, version: 'NC_001422.2' } },
+      { ...source, metadata: { ...source.metadata, version: 'NC_001423.1' } },
+      { ...source, metadata: { topology: 'circular' } },
+      ...[null, '', 'NC_001422', 'NC_001422.0', ['NC_001422.1']].map(version =>
+        ({ ...source, metadata: { ...source.metadata, version } })),
+      ...[null, true, 1, 'CIRCULAR', ' circular ', ['circular'], {}].map(topology =>
+        ({ ...source, metadata: { ...source.metadata, topology } })),
+    ]) expect(readCatalogGenomeTopology(phage, invalid)).toBe('unknown');
+    expect(resolveGenomeTopology(null)).toBe('unknown');
+    expect(resolveGenomeTopology({})).toBe('unknown');
+    expect(resolveGenomeTopology({ topology: 'circular' })).toBe('circular');
+  });
+
+  test('a local declaration never inherits contradictory catalog topology', async () => {
+    for (const topology of ['unknown', 'linear', 'circular'] as const) {
+      const tag = topology === 'unknown' ? '' : ' [topology=' + topology + ']';
+      const { genomes } = await importLocalGenomes({ name: 'private.fa', text: '>private' + tag + '\nACGT\n' });
+      const phage = { ...genomes[0].phage, topology: topology === 'circular' ? 'linear' as const : 'circular' as const };
+      expect(resolveGenomeTopology(phage)).toBe(topology);
+      expect(readCatalogGenomeTopology(phage, { accession: 'private', metadata: { version: 'private.1', topology: 'circular' } })).toBe(topology);
+    }
   });
 });

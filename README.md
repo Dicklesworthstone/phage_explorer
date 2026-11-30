@@ -107,8 +107,9 @@ curl -fsSL "https://raw.githubusercontent.com/Dicklesworthstone/phage_explorer/m
 - **Genome search** — Find exact sequences, bounded mismatches and IUPAC motifs on
   either strand, including matches across a circular genome's origin. Wrapped
   hits retain both original coordinate segments. Source topology is loaded from
-  the selected genome; use the browser topology selector or terminal Ctrl+O to
-  choose a complete circular molecule when its topology is unknown.
+  the selected genome, including accession-matched catalog records; use the
+  browser topology selector or terminal Ctrl+O to choose a complete circular
+  molecule when its topology is unknown.
 - **24 Real Phages** — Lambda, T4, T7, PhiX174, MS2, M13, P22, Phi29, Mu, Phi6, SPbeta, T5, P1, P2, N4, Felix O1, D29, L5, PhiC31, PhiKZ, PRD1, PM2, Qβ, T1
 - **WASM-Accelerated** — Rust-compiled sequence routines for fast in-browser analysis
 - **Zero Dependencies at Runtime** — Single binary, no Bun/Node required
@@ -1115,6 +1116,19 @@ include its explicit numeric version; slugs and accessions must be unique. The s
 sequence data. Fetches use the existing NCBI source, and returned accession
 versions must match the requested records. Display metadata is supplied by the
 catalog author, not inferred or independently certified.
+
+Native, full-browser and progressive database readers retain the fetched record's
+explicit linear/circular topology when its accession and version match the selected
+catalog entry. Search, restriction digests, spacer comparisons, gene-start logos
+and attachment experiments use that declaration. Missing, malformed or mismatched
+metadata leaves topology unknown; family, lifecycle and genome names do not supply
+it. A private import's own topology takes precedence over catalog metadata.
+
+Capturing a catalog genome for private research retains a known source topology
+in a version-2 snapshot, so it participates in the captured content identity and
+survives bundle export/import. Unknown-topology captures keep the original
+version-1 representation and identity. These declarations describe the supplied
+sequence; they do not infer a biological circularization event.
 
 The database retains the exact catalog JSON and its SHA-256 identity as the
 `public_catalog` entry in `annotation_meta`. The complete annotated build captures

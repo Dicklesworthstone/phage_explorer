@@ -74,6 +74,25 @@ describe('captured selected phage ownership and bounds', () => {
       source: { kind: 'catalog', version: 'a'.repeat(64), reference: 'https://www.ncbi.nlm.nih.gov/nuccore/PHAGE.1' } });
   });
 
+  it('captures declared catalog topology before awaiting and admits an already-circular reconstruction', async () => {
+    const length = deferred<number>(), selected = { ...phage(), topology: 'circular' as 'linear' | 'circular' };
+    const pending = readAttachmentPhage({ getFullGenomeLength: () => length.promise,
+      getSequenceWindow: async () => 'TTGACG' }, selected, new AbortController().signal, () => true);
+    selected.topology = 'linear';
+    length.resolve(6);
+    const captured = await pending;
+    expect(captured.topology).toBe('circular');
+    expect(captured.source.kind).toBe('catalog');
+    const input = { ...fixture(), phage: captured };
+    const integrated = reconstructAttachment(input, { flankLength: 2 });
+    expect(integrated.integratedSequence).toBe('CCGACGTTGATTAA');
+    expect(input.circularization).toBe('already-circular');
+    const linear = await readAttachmentPhage({ getFullGenomeLength: async () => 6,
+      getSequenceWindow: async () => 'TTGACG' }, selected, new AbortController().signal, () => true);
+    expect(linear.topology).toBe('linear');
+    expect(() => reconstructAttachment({ ...input, phage: linear }, { flankLength: 2 })).toThrow();
+  });
+
   it('never reads a partial or oversized selected genome', async () => {
     let sequenceReads = 0;
     const repository = { getFullGenomeLength: async () => 0,

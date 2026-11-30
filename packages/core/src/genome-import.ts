@@ -1,4 +1,4 @@
-import type { GeneInfo, PhageFull, ReadingFrame, ViewMode } from './types';
+import type { GeneInfo, GenomeTopology, PhageFull, ReadingFrame, ViewMode } from './types';
 import { analysisJson } from './analysis-result';
 
 export const GENOME_IMPORT_LIMITS = { bytes: 10 * 1024 * 1024, records: 100, bases: 5_000_000, features: 50_000, segments: 1000 } as const;
@@ -17,13 +17,39 @@ export interface LocalGenomeView {
 }
 export interface GenomeImportResult { genomes: LocalGenome[]; view?: LocalGenomeView }
 
+/** Local input topology belongs to its content identity and takes precedence over catalog metadata. */
+export function resolveGenomeTopology(phage: Pick<PhageFull, 'localGenome' | 'topology'> | null | undefined): GenomeTopology {
+  const topology = phage?.localGenome ? phage.localGenome.topology : phage?.topology;
+  return topology === 'linear' || topology === 'circular' ? topology : 'unknown';
+}
+
+/** Read the deposited record declaration, never infer topology from a name or lifecycle.
+ * NCBI ACCESSION can be unversioned; VERSION must own that accession and, when
+ * the catalog pins a version, match it exactly. Malformed/foreign/legacy metadata
+ * cannot turn a sequence into a complete circular molecule.
+ */
+export function readCatalogGenomeTopology(
+  phage: Pick<PhageFull, 'accession' | 'localGenome'>,
+  evidence: unknown,
+): GenomeTopology {
+  if (phage.localGenome) return resolveGenomeTopology(phage);
+  if (!snapshotObject(evidence) || !snapshotObject(evidence.metadata)) return 'unknown';
+  const version = evidence.metadata.version;
+  if (typeof version !== 'string') return 'unknown';
+  const match = /^([A-Za-z0-9_]+)\.[1-9]\d*$/.exec(version);
+  if (!match || (evidence.accession !== match[1] && evidence.accession !== version)
+    || (phage.accession !== match[1] && phage.accession !== version)) return 'unknown';
+  const topology = evidence.metadata.topology;
+  return topology === 'linear' || topology === 'circular' ? topology : 'unknown';
+}
+
 /** A self-contained copy of catalog sequence and annotations, not original GenBank. */
 export interface CatalogGenomeSnapshot {
   format: 'phage-explorer-catalog-snapshot';
-  version: 1;
+  version: 1 | 2;
   provenance: { phageId: number; slug: string | null; contentVersion: string | null };
   genome: Pick<PhageFull, 'name' | 'accession' | 'family' | 'host' | 'morphology' | 'lifecycle' |
-    'description' | 'baltimoreGroup' | 'genomeType' | 'genes'> & { sequence: string };
+    'description' | 'baltimoreGroup' | 'genomeType' | 'genes'> & { sequence: string; topology?: GenomeTopology };
 }
 
 function snapshotObject(value: unknown): value is Record<string, unknown> {
@@ -43,7 +69,7 @@ function snapshotText(value: unknown, nullable = false): boolean {
 /** Clone canonical JSON before validating or sorting so callers retain ownership. */
 function validateCatalogSnapshot(value: unknown): CatalogGenomeSnapshot {
   const canonical = analysisJson(value);
-  if (!snapshotObject(canonical) || canonical.format !== 'phage-explorer-catalog-snapshot' || canonical.version !== 1) {
+  if (!snapshotObject(canonical) || canonical.format !== 'phage-explorer-catalog-snapshot' || (canonical.version !== 1 && canonical.version !== 2)) {
     throw new Error('Unsupported catalog snapshot format or version');
   }
   snapshotKeys(canonical, ['format', 'version', 'provenance', 'genome'], 'root');
@@ -60,7 +86,10 @@ function validateCatalogSnapshot(value: unknown): CatalogGenomeSnapshot {
     throw new Error('Catalog snapshot requires a genome name and accession');
   }
   const metadata = ['family', 'host', 'morphology', 'lifecycle', 'description', 'baltimoreGroup', 'genomeType'] as const;
-  snapshotKeys(genome, ['name', 'accession', 'sequence', 'genes', ...metadata], 'genome');
+  snapshotKeys(genome, ['name', 'accession', 'sequence', 'genes', ...metadata, ...(canonical.version === 2 ? ['topology'] : [])], 'genome');
+  if (canonical.version === 2 && !['linear', 'circular', 'unknown'].includes(genome.topology as string)) {
+    throw new Error('Version 2 catalog snapshots require explicit linear, circular or unknown topology.');
+  }
   if (metadata.some(key => !snapshotText(genome[key], true))) throw new Error('Invalid catalog snapshot metadata');
   if (typeof genome.sequence !== 'string' || validateSequence(genome.sequence, String(genome.accession)) !== genome.sequence) {
     throw new Error('Catalog snapshot sequence must be exact uppercase IUPAC DNA');
@@ -97,13 +126,16 @@ export async function exportCatalogGenomeSnapshot(
 ): Promise<GenomeInput> {
   if (phage.localGenome) throw new Error('Select a catalog genome to create a session copy');
   if (phage.genomeLength !== sequence.length) throw new Error('Catalog snapshot requires the complete declared genome sequence');
+  const topology = resolveGenomeTopology(phage);
+  // Preserve legacy snapshot bytes and identities when no source declaration exists.
   const snapshot = validateCatalogSnapshot({
-    format: 'phage-explorer-catalog-snapshot', version: 1,
+    format: 'phage-explorer-catalog-snapshot', version: topology === 'unknown' ? 1 : 2,
     provenance: { phageId: phage.id, slug: phage.slug, contentVersion: provenance.contentVersion ?? null },
     genome: {
       name: phage.name, accession: phage.accession, family: phage.family, host: phage.host,
       morphology: phage.morphology, lifecycle: phage.lifecycle, description: phage.description,
       baltimoreGroup: phage.baltimoreGroup, genomeType: phage.genomeType, sequence, genes: phage.genes,
+      ...(topology === 'unknown' ? {} : { topology }),
     },
   });
   const text = JSON.stringify(snapshot, null, 2);
@@ -115,10 +147,12 @@ function parseCatalogRecord(input: GenomeInput): ParsedRecord {
   const catalog = validateCatalogSnapshot(JSON.parse(input.text.replace(/^\uFEFF/, '')));
   return {
     name: catalog.genome.name, accession: catalog.genome.accession, sequence: catalog.genome.sequence,
-    topology: 'unknown', format: 'catalog-snapshot', features: [], catalog, original: input,
+    topology: catalog.version === 2 ? catalog.genome.topology! : 'unknown', format: 'catalog-snapshot', features: [], catalog, original: input,
     warnings: [
       'Catalog session copy: preserves supplied bases and annotations, not the original GenBank source. Provenance is a recorded claim, not independent source authentication.',
-      'External reference results, structure models and precomputed codon statistics are not copied. Genome topology is not recorded in the catalog and remains unknown.',
+      catalog.version === 1
+        ? 'External reference results, structure models and precomputed codon statistics are not copied. Genome topology is not recorded in the catalog and remains unknown.'
+        : 'External reference results, structure models and precomputed codon statistics are not copied. Genome topology preserves the supplied catalog declaration; it does not infer circularization in a host.',
     ],
   };
 }

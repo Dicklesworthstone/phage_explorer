@@ -13,7 +13,7 @@ import {
   foldEmbeddingCoords,
   proteinDomains,
 } from '@phage-explorer/db-schema';
-import { computeCodonFrequencies, computeDinucleotideFrequencies, decodeFloat32VectorLE, type PhageSummary, type PhageFull, type GeneInfo, type CodonUsageData, type FoldEmbedding, type LatentSpacePoint } from '@phage-explorer/core';
+import { readCatalogGenomeTopology, computeCodonFrequencies, computeDinucleotideFrequencies, decodeFloat32VectorLE, type PhageSummary, type PhageFull, type GeneInfo, type CodonUsageData, type FoldEmbedding, type LatentSpacePoint } from '@phage-explorer/core';
 import type { PhageRepository, CacheEntry, TropismPrediction } from './types';
 import { CHUNK_SIZE } from './types';
 import { readSequenceWindowFromChunks } from './sequence-window';
@@ -257,12 +257,22 @@ export class BunSqliteRepository implements PhageRepository {
     const usage = await this.getCodonUsage(id);
     const hasModel = await this.hasModel(id);
     const tropism = await this.getTropismPredictions(id);
+    let catalogEvidence: unknown = null;
+    try {
+      const row = this.sqlite.query<{ value: string }, [string]>(
+        'SELECT value FROM annotation_meta WHERE key = ? LIMIT 1',
+      ).get('catalog_features:' + id);
+      if (typeof row?.value === 'string') catalogEvidence = JSON.parse(row.value);
+    } catch {
+      // Legacy catalogs can lack this table; malformed metadata provides no topology.
+    }
 
     const fullPhage: PhageFull = {
       id: phage.id,
       slug: phage.slug,
       name: phage.name,
       accession: phage.accession,
+      topology: readCatalogGenomeTopology(phage, catalogEvidence),
       family: phage.family,
       host: phage.host,
       genomeLength: phage.genomeLength,

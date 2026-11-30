@@ -4,7 +4,8 @@ import { usePhageStore } from '@phage-explorer/state';
 import { 
   RESTRICTION_ENZYMES, 
   digestGenome, 
-  calculateMigration 
+  calculateMigration,
+  resolveGenomeTopology,
 } from '@phage-explorer/core';
 
 // Ladder markers (bp)
@@ -14,10 +15,10 @@ export function GelView({ sequence }: { sequence: string }): React.ReactElement 
   const theme = usePhageStore(s => s.currentTheme);
   const colors = theme.colors;
   const currentPhage = usePhageStore(s => s.currentPhage);
-  const [topologyChoice, setTopologyChoice] = useState<{ phageId: number | undefined; circular: boolean } | null>(null);
-  const isCircular = topologyChoice && topologyChoice.phageId === currentPhage?.id
+  const [topologyChoice, setTopologyChoice] = useState<{ phage: typeof currentPhage; sequence: string; circular: boolean } | null>(null);
+  const isCircular = topologyChoice && topologyChoice.phage === currentPhage && topologyChoice.sequence === sequence
     ? topologyChoice.circular
-    : currentPhage?.localGenome?.topology === 'circular';
+    : resolveGenomeTopology(currentPhage) === 'circular';
   
   const [selectedEnzymeIndex, setSelectedEnzymeIndex] = useState(0);
   const enzyme = RESTRICTION_ENZYMES[selectedEnzymeIndex];
@@ -29,7 +30,7 @@ export function GelView({ sequence }: { sequence: string }): React.ReactElement 
 
   useInput((input, key) => {
     if (input.toLowerCase() === 'c') {
-      setTopologyChoice({ phageId: currentPhage?.id, circular: !isCircular });
+      setTopologyChoice({ phage: currentPhage, sequence, circular: !isCircular });
     }
     if (key.upArrow) {
       setSelectedEnzymeIndex(i => Math.max(0, i - 1));

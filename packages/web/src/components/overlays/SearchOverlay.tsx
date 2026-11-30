@@ -6,7 +6,7 @@ import { useOverlay } from './OverlayProvider';
 import { useTheme } from '../../hooks/useTheme';
 import { searchNavigationTarget } from '../../utils/search-navigation';
 import { SearchResultsSkeleton } from '../ui/Skeleton';
-import type { PhageFull } from '@phage-explorer/core';
+import { resolveGenomeTopology, type PhageFull } from '@phage-explorer/core';
 import type { PhageRepository } from '../../db';
 import { isSearchResponse } from '../../workers/types';
 import {
@@ -313,7 +313,7 @@ export function SearchOverlay({ repository, currentPhage }: SearchOverlayProps):
           type: g.type ?? 'CDS',
         }));
         const source: SearchSource = { repository, phage: currentPhage, loadKey: sequenceLoadKey, sequence: seq,
-          features: mappedFeatures, topology: phage.localGenome?.topology ?? 'unknown' };
+          features: mappedFeatures, topology: resolveGenomeTopology(phage) };
         setLoaded({ repository, phage: currentPhage, loadKey: sequenceLoadKey, source, error: null });
         setStatus('idle');
       } catch (e) {

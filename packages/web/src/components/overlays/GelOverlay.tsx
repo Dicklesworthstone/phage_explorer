@@ -6,7 +6,7 @@
  */
 
 import React, { useMemo, useState, useCallback, useEffect, useRef } from 'react';
-import { digestGenome, findRestrictionCutSites, RESTRICTION_ENZYMES, serializeAnalysisRecord, type AnalysisRecord, type PhageFull } from '@phage-explorer/core';
+import { resolveGenomeTopology, digestGenome, findRestrictionCutSites, RESTRICTION_ENZYMES, serializeAnalysisRecord, type AnalysisRecord, type PhageFull } from '@phage-explorer/core';
 import { RESTRICTION_DIGEST_METHOD, resolveRestrictionDigestOptions, exportRestrictionDigestTsv } from '../../../../core/src/analysis/restriction-digest';
 import type { PhageRepository } from '../../db';
 import { useTheme } from '../../hooks/useTheme';
@@ -118,7 +118,7 @@ export function GelOverlay({
   } | null>(null);
   const topology = topologyChoice && topologyChoice.phage === currentPhage && topologyChoice.repository === repository
     ? topologyChoice.value
-    : currentPhage?.localGenome?.topology === 'circular' ? 'circular' : 'linear';
+    : resolveGenomeTopology(currentPhage) === 'circular' ? 'circular' : 'linear';
   const isCircular = topology === 'circular';
   const cutCounts = useMemo(() => new Map(RESTRICTION_ENZYMES.map(enzyme => [
     enzyme.name, findRestrictionCutSites(sequence, enzyme, isCircular).length,

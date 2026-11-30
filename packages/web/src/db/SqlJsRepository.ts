@@ -6,7 +6,7 @@
  */
 
 import type { Database, Statement } from 'sql.js';
-import { decodeFloat32VectorLE, type PhageSummary, type PhageFull, type GeneInfo, type CodonUsageData, type FoldEmbedding, type LatentSpacePoint } from '@phage-explorer/core';
+import { readCatalogGenomeTopology, decodeFloat32VectorLE, type PhageSummary, type PhageFull, type GeneInfo, type CodonUsageData, type FoldEmbedding, type LatentSpacePoint } from '@phage-explorer/core';
 import type { TropismPrediction } from '@phage-explorer/db-runtime';
 import type {
   PhageRepository,
@@ -411,11 +411,12 @@ export class SqlJsRepository implements PhageRepository {
     }
 
     const phage = results[0];
-    const [geneList, usage, hasModelFlag, tropism] = await Promise.all([
+    const [geneList, usage, hasModelFlag, tropism, catalogEvidence] = await Promise.all([
       this.getGenes(id),
       this.getCodonUsage(id),
       this.hasModel(id),
       this.getTropismPredictions(id),
+      this.getAnnotationMeta('catalog_features:' + id),
     ]);
 
     const fullPhage: PhageFull = {
@@ -423,6 +424,7 @@ export class SqlJsRepository implements PhageRepository {
       slug: phage.slug,
       name: phage.name,
       accession: phage.accession,
+      topology: readCatalogGenomeTopology(phage, catalogEvidence),
       family: phage.family,
       host: phage.host,
       genomeLength: phage.genomeLength,

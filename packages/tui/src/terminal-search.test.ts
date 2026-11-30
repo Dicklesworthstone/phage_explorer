@@ -117,6 +117,30 @@ describe('complete native search inputs', () => {
     assert.deepEqual(byLocus.hits.map(hit => hit.feature?.id), [29]);
   });
 
+  it('uses declared catalog topology for real origin-spanning searches and preserves local authority', async () => {
+    const phage = { id: 1, topology: 'circular' };
+    const repository = {
+      getFullGenomeLength: async () => 8,
+      getSequenceWindow: async () => 'AAACCCCT',
+      getGenes: async () => [],
+      getPhageById: async () => phage,
+    } as unknown as PhageRepository;
+    const circular = await loadTerminalSearchSource(repository, 1, signal());
+    assert.equal(circular.topology, 'circular');
+    const result = await runTerminalSearch(request({ ...circular, query: 'TAAA',
+      options: { topology: 'circular', strand: '+' } }), signal());
+    assert.deepEqual(positions(result), [[7, 11, '+']]);
+    assert.deepEqual(result.hits[0].segments, [{ start: 7, end: 8 }, { start: 0, end: 3 }]);
+    phage.topology = 'linear';
+    const linear = await loadTerminalSearchSource(repository, 1, signal());
+    assert.equal(linear.topology, 'linear');
+    assert.deepEqual(positions(await runTerminalSearch(request({ ...linear, query: 'TAAA',
+      options: { topology: 'linear', strand: '+' } }), signal())), []);
+    const local = { ...repository, getPhageById: async () => ({ ...phage, topology: 'circular',
+      localGenome: { topology: 'unknown' } }) } as unknown as PhageRepository;
+    assert.equal((await loadTerminalSearchSource(local, 1, signal())).topology, 'unknown');
+  });
+
   it('rejects missing, oversized and incomplete inputs without reporting successful empty search', async () => {
     let sequenceReads = 0;
     const repository = { getFullGenomeLength: async () => 0,

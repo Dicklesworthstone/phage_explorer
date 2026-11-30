@@ -1,5 +1,5 @@
 import React, { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import type { PhageFull, AcrCandidate, CRISPRAnalysisResult } from '@phage-explorer/core';
+import { resolveGenomeTopology, type PhageFull, type AcrCandidate, type CRISPRAnalysisResult } from '@phage-explorer/core';
 import { usePhageStore } from '@phage-explorer/state';
 import type { PhageRepository } from '../../db';
 import { useOverlay } from './OverlayProvider';
@@ -49,7 +49,7 @@ export function CRISPROverlay({repository,phage}:CRISPROverlayProps):React.React
   const cancelShortlist=()=>{const old=shortlistOwner.current;shortlistOwner.current=null;old?.abort();setShortlistBusy(false);};
   useHotkey(ActionIds.OverlayCRISPR,()=>toggle('crispr'),{modes:['NORMAL']});
   useLayoutEffect(()=>{
-    session.setScope(scope);setTopology(phage?.localGenome?.topology??'unknown');setExportError(null);setPage(0);
+    session.setScope(scope);setTopology(resolveGenomeTopology(phage));setExportError(null);setPage(0);
     cancelShortlist();setShortlist(null);setShortlistError(null);
   },[scope,session,phage]);
   useEffect(()=>{session.activate();return()=>{session.deactivate();shortlistOwner.current?.abort();};},[session]);

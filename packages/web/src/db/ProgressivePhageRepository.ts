@@ -1,5 +1,5 @@
 /** Catalog-first repository for the publisher's per-phage-sqlite-v1 layout. */
-import type { PhageSummary, PhageFull, LatentSpacePoint } from '@phage-explorer/core';
+import { readCatalogGenomeTopology, type PhageSummary, type PhageFull, type LatentSpacePoint } from '@phage-explorer/core';
 import type { PhageRepository } from './types';
 import { createOfflineDatasetAccess, type OfflineDatasetAccess, type OfflineDatasetStore, type OfflineManifestAccess } from './offline-dataset';
 import {
@@ -232,7 +232,9 @@ export class ProgressivePhageRepository implements PhageRepository {
     return this.withGenome(id, null, async repository => {
       const value = await repository.getPhageById(id);
       if (!value) throw new Error(`Genome ${id} is missing from its verified shard.`);
-      return value;
+      // Global annotation metadata stays in catalog.sqlite, not the genome shard.
+      const evidence = await this.getAnnotationMeta('catalog_features:' + id);
+      return { ...value, topology: readCatalogGenomeTopology(value, evidence) };
     });
   }
   async getPhageBySlug(slug: string): Promise<PhageFull | null> {

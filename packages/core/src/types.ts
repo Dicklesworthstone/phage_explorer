@@ -44,6 +44,8 @@ export interface GridRow {
   type?: 'dna' | 'aa';
 }
 
+export type GenomeTopology = 'linear' | 'circular' | 'unknown';
+
 // Phage summary for list display
 export interface PhageSummary {
   /** Session-owned input; reference services must not query this record implicitly. */
@@ -51,7 +53,7 @@ export interface PhageSummary {
     contentId: string;
     sequenceSha256: string;
     format: 'fasta' | 'genbank' | 'catalog-snapshot';
-    topology: 'linear' | 'circular' | 'unknown';
+    topology: GenomeTopology;
   };
   id: number;
   slug: string | null;
@@ -88,6 +90,8 @@ export interface CodonUsageData {
 
 // Full phage data
 export interface PhageFull extends PhageSummary {
+  /** Declared topology of the supplied catalog record; absent legacy metadata is unknown. */
+  topology?: GenomeTopology;
   description: string | null;
   baltimoreGroup: string | null;
   genomeType: string | null;

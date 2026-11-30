@@ -3,6 +3,7 @@
  */
 import * as Comlink from 'comlink';
 import type { PhageRepository } from '@phage-explorer/db-runtime';
+import { resolveGenomeTopology } from '@phage-explorer/core';
 import { isSearchResponse, type SearchFeature, type SearchRequest, type SearchResponse, type SearchWorkerAPI } from '../../web/src/workers/types';
 
 declare const PHAGE_SEARCH_WORKER: string | undefined;
@@ -49,7 +50,7 @@ export async function loadTerminalSearchSource(
     check(operation.signal);
     if (sequence.length !== length) throw new Error('The complete genome could not be read. Retry before searching.');
     if (!phage || phage.id !== phageId) throw new Error('The selected genome is no longer available. Retry before searching.');
-    return { sequence, topology: phage.localGenome?.topology ?? 'unknown', features: genes.map(gene => ({ id: gene.id, start: gene.startPos, end: gene.endPos,
+    return { sequence, topology: resolveGenomeTopology(phage), features: genes.map(gene => ({ id: gene.id, start: gene.startPos, end: gene.endPos,
       strand: gene.strand === '+' || gene.strand === '-' ? gene.strand : 'both',
       name: gene.name && gene.locusTag && gene.name !== gene.locusTag ? `${gene.name} (${gene.locusTag})` : gene.name || gene.locusTag,
       product: gene.product, type: gene.type ?? 'CDS' })) };
