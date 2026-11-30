@@ -583,6 +583,22 @@ export class TerminalResearchSession {
     if (!result) throw new Error('No complete workflow results are available.');
     return workflowAnalysisAt(result.archive, execution);
   };
+  /** Inspect one exact execution without exporting to disk or changing the workflow.
+   * Archive integrity never substitutes for standalone numerical verification.
+   */
+  openAnalysis = async (execution: number): Promise<boolean> => {
+    const operation = this.begin('reading'), signal = operation.controller.signal;
+    try {
+      const json = serializeAnalysisRecord(this.analysis(execution));
+      const record = await cancellable(parseAnalysisRecord(json), signal);
+      check(signal);
+      if (!this.current(operation)) return false;
+      this.publish({ experiment: { record, json, verified: null },
+        notice: 'Opened the analysis from execution ' + execution + ' as a standalone experiment. Verify it before exporting fresh results.' });
+      return true;
+    } catch (cause) { this.failed(operation, cause); return false; }
+    finally { this.finish(operation); }
+  };
   save = async (filePath: string, execution: number | 'plan' | 'tape' | null = null): Promise<boolean> => {
     const operation = this.begin('saving'), signal = operation.controller.signal;
     try {

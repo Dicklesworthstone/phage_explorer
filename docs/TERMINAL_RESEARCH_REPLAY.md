@@ -80,6 +80,14 @@ Choose **Research workflows: create, record and replay** from the command palett
 `phage-explorer-analysis` JSON file. Browser and native exports use this same
 portable record format. No catalog lookup or source reimport is needed.
 
+You can also open a captured result directly from a workflow. Press **V**, select
+an analysis execution, and press **B** in either the result list or its field view.
+The exact selected record opens in the same standalone pane, with no intermediate
+file. Navigation-only entries cannot be opened as analyses. The source archive,
+completed workflow and unfinished draft remain available. This handoff checks
+integrity and starts with standalone numerical verification unset; press **R**
+to verify before exporting fresh JSON, TSV or reconstructed products.
+
 Opening validates the record's integrity and shows its method, captured source
 identities and complete result fields. It does not calculate results or establish
 their numerical correctness. Select a row with the arrow keys and press **Enter**

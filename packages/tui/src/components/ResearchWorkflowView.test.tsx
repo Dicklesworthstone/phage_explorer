@@ -72,6 +72,50 @@ function terminal(session: TerminalResearchSession, genomes: TerminalGenomeSessi
     resize: (rows: number) => { stdout.rows = rows; stdout.emit('resize'); } };
 }
 describe('Ink research workflow workspace', () => {
+  it('opens a selected workflow result directly as standalone evidence from results and field views', async () => {
+    const f = await fixture(), requests: string[] = [];
+    const session = new TerminalResearchSession({ run: (...args) => {
+      requests.push(args[0].type); return runTerminalResearchWorker(...args);
+    } });
+    const genomes = new TerminalGenomeSession(null, f.imported.genomes);
+    assert(await session.load(f.file)); assert(await session.replay());
+    const before = session.getSnapshot(), archive = session.availableResults()!.json;
+    const test = terminal(session, genomes, () => assert.fail('the workspace owns these keys'),
+      () => assert.fail('opening evidence does not install source genomes'));
+    const press = async (key: string, expected: string) => {
+      const start = test.output().length; test.input(key);
+      try { await waitFor(() => test.output().slice(start).includes(expected)); }
+      catch (cause) { throw new Error('Expected selected-result stage: ' + expected + '. Last rendering: ' + test.output().slice(-1800), { cause }); }
+    };
+    try {
+      await waitFor(test.ready); await press('v', 'Ordered results');
+      const beforeRequests = [...requests];
+      await press('\u001b[B', 'Selected 2/2');
+      await press('b', 'Select an analysis execution');
+      assert.equal(session.getSnapshot().experiment, null);
+      assert.deepEqual(requests, beforeRequests);
+      await press('\u001b[A', 'Selected 1/2');
+      await press('b', 'Experiment integrity checked; numerical replay not run');
+      assert.equal(session.getSnapshot().experiment!.record.resultId, session.analysis(1).resultId);
+      assert.equal(session.getSnapshot().experiment!.verified, null);
+      assert.deepEqual(requests, beforeRequests);
+      await press('r', 'Standalone numerical replay verified');
+      const verified = session.getSnapshot().experiment!.verified!;
+      assert.equal(verified.record.resultId, session.analysis(1).resultId);
+      await press('v', 'Ordered results');
+      await press('\r', 'result fields');
+      await press('b', 'Experiment integrity checked; numerical replay not run');
+      assert.equal(session.getSnapshot().experiment!.record.resultId, verified.record.resultId);
+      assert.equal(session.getSnapshot().experiment!.verified, null);
+      assert.deepEqual(requests, [...beforeRequests, 'replay-experiment']);
+      assert.strictEqual(session.getSnapshot().document, before.document);
+      assert.strictEqual(session.getSnapshot().completedRun, before.completedRun);
+      assert.equal(session.availableResults()!.json, archive);
+      assert.equal(genomes.getSnapshot().review, null);
+      assert(!test.output().includes('ATGAAACCCGGGTTTCAT'));
+    } finally { test.ui.unmount(); session.cancel(); await genomes.close(); }
+  });
+
   it('opens and verifies a standalone experiment through keyboard controls and exports original, verified and tabular evidence', async () => {
     const f = await fixture(), requests: string[] = [];
     const session = new TerminalResearchSession({ run: (...args) => {

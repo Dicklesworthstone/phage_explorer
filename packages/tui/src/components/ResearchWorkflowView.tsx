@@ -726,6 +726,10 @@ export function ResearchWorkflowView({ session, genomes, onReturn, onReviewGenom
     if (action === 'v') { setPane('results'); setSelection(0); setLine(0); return; }
     if (action === 'a' && available) { chooseFile('archive'); return; }
     if (action === 'e' && (pane === 'results' || pane === 'fields') && entry?.analysis) { chooseFile('analysis'); return; }
+    if (action === 'b' && (pane === 'results' || pane === 'fields')) {
+      if (!entry?.analysis) { setFormError('Select an analysis execution to open as a standalone experiment.'); return; }
+      perform(() => session.openAnalysis(entry.execution), () => { setPane('experiment'); setSelection(0); setLine(0); }); return;
+    }
     if (action === 'g' && !experimentPane && state.completedRun) { perform(() => session.stageRestore(genomes), onReviewGenomes); return; }
     if ((input === '+' || input === '=') && !experimentPane && !document?.savedResults) { setRepetitions(value => Math.min(10, value + 1)); return; }
     if (input === '-' && !experimentPane && !document?.savedResults) { setRepetitions(value => Math.max(1, value - 1)); return; }
@@ -847,7 +851,7 @@ export function ResearchWorkflowView({ session, genomes, onReturn, onReviewGenom
         <Text>[N] New draft from accepted private genomes · [D] Draft · [T] Export accepted tape</Text>
         <Text dimColor={!document}>[F] Fork inspected recording into a new editable draft</Text>
         <Text>[O] Open · [R] Replay ×{repeats}{document?.savedResults ? ' (saved count)' : ' [+/-]'} · [S] Steps · [V] Results</Text>
-        <Text dimColor={!available}>[A] Export archive{draftPane ? '' : ' · [E] Export selected analysis'}</Text>
+        <Text dimColor={!available}>[A] Export archive{pane === 'results' || pane === 'fields' ? ' · [E] Export selected analysis · [B] Open standalone' : ''}</Text>
         <Text dimColor={!state.completedRun}>[G] Restore genomes/view (review first) · Esc back</Text>
         {experiment && <Text>[U] Standalone experiment</Text>}
       </>}

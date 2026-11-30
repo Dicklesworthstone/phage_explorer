@@ -64,6 +64,61 @@ async function waitFor(predicate: () => boolean) {
 }
 
 describe('interactive terminal research sessions', () => {
+  it('opens the exact archived execution directly without conflating integrity and numerical verification', async () => {
+    const f = await fixture(), requests: string[] = [];
+    const commands = parseCommandTape(f.tape).commands.map(({ actionId, parameters }) => ({ actionId, parameters }));
+    commands[2].parameters = { contentId: f.view.contentId, windowSize: 6, stepSize: 3 };
+    const recorded = await recordResearchPlan(JSON.stringify({
+      format: 'phage-explorer-command-plan', version: 1, name: 'Two distinct captured analyses',
+      context: { bundle: exportLocalGenomeBundle(f.imported.genomes) }, commands,
+    }), { captureResults: true });
+    const archivePath = join(f.directory, 'two-distinct-results.json');
+    await writeFile(archivePath, recorded.allResultsJson!, { flag: 'wx', mode: 0o600 });
+    const session = new TerminalResearchSession({ run: (...args) => {
+      requests.push(args[0].type); return runTerminalResearchWorker(...args);
+    } });
+    try {
+      assert(await session.load(archivePath));
+      assert(await session.createDraft('Keep this unfinished draft', exportLocalGenomeBundle(f.imported.genomes), f.view));
+      const before = session.getSnapshot(), beforeRequests = [...requests], archive = session.availableResults()!;
+      assert.equal(archive.provenance, 'loaded'); assert.equal(before.completedRun, null);
+      const first = session.analysis(1), third = session.analysis(3);
+      assert.notEqual(first.resultId, third.resultId);
+      assert(await session.openAnalysis(1), session.getSnapshot().error ?? '');
+      assert.deepEqual(session.getSnapshot().experiment!.record, first);
+      assert.equal(session.getSnapshot().experiment!.json, serializeAnalysisRecord(first));
+      assert.equal(session.getSnapshot().experiment!.verified, null);
+      assert.deepEqual(requests, beforeRequests, 'opening a captured analysis must not execute a method');
+      const premature = join(f.directory, 'unverified.tsv');
+      assert.equal(await session.saveExperiment(premature, 'tsv'), false); await absent(premature);
+      assert.deepEqual(requests, beforeRequests);
+      assert(await session.replayExperiment(), session.getSnapshot().error ?? '');
+      const accepted = session.getSnapshot().experiment!;
+      assert.equal(accepted.verified!.record.resultId, first.resultId);
+      assert.deepEqual(requests, [...beforeRequests, 'replay-experiment']);
+      for (const execution of [0, 2, 4, 99]) {
+        assert.equal(await session.openAnalysis(execution), false, 'navigation and missing executions cannot select an unrelated result');
+        assert.strictEqual(session.getSnapshot().experiment, accepted);
+      }
+      const cancelled = session.openAnalysis(3);
+      session.cancel();
+      assert.equal(await cancelled, false);
+      assert.strictEqual(session.getSnapshot().experiment, accepted);
+      assert(await session.openAnalysis(3));
+      const selected = session.getSnapshot().experiment!;
+      assert.deepEqual(selected.record, third); assert.equal(selected.verified, null);
+      await new Promise(resolve => setTimeout(resolve, 20));
+      assert.strictEqual(session.getSnapshot().experiment, selected, 'cancelled parsing cannot publish late over a new selection');
+      assert.deepEqual(requests, [...beforeRequests, 'replay-experiment']);
+      assert.strictEqual(session.getSnapshot().document, before.document);
+      assert.strictEqual(session.getSnapshot().draft, before.draft);
+      assert.strictEqual(session.getSnapshot().completedRun, before.completedRun);
+      assert.equal(session.availableResults()!.json, archive.json);
+      assert.equal(session.availableResults()!.provenance, 'loaded');
+      assert.equal(await readFile(archivePath, 'utf8'), recorded.allResultsJson);
+    } finally { session.cancel(); }
+  });
+
   it('opens a standalone digest without executing it, verifies literal circular products and keeps workflow evidence separate', async () => {
     const f = await fixture(), requests: string[] = [];
     const session = new TerminalResearchSession({ run: (...args) => {
@@ -889,6 +944,11 @@ describe('interactive terminal research sessions', () => {
     const session = new TerminalResearchSession();
     assert.equal(await session.load(file), true, session.getSnapshot().error ?? '');
     assert.equal(session.availableResults()?.replayed, false);
+    assert(await session.openAnalysis(1));
+    assert.equal(session.getSnapshot().experiment!.verified, null);
+    assert.equal(await session.replayExperiment(), false);
+    assert.equal(session.getSnapshot().experiment!.verified, null);
+    assert.deepEqual(session.getSnapshot().experiment!.record, forged);
     assert.equal(await session.replay(), false);
     assert.match(session.getSnapshot().error!, /Step 1|different|differs|match/i);
     assert.equal(session.getSnapshot().completedRun, null);
