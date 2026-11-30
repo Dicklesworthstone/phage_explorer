@@ -227,6 +227,10 @@ export interface ProteinCoordinateInput {
   name: string;
   source: ProteinAlignmentInput['source'];
   protein: { id: string; description: string; sequence: string };
+  /** Explicit target in a separately attributed supplied MSA. Its complete
+   * ungapped sequence must equal the coordinate protein, regardless of labels.
+   */
+  alignment?: { input: ProteinAlignmentInput; proteinId: string };
   structure: { format: 'mmcif'; content: string; labelAsymId: string; proteinStart: number;
     model: number; alternateLocation: string | null };
 }
@@ -243,7 +247,8 @@ export function validateProteinCoordinateInput(value: unknown): ProteinCoordinat
   if (!alignmentObject(value) || value.format !== 'phage-explorer-protein-coordinates' || value.version !== 1) {
     throw new Error('Unsupported protein coordinate format/version.');
   }
-  alignmentKeys(value, ['format', 'version', 'name', 'source', 'protein', 'structure'], 'Protein coordinate input');
+  alignmentKeys(value, ['format', 'version', 'name', 'source', 'protein', 'structure',
+    ...('alignment' in value ? ['alignment'] : [])], 'Protein coordinate input');
   const name = alignmentText(value.name, 'Coordinate input name');
   if (!alignmentObject(value.source)) throw new Error('Coordinate source attribution is required.');
   alignmentKeys(value.source, ['kind', 'description', 'reference'], 'Coordinate source');
@@ -260,6 +265,19 @@ export function validateProteinCoordinateInput(value: unknown): ProteinCoordinat
   if (typeof sequence !== 'string' || sequence.length < 1 || sequence.length > PROTEIN_COORDINATE_LIMITS.residues || !AA.test(sequence)) {
     throw new Error('Supply 1–20,000 canonical uppercase amino acids; gaps, stops and unknown residues cannot establish an exact coordinate mapping.');
   }
+  let alignment: ProteinCoordinateInput['alignment'];
+  if ('alignment' in value) {
+    if (!alignmentObject(value.alignment)) throw new Error('Attached alignment requires its input and an explicit target protein ID.');
+    alignmentKeys(value.alignment, ['input', 'proteinId'], 'Attached coordinate alignment');
+    const input = validateProteinAlignmentInput(value.alignment.input);
+    const proteinId = alignmentText(value.alignment.proteinId, 'Alignment target protein ID', false, 120);
+    const target = input.rows.find(row => row.id === proteinId);
+    if (!target) throw new Error('Choose an explicit target protein ID present in the attached alignment.');
+    if (target.alignedSequence.replace(/-/g, '') !== sequence) {
+      throw new Error('The complete ungapped alignment target must exactly match the supplied coordinate protein. Labels, partial matches and unknown residues cannot establish this mapping.');
+    }
+    alignment = { input, proteinId };
+  }
   if (!alignmentObject(value.structure)) throw new Error('A local mmCIF structure and explicit chain mapping are required.');
   alignmentKeys(value.structure, ['format', 'content', 'labelAsymId', 'proteinStart', 'model', 'alternateLocation'], 'Coordinate structure');
   const structure = value.structure;
@@ -275,14 +293,15 @@ export function validateProteinCoordinateInput(value: unknown): ProteinCoordinat
   if (alternateLocation !== null && (/\s/.test(alternateLocation) || ['.', '?'].includes(alternateLocation))) throw new Error('An alternate location must be an explicit ID, or null for unambiguous atoms only.');
   const input: ProteinCoordinateInput = { format: 'phage-explorer-protein-coordinates', version: 1, name, source,
     protein: { id, description, sequence }, structure: { format: 'mmcif', content: structure.content, labelAsymId,
-      proteinStart: structure.proteinStart, model: structure.model, alternateLocation } };
+      proteinStart: structure.proteinStart, model: structure.model, alternateLocation }, ...(alignment ? { alignment } : {}) };
   if (new TextEncoder().encode(JSON.stringify(input)).length > PROTEIN_COORDINATE_LIMITS.bytes) throw new Error('Protein coordinate input, including sequence and escaped mmCIF text, exceeds 4 MiB.');
   return input;
 }
 
 export function prepareProteinCoordinateInput(content: string, fasta: string, name: string,
   mapping: { labelAsymId: string; proteinStart: number; model?: number; alternateLocation?: string | null },
-  source: ProteinCoordinateInput['source'] = { kind: 'local', description: name, reference: null }): ProteinCoordinateInput {
+  source: ProteinCoordinateInput['source'] = { kind: 'local', description: name, reference: null },
+  alignment?: ProteinCoordinateInput['alignment']): ProteinCoordinateInput {
   if (typeof fasta !== 'string' || fasta.length > PROTEIN_COORDINATE_LIMITS.proteinBytes ||
       new TextEncoder().encode(fasta).length > PROTEIN_COORDINATE_LIMITS.proteinBytes) throw new Error('Protein FASTA exceeds 128 KiB.');
   if (!alignmentObject(mapping) || Object.keys(mapping).some(key => !['labelAsymId', 'proteinStart', 'model', 'alternateLocation'].includes(key))) throw new Error('Unsupported protein coordinate mapping.');
@@ -301,7 +320,7 @@ export function prepareProteinCoordinateInput(content: string, fasta: string, na
   }
   return validateProteinCoordinateInput({ format: 'phage-explorer-protein-coordinates', version: 1, name, source, protein,
     structure: { format: 'mmcif', content, labelAsymId: mapping.labelAsymId, proteinStart: mapping.proteinStart,
-      model: mapping.model ?? 1, alternateLocation: mapping.alternateLocation ?? null } });
+      model: mapping.model ?? 1, alternateLocation: mapping.alternateLocation ?? null }, ...(alignment ? { alignment } : {}) });
 }
 
 interface CoordinateCifToken { text: string; bare: boolean }

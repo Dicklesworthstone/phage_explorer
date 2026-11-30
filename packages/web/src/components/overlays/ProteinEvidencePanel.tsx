@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import { serializeAnalysisRecord } from '../../../../core/src/analysis-result';
-import { prepareProteinCoordinateInput, type ProteinCoordinateInput, type ProteinReferenceBundle, type ProteinReferenceInputs, type ProteinAlignmentInput } from '../../../../core/src/protein-reference';
+import { prepareProteinCoordinateInput, parseProteinAlignmentFasta, type ProteinCoordinateInput, type ProteinReferenceBundle, type ProteinReferenceInputs, type ProteinAlignmentInput } from '../../../../core/src/protein-reference';
 import type { PhageFull } from '../../../../core/src/types';
 import { exportProteinStructureTsv, exportProteinAlignmentTsv, type ProteinStructureOptions,
   type ProteinAlignmentExperiment, exportProteinCoordinateTsv, type ProteinCoordinateExperiment } from '../../../../core/src/analysis/tail-fiber-structure';
@@ -267,6 +267,10 @@ export function ProteinCoordinateResults({ experiment, verified }: {
       {' '}{input.source.kind === 'demo' ? 'User-declared teaching coordinates.' : 'User-supplied local coordinates.'}
       {' '}No current genome, accession or genomic CDS mapping is implied.</p>
     <p>Declared source: {input.source.description}. Reference: {input.source.reference ?? 'No citation supplied'}.</p>
+    {input.alignment && result.alignment && <p>Attached alignment: {input.alignment.input.name}; explicitly matched target {result.alignment.proteinId}.
+      {' '}{result.alignment.rows} rows / {result.alignment.columns} columns. Source: {input.alignment.input.source.description};
+      {' '}reference: {input.alignment.input.source.reference ?? 'No citation supplied'}.
+      {input.alignment.input.source.kind === 'demo' && ' User-declared teaching alignment.'}</p>}
     <p>Label chain {result.structure.labelAsymId}; author chain {result.structure.authAsymId}; model {result.structure.model};
       {' '}alternate location {result.structure.alternateLocation ?? 'unambiguous atoms only'}.
       {' '}Polymer label position 1 maps to protein position {result.structure.proteinStart}.</p>
@@ -275,6 +279,14 @@ export function ProteinCoordinateResults({ experiment, verified }: {
       <OverlayStatCard label="Residues without coordinates" value={result.coverage.unmappedResidues} />
       <OverlayStatCard label="Within-chain contact pairs" value={result.coverage.intrachainContacts} />
     </OverlayStatGrid>
+    {result.alignment && <OverlayStatGrid columns={3}>
+      <OverlayStatCard label="Residues with alignment entropy" value={result.coverage.entropyResidues + ' / ' + result.protein.length} />
+      <OverlayStatCard label="Insufficient alignment observations" value={result.coverage.insufficientAlignmentResidues!} />
+      <OverlayStatCard label="Coordinates and entropy available" value={result.coverage.coordinateAndEntropyResidues!} />
+    </OverlayStatGrid>}
+    {result.alignment && <p>The full ungapped alignment target exactly matches this protein. Canonical amino acids contribute observations;
+      gaps and X/B/Z/J are counted separately. Fewer than two observations means unavailable entropy; zero means identical observed residues.
+      Diversity and C-alpha geometry are separate descriptive measurements and do not establish a functional site or mutation effect.</p>}
     <p>Cutoff {options.contactCutoffAngstrom} Å; minimum polymer separation {options.minSequenceSeparation} residues.
       {' '}{result.structure.omittedAlternateAtoms} alternate atoms omitted; {result.structure.zeroOccupancyAtoms} zero-occupancy atoms omitted.
       {' '}Other chains and models are not compared. Missing coordinates stay unavailable; zero neighbors means no eligible pair met the cutoff.</p>
@@ -292,13 +304,19 @@ export function ProteinCoordinateResults({ experiment, verified }: {
     <p>Showing positions {first}–{Math.min(first + 24, result.protein.length)}. Residue TSV contains the complete supplied protein.
       {' '}Protein and polymer positions are one-based; author numbering and insertion codes remain labels.</p>
     <div style={{ overflowX: 'auto' }}><table>
-      <caption>Explicitly mapped local C-alpha coordinates</caption>
-      <thead><tr><th>Protein position</th><th>AA</th><th>Label / author residue</th><th>Coordinate (Å)</th><th>Neighbors</th><th>Compared residues</th><th>Nearest compared CA (Å)</th></tr></thead>
+      <caption>Explicitly mapped local C-alpha coordinates{result.alignment ? ' and supplied alignment evidence' : ''}</caption>
+      <thead><tr><th>Protein position</th><th>AA</th><th>Label / author residue</th><th>Coordinate (Å)</th><th>Neighbors</th><th>Compared residues</th><th>Nearest compared CA (Å)</th>
+        {result.alignment && <><th>Alignment column</th><th>Observed / rows</th><th>Gaps / unknowns</th><th>AA counts</th><th>Entropy (bits)</th></>}</tr></thead>
       <tbody>{rows.map(row => <tr key={row.position}>
         <td>{row.position}</td><td>{row.aminoAcid}</td>
         <td>{row.coordinate ? row.coordinate.labelSeqId + ' / ' + row.coordinate.authSeqId + row.coordinate.insertionCode : 'unavailable'}</td>
         <td>{row.coordinate ? [row.coordinate.x, row.coordinate.y, row.coordinate.z].join(', ') : 'unavailable'}</td>
         <td>{shown(row.intrachainNeighbors)}</td><td>{shown(row.comparedResidues)}</td><td>{shown(row.nearestNonlocalDistanceAngstrom, 3)}</td>
+        {result.alignment && <><td>{row.alignment?.column ?? 'unavailable'}</td>
+          <td>{row.alignment ? row.alignment.observed + ' / ' + row.alignment.total : 'unavailable'}</td>
+          <td>{row.alignment ? row.alignment.gaps + ' / ' + row.alignment.unknown : 'unavailable'}</td>
+          <td>{row.alignment?.counts ? Object.entries(row.alignment.counts).map(([aa, count]) => aa + ':' + count).join(', ') : 'unavailable'}</td>
+          <td>{shown(row.alignment?.entropyBits ?? null, 4)}</td></>}
       </tr>)}</tbody>
     </table></div>
     <details><summary>Within-chain contact pairs ({result.contacts.length})</summary>
@@ -328,6 +346,9 @@ function ProteinCoordinateWorkbench({ context }: { context: object }): React.Rea
   const busy = !!state?.busy || storageBusy;
   const [loaded, setLoaded] = useState<{ context: object; input: ProteinCoordinateInput } | null>(null);
   const [cif, setCif] = useState<File | null>(null), [protein, setProtein] = useState<File | null>(null);
+  const [alignment, setAlignment] = useState<File | null>(null), [alignmentTarget, setAlignmentTarget] = useState('');
+  const [alignmentDescription, setAlignmentDescription] = useState(''), [alignmentCitation, setAlignmentCitation] = useState('');
+  const [alignmentDemo, setAlignmentDemo] = useState(false);
   const [chain, setChain] = useState(''), [proteinStart, setProteinStart] = useState('1'), [model, setModel] = useState('1'), [alternate, setAlternate] = useState('');
   const [description, setDescription] = useState(''), [citation, setCitation] = useState(''), [demo, setDemo] = useState(false);
   const [cutoff, setCutoff] = useState('8'), [separation, setSeparation] = useState('3');
@@ -346,13 +367,17 @@ function ProteinCoordinateWorkbench({ context }: { context: object }): React.Rea
   const invalidate = (input: boolean) => { session.cancel(); setRevision(value => value + 1); setError(null); if (input) setLoaded(null); };
   const review = () => {
     if (!cif || !protein) return;
-    const coordinates = cif, sequence = protein;
+    const coordinates = cif, sequence = protein, msa = alignment, target = alignmentTarget.trim();
     const mapping = { labelAsymId: chain.trim(), proteinStart: Number(proteinStart), model: Number(model), alternateLocation: alternate.trim() || null };
     const source: ProteinCoordinateInput['source'] = { kind: demo ? 'demo' : 'local', description: description.trim() || coordinates.name, reference: citation.trim() || null };
+    const msaSource: ProteinAlignmentInput['source'] = { kind: alignmentDemo ? 'demo' : 'local',
+      description: alignmentDescription.trim() || msa?.name || '', reference: alignmentCitation.trim() || null };
     setLoaded(null); setError(null);
     void session.run(scope, async () => {
-      const [content, fasta] = await Promise.all([readProteinEvidenceFile(coordinates, 'coordinates'), readProteinEvidenceFile(sequence, 'protein')]);
-      return { kind: 'inspect-coordinates', input: prepareProteinCoordinateInput(content, fasta, coordinates.name, mapping, source) };
+      const [content, fasta, alignedFasta] = await Promise.all([readProteinEvidenceFile(coordinates, 'coordinates'),
+        readProteinEvidenceFile(sequence, 'protein'), msa ? readProteinEvidenceFile(msa, 'alignment') : Promise.resolve(null)]);
+      const attached = msa && alignedFasta !== null ? { proteinId: target, input: parseProteinAlignmentFasta(alignedFasta, msa.name, msaSource) } : undefined;
+      return { kind: 'inspect-coordinates', input: prepareProteinCoordinateInput(content, fasta, coordinates.name, mapping, source, attached) };
     }, { kind: 'reference-file', name: coordinates.name });
   };
   const read = (file: File, replay: boolean) => {
@@ -376,7 +401,8 @@ function ProteinCoordinateWorkbench({ context }: { context: object }): React.Rea
   return <section aria-label="Local mmCIF coordinate workbench">
     <h4>Analyze your own mmCIF protein coordinates</h4>
     <p>Supply one protein FASTA and a local mmCIF file. Choose the exact label chain, model and polymer offset before calculating geometry.
-      {' '}No receptor, embedding, publication or homolog alignment is required. Files stay in this browser.</p>
+      {' '}No receptor, embedding, publication or homolog alignment is required.
+      {' '}Optionally attach an already aligned protein FASTA to inspect observed diversity at the same protein positions. Files stay in this browser.</p>
     <fieldset disabled={busy}>
       <legend>Local files and explicit sequence mapping</legend>
       <label>Local mmCIF file <input aria-label="Local mmCIF file" type="file" accept=".cif,.mmcif,text/plain"
@@ -396,7 +422,21 @@ function ProteinCoordinateWorkbench({ context }: { context: object }): React.Rea
       <label>Coordinate source citation <input aria-label="Coordinate source citation" value={citation} maxLength={512}
         onChange={event => { invalidate(true); setCitation(event.target.value); }} /></label>
       <label><input type="checkbox" checked={demo} onChange={event => { invalidate(true); setDemo(event.target.checked); }} /> Synthetic teaching coordinates</label>
-      <button type="button" disabled={!cif || !protein || !chain.trim() || !proteinStart.trim() || !model.trim()} onClick={review}>Review local mmCIF mapping</button>
+      <fieldset><legend>Optional aligned protein evidence</legend>
+        <label>Coordinate alignment FASTA <input aria-label="Coordinate alignment FASTA" type="file" accept=".fa,.faa,.fasta,.fas,.afa,.txt,text/plain"
+          onChange={event => { invalidate(true); setAlignment(event.currentTarget.files?.[0] ?? null); event.currentTarget.value = ''; }} /></label>
+        {alignment && <p>Selected alignment: {alignment.name} <button type="button" onClick={() => { invalidate(true); setAlignment(null); }}>Remove attached alignment</button></p>}
+        <label>Coordinate alignment target ID <input aria-label="Coordinate alignment target ID" value={alignmentTarget} maxLength={120}
+          onChange={event => { invalidate(true); setAlignmentTarget(event.target.value); }} /></label>
+        <label>Coordinate alignment source description <input aria-label="Coordinate alignment source description" value={alignmentDescription} maxLength={512}
+          placeholder="Defaults to the alignment filename" onChange={event => { invalidate(true); setAlignmentDescription(event.target.value); }} /></label>
+        <label>Coordinate alignment source citation <input aria-label="Coordinate alignment source citation" value={alignmentCitation} maxLength={512}
+          onChange={event => { invalidate(true); setAlignmentCitation(event.target.value); }} /></label>
+        <label><input type="checkbox" checked={alignmentDemo} onChange={event => { invalidate(true); setAlignmentDemo(event.target.checked); }} /> Synthetic teaching coordinate alignment</label>
+        <p>Choose an explicit FASTA record ID whose complete ungapped sequence exactly matches the coordinate protein.
+          Partial matches, unknown target residues and matching labels alone cannot establish a mapping. The alignment keeps its own attribution.</p>
+      </fieldset>
+      <button type="button" disabled={!cif || !protein || !chain.trim() || !proteinStart.trim() || !model.trim() || !!alignment && !alignmentTarget.trim()} onClick={review}>Review local mmCIF mapping</button>
       <p>Use label_asym_id, not the author chain name. The offset maps label_seq_id 1 to the supplied protein position, including unmodeled residues.
         {' '}Only canonical amino acids are supported. Explicit alternate selection includes that conformer and atoms without alternatives.</p>
       <label>Load prepared coordinate input JSON <input aria-label="Load prepared coordinate input JSON" type="file" accept=".json,application/json"
@@ -404,9 +444,12 @@ function ProteinCoordinateWorkbench({ context }: { context: object }): React.Rea
       <label>Replay local coordinate experiment JSON <input aria-label="Replay local coordinate experiment JSON" type="file" accept=".json,application/json"
         onChange={event => { const file = event.currentTarget.files?.[0]; event.currentTarget.value = ''; if (file) read(file, true); }} /></label>
     </fieldset>
-    <p>Limits: 4 MiB coordinate input, 128 KiB protein FASTA, 20,000 protein residues and 4,096 selected C-alpha atoms. Downloads retain private inputs.</p>
+    <p>Limits: 4 MiB combined coordinate input, 128 KiB protein FASTA, 20,000 protein residues and 4,096 selected C-alpha atoms.
+      An optional MSA is limited to 2 MiB, 256 rows and 1,000,000 cells. Downloads retain both private inputs.</p>
     {current && <p role="status">Validated local mapping: {current.protein.id}, label chain {current.structure.labelAsymId}, model {current.structure.model};
-      {' '}label position 1 → protein position {current.structure.proteinStart}. This standalone input is independent of the current genome.</p>}
+      {' '}label position 1 → protein position {current.structure.proteinStart}.
+      {current.alignment && <> Attached alignment {current.alignment.input.name}, exact target {current.alignment.proteinId}.</>}
+      {' '}This standalone input is independent of the current genome.</p>}
     <fieldset disabled={!current || busy}>
       <legend>Local coordinate geometry settings</legend>
       <label>Local CA distance cutoff (Å) <input aria-label="Local CA distance cutoff" type="number" min=".001" max="30" step=".5" value={cutoff}

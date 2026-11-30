@@ -6,6 +6,22 @@ All notable changes to [Phage Explorer](https://github.com/Dicklesworthstone/pha
 
 ## Unreleased
 
+### Combined local protein alignment and coordinate evidence
+
+- Attach an already aligned protein FASTA to ordinary mmCIF coordinates, with
+  separate source attribution and an explicit target whose complete ungapped
+  sequence matches the supplied protein. Browser controls and native
+  `protein-structure prepare --alignment --alignment-target` use the same input.
+- Map observed amino-acid counts, gaps, unknowns and Shannon entropy to the
+  coordinate protein without losing missing positions, author numbering or
+  insertion codes. Report alignment coverage and its intersection with observed
+  coordinates; insufficient observations remain distinct from zero diversity.
+- Complete JSON, residue TSV, fresh replay, local snapshots and collection
+  backups retain both inputs. Coordinate-only method version 1 is unchanged;
+  combined evidence uses version 2. Geometry and diversity do not infer binding,
+  evolutionary constraint or mutation effects.
+  [Workflow and commands](README.md#analyze-local-protein-coordinates).
+
 ### Standalone reopening and local saving of CDS/protein exports
 
 - Reopen an exported annotated-CDS experiment directly from its embedded genome

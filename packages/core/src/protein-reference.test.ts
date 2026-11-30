@@ -138,6 +138,29 @@ describe('standalone mmCIF input and exact polymer mapping', () => {
     expect(parsed.input.protein).toEqual({ id: 'target', description: 'private sequence', sequence: 'MKACDEFGH' });
   });
 
+  test('attaches only an explicitly selected complete exact alignment target, preserving separate attribution', () => {
+    const alignment = parseProteinAlignmentFasta('>other\nAMKACDKEFGHT\n>chosen own label\n-MKACD-EFGH-\n', 'local-alignment.faa',
+      { kind: 'local', description: 'Separately supplied aligned proteins', reference: 'Notebook MSA' });
+    const value = { ...input(), alignment: { input: alignment, proteinId: 'chosen' } };
+    const parsed = parseProteinCoordinates(value);
+    expect(parsed.input.alignment).toEqual(value.alignment);
+    expect(parsed.input.alignment!.input.source.reference).toBe('Notebook MSA');
+    expect(parsed.input.source.reference).toBeNull();
+    expect(parsed.chain.coordinates).toEqual(parseProteinCoordinates(input()).chain.coordinates);
+    alignment.rows[1].alignedSequence = '-MKACD-EFGA-';
+    expect(parsed.input.alignment!.input.rows[1].alignedSequence).toBe('-MKACD-EFGH-');
+    expect(() => validateProteinCoordinateInput(value)).toThrow(/complete ungapped alignment target/);
+    for (const proteinId of ['', 'target', 'missing']) {
+      expect(() => validateProteinCoordinateInput({ ...input(), alignment: { input: parsed.input.alignment!.input, proteinId } })).toThrow();
+    }
+    for (const sequence of ['-MKACD-EFG--', '-MKACD-EFGX-', '-MKACD-EFGHA']) {
+      const changed = structuredClone(parsed.input);
+      changed.alignment!.input.rows[1].alignedSequence = sequence;
+      expect(() => validateProteinCoordinateInput(changed)).toThrow(/complete ungapped alignment target/);
+    }
+    expect(() => validateProteinCoordinateInput({ ...input(), alignment: null })).toThrow(/explicit target/);
+  });
+
   test('accepts quoted/wrapped rows, reordered case-insensitive columns, comments and unrelated semicolon text', () => {
     const order = [14, 10, 11, 12, 5, 0, 1, 2, 3, 4, 6, 7, 8, 9, 13];
     const content = 'data_private\n_struct.title\n;A local coordinate file\nwith a multiline title\n;\nloop_\n_note.id\n_note.text\n1 "loop_"\n# comment\nloop_\n' +

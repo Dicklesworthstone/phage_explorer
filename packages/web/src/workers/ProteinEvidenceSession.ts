@@ -9,7 +9,7 @@ import {
   createProteinAlignmentExperiment, replayProteinAlignmentExperiment, resolveProteinAlignmentOptions,
   PROTEIN_ALIGNMENT_METHOD, type ProteinAlignmentOptions, type ProteinAlignmentExperiment,
   createProteinCoordinateExperiment, replayProteinCoordinateExperiment, resolveProteinCoordinateOptions,
-  PROTEIN_COORDINATE_METHOD, type ProteinCoordinateExperiment,
+  PROTEIN_COORDINATE_METHOD, proteinCoordinateMethod, type ProteinCoordinateExperiment,
 } from '../../../core/src/analysis/tail-fiber-structure';
 
 export type ProteinEvidenceExperiment = Awaited<ReturnType<typeof createProteinStructureExperiment>>;
@@ -69,16 +69,16 @@ export async function executeProteinEvidenceRequest(request: ProteinEvidenceRequ
     return { kind: 'experiment', experiment: await replayProteinStructureExperiment(request.content.replace(/^\uFEFF/, '')), verified: true };
   }
   if (request.kind === 'inspect-coordinates') {
-    progress('Validating supplied mmCIF chain/model and exact polymer-to-protein mapping');
+    progress('Validating supplied mmCIF chain/model, exact protein mapping and any attached alignment target');
     return { kind: 'coordinates', input: parseProteinCoordinates(request.input).input };
   }
   if (request.kind === 'analyze-coordinates') {
-    progress('Computing supplied within-chain C-alpha geometry from the explicit mapping');
+    progress('Computing supplied within-chain C-alpha geometry and any exactly matched alignment diversity');
     return { kind: 'coordinate-experiment', experiment: await createProteinCoordinateExperiment(request.input, request.options), verified: false };
   }
   if (request.kind === 'replay-coordinates') {
     checkContent(request.content, PROTEIN_EXPERIMENT_FILE_LIMIT);
-    progress('Recomputing saved local mmCIF geometry from its exact source text and mapping');
+    progress('Recomputing saved local mmCIF geometry and any attached alignment from exact source inputs');
     return { kind: 'coordinate-experiment', experiment: await replayProteinCoordinateExperiment(request.content.replace(/^\uFEFF/, '')), verified: true };
   }
   if (request.kind === 'inspect-alignment') {
@@ -222,18 +222,26 @@ export class ProteinEvidenceSession {
                 finish(undefined, new Error('Unexpected local mmCIF worker response.')); return;
               }
               validating = true;
-              void parseAnalysisRecord(JSON.stringify(message.experiment.record), { methodId: PROTEIN_COORDINATE_METHOD.id, methodVersion: PROTEIN_COORDINATE_METHOD.version })
+              void parseAnalysisRecord(JSON.stringify(message.experiment.record), { methodId: PROTEIN_COORDINATE_METHOD.id })
                 .then(record => {
                   if (done || !current()) return;
                   const experiment = message.experiment, { input, result } = experiment;
                   validateProteinCoordinateInput(input);
-                  if (!same(record.method, PROTEIN_COORDINATE_METHOD) || record.seed !== null || record.inputs.length !== 1 ||
+                  const demo = input.source.kind === 'demo' || input.alignment?.input.source.kind === 'demo';
+                  const alignmentMatches = input.alignment
+                    ? result.alignment?.proteinId === input.alignment.proteinId && result.alignment.rows === input.alignment.input.rows.length
+                      && result.alignment.columns === input.alignment.input.rows[0].alignedSequence.length
+                      && record.fields.alignment?.kind === (demo ? 'demo' : 'sequence-score')
+                      && same(record.fields.alignment.value, result.alignment)
+                    : result.alignment === undefined && record.fields.alignment?.kind === 'unavailable';
+                  if (!same(record.method, proteinCoordinateMethod(input)) || record.seed !== null || record.inputs.length !== 1 ||
                       record.inputs[0].id !== 'coordinates' || record.inputs[0].accession !== null || record.inputs[0].source !== input.source.kind ||
                       result.protein.id !== input.protein.id || result.protein.length !== input.protein.sequence.length ||
                       result.structure.labelAsymId !== input.structure.labelAsymId || result.structure.proteinStart !== input.structure.proteinStart ||
                       result.structure.model !== input.structure.model || result.structure.alternateLocation !== input.structure.alternateLocation ||
                       !same(record.inputs[0].data, input) || !same(record.parameters, experiment.options) ||
-                      !same(record.fields.geometry?.value, result) || record.fields.alignment?.kind !== 'unavailable' ||
+                      record.fields.geometry?.kind !== (demo ? 'demo' : 'sequence-score') ||
+                      !same(record.fields.geometry.value, result) || !alignmentMatches ||
                       (expectedCoordinates !== null && (!same(expectedCoordinates, input) || !same(expectedCoordinateOptions, experiment.options))) ||
                       (saved !== null && saved.resultId !== record.resultId)) {
                     throw new Error('Local mmCIF reply differs from its submitted source, mapping, settings or saved identity.');
@@ -302,7 +310,9 @@ export class ProteinEvidenceSession {
         phase: 'Local mmCIF mapping validated. Inspect the chain, model and polymer offset, then analyze.' });
       else if (response.kind === 'coordinate-experiment') this.publish({ ...emptyEvidence, coordinates: response.experiment.input, coordinateAccepted: response.experiment,
         origin: capturedOrigin, verified: response.verified,
-        phase: response.verified ? 'Replay verified: fresh local mmCIF geometry agrees with the complete saved result.' : 'Local mmCIF geometry complete. Missing coordinates remain unavailable.' });
+        phase: response.verified ? 'Replay verified: fresh local mmCIF geometry and any attached alignment agree with the complete saved result.'
+          : response.experiment.input.alignment ? 'Local geometry and observed alignment diversity complete. Both inputs are retained.'
+            : 'Local mmCIF geometry complete. Missing coordinates remain unavailable.' });
       else if (response.kind === 'alignment-experiment') this.publish({ ...emptyEvidence, alignment: response.experiment.input, alignmentAccepted: response.experiment,
         origin: capturedOrigin, verified: response.verified,
         phase: response.verified ? 'Replay verified: fresh diversity and the saved complete result identity agree.' : 'Alignment analysis complete. Inspect observed counts and missing coverage.' });

@@ -566,6 +566,43 @@ async function savedCollection(rows: Array<{ kind: ResearchSnapshotKind; name: s
 }
 
 describe('portable saved research collections', () => {
+  it('transfers and reopens combined protein alignment and coordinate evidence with both private sources', async () => {
+    const cif = 'data_combined\nloop_\n' + ['group_PDB', 'type_symbol', 'label_atom_id', 'label_alt_id', 'label_comp_id', 'label_asym_id',
+      'label_seq_id', 'auth_asym_id', 'auth_seq_id', 'pdbx_PDB_ins_code', 'Cartn_x', 'Cartn_y', 'Cartn_z', 'occupancy', 'pdbx_PDB_model_num']
+      .map(name => '_atom_site.' + name).join('\n') + '\nATOM C CA . ALA A 1 Z -2 ? 0 0 0 1 1\n#\n';
+    const alignment = { proteinId: 'msa-target', input: parseProteinAlignmentFasta('>msa-target\nA-C\n>second\nCGX\n', 'independent.faa',
+      { kind: 'local', description: 'Private aligned sequences', reference: 'MSA notebook' }) };
+    const coordinates = prepareProteinCoordinateInput(cif, '>protein\nAC', 'private.cif', { labelAsymId: 'A', proteinStart: 1 },
+      { kind: 'local', description: 'Private partial coordinates', reference: 'Coordinate notebook' }, alignment);
+    const result = await executeProteinEvidenceRequest({ kind: 'analyze-coordinates', input: coordinates, options: {} });
+    assert(result.kind === 'coordinate-experiment');
+    const content = serializeAnalysisRecord(result.experiment.record);
+    const collection = await savedCollection([{ kind: 'protein-coordinates', name: 'Both sources', content }]);
+    await fixture(async ({ store }) => {
+      await store.importCollection(await store.previewCollection(collection));
+      const reopened = new ResearchStorage('isolated-test');
+      const [entry] = await reopened.list('protein-coordinates');
+      const saved = await reopened.read(entry.id, 'protein-coordinates');
+      assert.equal(saved.content, content);
+      const scope = {}, session = new ProteinEvidenceSession(() => new Worker(new URL('../workers/protein-evidence.worker.ts', import.meta.url), { type: 'module' }));
+      session.activate(); session.setScope(scope);
+      try {
+        await replaySavedResearch(new AbortController().signal, {
+          run: () => session.run(scope, { kind: 'replay-coordinates', content: saved.content }, { kind: 'saved-experiment', name: saved.name }),
+          cancel: session.cancel, error: () => session.getSnapshot().error,
+        });
+        const accepted = session.getSnapshot().coordinateAccepted!;
+        assert.equal(session.getSnapshot().verified, true);
+        assert.equal(accepted.record.method.version, '2');
+        assert.equal(serializeAnalysisRecord(accepted.record), content);
+        assert.deepEqual(accepted.input.alignment, alignment);
+        assert.deepEqual(accepted.result.residues.map(row => row.alignment!.entropyBits), [1, null]);
+        assert.equal(accepted.result.residues[0].coordinate!.authSeqId, -2);
+        assert.equal(accepted.result.residues[1].coordinate, null);
+      } finally { session.deactivate(); }
+    });
+  }, 20000);
+
   it('reopens reverse genomic and coding-transcript RNA intervals from a mixed collection without replacing their source or settings', async () => {
     const requests: RNAStructureRequest[] = [
       { sequence: 'GGGTTTCCC', source: { name: 'Reverse genomic stem', accession: 'PRIVATE_RNA', source: 'local',

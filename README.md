@@ -1363,11 +1363,23 @@ coordinates keep their original positions; author residue numbers and insertion
 codes remain labels. Every protein position appears in the complete residue
 export, so unavailable geometry stays distinguishable from zero neighbors.
 
+Optionally attach an already aligned protein FASTA and select its target record
+ID. The complete ungapped target must exactly match the supplied coordinate
+protein. The alignment retains its own source attribution and citation. The
+result maps observed amino-acid counts, gaps, unknown residues and Shannon entropy
+in bits onto the same protein positions, including positions without coordinates.
+Fewer than two observed residues yields unavailable entropy; zero entropy means
+the observed residues agree. Coverage reports the positions with both entropy
+and coordinates. This correspondence does not establish biological homology,
+functional sites, mutation effects or a genomic CDS identity.
+
 The same workflow is available from the executable:
 
 ```bash
 phage-explorer protein-structure prepare local.cif \
   --sequence protein.faa --chain A --protein-start 1 \
+  --alignment homologs.aligned.faa --alignment-target target_record \
+  --alignment-source "My supplied protein alignment" \
   --source "My supplied structure and sequence" --output local-input.json
 phage-explorer protein-structure analyze local-input.json \
   --cutoff 8 --separation 3 --output local-geometry.json
@@ -1375,10 +1387,16 @@ phage-explorer protein-structure replay local-geometry.json \
   --format contacts --output local-contacts.tsv
 ```
 
+Omit the alignment flags for coordinate-only analysis. Use `--alignment-citation`
+to retain an independent alignment reference, or `--alignment-demo` for synthetic
+teaching rows. The browser offers the same controls.
+
 Prepared input JSON and complete experiments move between browser and native
-workflows. Replay recomputes the geometry from the saved coordinates, sequence,
-mapping and settings; generic `workflow replay-experiment` also accepts these
-experiments. The coordinate method describes one selected chain/model and
+workflows. Replay recomputes geometry and any attached alignment diversity from
+the saved source inputs, mapping and settings; generic `workflow replay-experiment`
+also accepts these experiments. Local snapshots and portable collection backups
+retain both inputs. Coordinate-only experiments retain their version-1 identity;
+combined evidence uses method version 2. The coordinate method describes one selected chain/model and
 does not infer binding affinity, docking energy or host range. See the
 [coordinate workflow and supported input profile](data/protein-references/README.md#analyze-your-own-mmcif-coordinates).
 

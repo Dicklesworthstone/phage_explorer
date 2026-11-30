@@ -516,4 +516,49 @@ ATOM C CA . GLY A 6 Z 10 B 0 0 12 1 1
       assert.equal(session.getSnapshot().accepted, null);
     } finally { session.deactivate(); }
   }, 20000);
+
+  it('keeps accepted combined evidence through failed replacement and verifies replay in real workers', async () => {
+    const scope = {}, session = new ProteinEvidenceSession(() => new Worker(new URL('./protein-evidence.worker.ts', import.meta.url), { type: 'module' }));
+    session.activate(); session.setScope(scope);
+    const combined = { ...input(), alignment: { proteinId: 'msa-target', input: parseProteinAlignmentFasta(
+      '>msa-target\n-MKACD-EFGH\n>second\n-MK-CN-EFGH\n>third\nAMKXCXKEFGH\n', 'private-alignment.faa',
+      { kind: 'local', description: 'Private MSA source', reference: 'Alignment notebook' }) } };
+    try {
+      assert.equal(await session.run(scope, { kind: 'analyze-coordinates', input: combined,
+        options: { contactCutoffAngstrom: 5, minSequenceSeparation: 1 } }, origin), true, session.getSnapshot().error ?? '');
+      const first = session.getSnapshot().coordinateAccepted!;
+      assert.equal(first.record.method.version, '2');
+      assert.equal(first.result.residues[2].alignment!.entropyBits, null);
+      assert.equal(first.result.residues[4].alignment!.entropyBits, 1);
+      assert.equal(first.result.residues[3].coordinate, null);
+      assert.equal(first.result.residues[7].coordinate!.insertionCode, 'B');
+      const invalid = structuredClone(combined); invalid.alignment.proteinId = 'absent';
+      assert.equal(await session.run(scope, { kind: 'inspect-coordinates', input: invalid }, origin), false);
+      assert.equal(session.getSnapshot().coordinateAccepted, first);
+      const saved = serializeAnalysisRecord(first.record);
+      await replaySavedResearch(new AbortController().signal, {
+        run: () => session.run(scope, { kind: 'replay-coordinates', content: saved }, { kind: 'saved-experiment', name: 'Combined evidence' }),
+        cancel: session.cancel, error: () => session.getSnapshot().error,
+      });
+      assert.equal(session.getSnapshot().verified, true);
+      assert.equal(serializeAnalysisRecord(session.getSnapshot().coordinateAccepted!.record), saved);
+      assert.deepEqual(session.getSnapshot().coordinates!.alignment, combined.alignment);
+    } finally { session.deactivate(); }
+  }, 20000);
+
+  it('rejects valid coordinate evidence produced from a different attached alignment', async () => {
+    const { session, workers, scope } = workspace();
+    const combined = { ...input(), alignment: { proteinId: 'target', input: parseProteinAlignmentFasta(
+      '>target\nMKACDEFGH\n>second\nMKACDEFGH', 'msa.faa') } };
+    try {
+      const pending = session.run(scope, { kind: 'analyze-coordinates', input: combined, options: {} }, origin);
+      await tick();
+      const changed = structuredClone(combined); changed.alignment.input.rows[1].alignedSequence = 'MKACNEFGH';
+      workers[0].emit(await executeProteinEvidenceRequest({ kind: 'analyze-coordinates', input: changed, options: {} }));
+      assert.equal(await pending, false);
+      assert.match(session.getSnapshot().error!, /source|mapping|settings|identity/);
+      assert.equal(session.getSnapshot().coordinateAccepted, null);
+      assert.equal(workers[0].terminated, 1);
+    } finally { session.deactivate(); }
+  });
 });

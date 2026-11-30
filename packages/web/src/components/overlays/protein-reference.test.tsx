@@ -209,7 +209,8 @@ describe('standalone local mmCIF presentation', () => {
     for (const control of ['Local mmCIF file', 'Coordinate protein FASTA', 'mmCIF label chain ID',
       'Protein position for polymer label 1', 'mmCIF model number', 'mmCIF alternate location ID',
       'Coordinate source description', 'Coordinate source citation', 'Load prepared coordinate input JSON',
-      'Replay local coordinate experiment JSON']) {
+      'Replay local coordinate experiment JSON', 'Coordinate alignment FASTA', 'Coordinate alignment target ID',
+      'Coordinate alignment source description', 'Coordinate alignment source citation']) {
       expect(html).toContain('aria-label="' + control + '"');
     }
     expect(html).toContain('No receptor, embedding, publication or homolog alignment is required');
@@ -265,5 +266,19 @@ ATOM C CA . GLY A 6 Z 10 B 0 0 12 1 1
     expect(html).toContain('Export local coordinate contact TSV');
     expect(html).not.toContain('Verified against the loaded genome');
     expect(html).not.toContain('Alignment entropy');
+    input.alignment = { proteinId: 'aligned-target', input: parseProteinAlignmentFasta(
+      '>aligned-target\n-MKACD-EFGH\n>second\n-MK-CN-EFGH\n>third\nAMKXCXKEFGH\n', 'msa.faa',
+      { kind: 'local', description: '<b>independent MSA</b>', reference: 'Alignment notebook' }) };
+    const combined = await createProteinCoordinateExperiment(input);
+    const mapped = renderToStaticMarkup(<ProteinCoordinateResults experiment={combined} verified={true} />);
+    expect(mapped).toContain('explicitly matched target aligned-target');
+    expect(mapped).toContain('&lt;b&gt;independent MSA&lt;/b&gt;');
+    expect(mapped).toContain('Alignment notebook');
+    expect(mapped).toContain('Coordinates and entropy available');
+    expect(mapped).toContain('Gaps / unknowns');
+    expect(mapped).toContain('1.0000');
+    expect(mapped).toContain('D:1, N:1');
+    expect(mapped).toContain('6 / 10B');
+    expect(mapped).toContain('unavailable');
   });
 });

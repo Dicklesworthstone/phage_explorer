@@ -19,6 +19,7 @@ import {
   PROTEIN_ALIGNMENT_METHOD, createProteinAlignmentExperiment, replayProteinAlignmentExperiment,
   resolveProteinAlignmentOptions, exportProteinAlignmentTsv,
   createProteinCoordinateExperiment, replayProteinCoordinateExperiment, exportProteinCoordinateTsv, PROTEIN_COORDINATE_METHOD,
+  ALIGNED_PROTEIN_COORDINATE_METHOD,
 } from './tail-fiber-structure';
 
 function createMockPhage(overrides: Partial<PhageFull> = {}): PhageFull {
@@ -770,6 +771,60 @@ describe('local mmCIF geometry, exact exports and replay', () => {
     expect(noEligible.result.residues[2].nearestNonlocalDistanceAngstrom).toBeNull();
     await expect(createProteinCoordinateExperiment(input(), { contactScope: 'assembly' })).rejects.toThrow(/assembly/);
     await expect(createProteinCoordinateExperiment(input(), { chainLabelAsymId: null })).rejects.toThrow(/explicitly/);
+  });
+
+  const alignedInput = () => ({ ...input(), alignment: { proteinId: 'msa-target', input: parseProteinAlignmentFasta(
+    '>msa-target\n-MKACD-EFGH-\n>row2\n-MK-CN-EF-H-\n>row3\nAMX-CXYEYGXT\n>row4\n--KXC--EFGX-\n',
+    'observed-alignment.faa', { kind: 'local', description: 'Independent supplied MSA', reference: 'Alignment notebook' }) } });
+
+  it('joins exact alignment columns with partial geometry without treating missing data as zero', async () => {
+    const experiment = await createProteinCoordinateExperiment(alignedInput(), { contactCutoffAngstrom: 12, minSequenceSeparation: 3 });
+    const { result, record } = experiment;
+    expect(record.method).toEqual(ALIGNED_PROTEIN_COORDINATE_METHOD);
+    expect(result.alignment).toEqual({ proteinId: 'msa-target', rows: 4, columns: 12 });
+    expect(result.residues.map(row => row.alignment!.column)).toEqual([2, 3, 4, 5, 6, 8, 9, 10, 11]);
+    expect(result.residues[2].alignment).toEqual({ column: 4, observed: 1, total: 4, gaps: 2, unknown: 1, counts: { A: 1 }, entropyBits: null });
+    expect(result.residues[4].alignment).toEqual({ column: 6, observed: 2, total: 4, gaps: 1, unknown: 1, counts: { D: 1, N: 1 }, entropyBits: 1 });
+    expect(result.residues[6].alignment!.entropyBits).toBeCloseTo(0.8112781244591328, 14);
+    expect(result.residues[3].alignment!.entropyBits).toBe(0);
+    expect(result.residues[3].coordinate).toBeNull();
+    expect(result.residues[2].coordinate!.authSeqId).toBe(-2);
+    expect(result.residues[7].coordinate!.insertionCode).toBe('B');
+    expect(result.coverage).toEqual({ proteinResidues: 9, coordinateResidues: 3, unmappedResidues: 6, intrachainContacts: 1,
+      alignmentResidues: 9, entropyResidues: 8, insufficientAlignmentResidues: 1, coordinateAndEntropyResidues: 2 });
+    const geometry = await createProteinCoordinateExperiment(input(), experiment.options);
+    expect(result.contacts).toEqual(geometry.result.contacts);
+    expect(result.residues.map(({ alignment: _alignment, ...row }) => row))
+      .toEqual(geometry.result.residues.map(({ alignment: _alignment, ...row }) => row));
+    expect(record.fields.alignment.kind).toBe('sequence-score');
+    expect(record.fields.alignment.coverage).toEqual({ available: 8, total: 9, unit: 'residues' });
+  });
+
+  it('replays and exports attached evidence, refuses forged diversity, and identifies both supplied sources', async () => {
+    const experiment = await createProteinCoordinateExperiment(alignedInput());
+    const saved = serializeAnalysisRecord(experiment.record);
+    const replay = await replayProteinCoordinateExperiment(saved);
+    expect(serializeAnalysisRecord(replay.record)).toBe(saved);
+    const table = exportProteinCoordinateTsv(replay.record);
+    expect(table).toContain('alignment_source_attribution=');
+    expect(table).toContain('Alignment notebook');
+    const rows = table.split('\n').filter(line => line && !line.startsWith('#'));
+    expect(rows[0].split('\t').slice(-7)).toEqual(['alignment_column_1based', 'observed_rows', 'total_rows', 'gaps', 'unknown_rows', 'amino_acid_counts', 'entropy_bits']);
+    expect(rows[3].split('\t').slice(-7)).toEqual(['4', '1', '4', '2', '1', '"{""A"":1}"', '']);
+    expect(rows[5].split('\t').slice(-7)).toEqual(['6', '2', '4', '1', '1', '"{""D"":1,""N"":1}"', '1']);
+    const changed = alignedInput(); changed.alignment.input.source.reference = 'Revised attribution';
+    expect((await createProteinCoordinateExperiment(changed)).record.resultId).not.toBe(experiment.record.resultId);
+    const changedFields = structuredClone(experiment.record.fields);
+    (changedFields.geometry.value as any).residues[4].alignment.entropyBits = 0;
+    const forged = await createAnalysisRecord({ ...experiment.record, fields: changedFields });
+    await expect(replayProteinCoordinateExperiment(serializeAnalysisRecord(forged))).rejects.toThrow(/differs/);
+    const wrongVersion = await createAnalysisRecord({ ...experiment.record, method: PROTEIN_COORDINATE_METHOD });
+    await expect(replayProteinCoordinateExperiment(serializeAnalysisRecord(wrongVersion))).rejects.toThrow(/method/);
+    const demo = alignedInput(); demo.alignment.input.source.kind = 'demo';
+    const teaching = await createProteinCoordinateExperiment(demo);
+    expect(teaching.record.fields.geometry.kind).toBe('demo');
+    expect(teaching.record.fields.alignment.kind).toBe('demo');
+    expect(teaching.input.source.kind).toBe('local');
   });
 
   it('exports every mapped and missing residue and recomputes the complete source identity', async () => {

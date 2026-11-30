@@ -68,6 +68,44 @@ describe('native standalone mmCIF prepare/analyze/replay',()=>{
     assert.throws(()=>parseProteinStructureCommand(['replay','saved.json','--model','2']),/only to prepare/);
   });
 
+  it('accepts an optional separately attributed MSA only with its explicit target and a single stdin',()=>{
+    const args=['prepare','private.cif','--sequence','protein.faa','--chain','A','--protein-start','3'];
+    const parsed=parseProteinStructureCommand([...args,'--alignment','aligned.faa','--alignment-target','chosen',
+      '--alignment-source','Own MSA','--alignment-citation','Notebook MSA','--alignment-demo'])!;
+    assert.deepEqual(parsed.preparation!.alignment,{file:'aligned.faa',proteinId:'chosen',
+      source:{kind:'demo',description:'Own MSA',reference:'Notebook MSA'}});
+    assert.equal(parsed.preparation!.source.kind,'local');
+    assert.throws(()=>parseProteinStructureCommand([...args,'--alignment','aligned.faa']),/alignment-target/);
+    assert.throws(()=>parseProteinStructureCommand([...args,'--alignment-target','chosen']),/alignment/);
+    assert.throws(()=>parseProteinStructureCommand([...args,'--alignment-source','Unattached']),/alignment/);
+    assert.throws(()=>parseProteinStructureCommand(['prepare','-','--sequence','protein.faa','--chain','A','--protein-start','3',
+      '--alignment','-','--alignment-target','chosen']),/stdin/);
+    assert.throws(()=>parseProteinStructureCommand(['replay','saved.json','--alignment','new.faa','--alignment-target','chosen']),/only to prepare/);
+  });
+
+  it('prepares, analyzes and replays exact MSA targets alongside local coordinates',async()=>{
+    const preparation={proteinFasta:'>target\nMKACDEFGH\n',labelAsymId:'A',proteinStart:3,model:1,alternateLocation:null,
+      source:{kind:'local' as const,description:'Own coordinate source',reference:null},
+      alignment:{name:'aligned.faa',fasta:'>chosen\n-MKACD-EFGH\n>other\nAMK-CDKEFGH\n',proteinId:'chosen',
+        source:{kind:'local' as const,description:'Own alignment source',reference:'MSA notebook'}}};
+    const prepared=await executeProteinStructureJob({operation:'prepare',input:{name:'private.cif',text:cif},preparation});
+    const input=JSON.parse(prepared.content);
+    assert.equal(input.alignment.proteinId,'chosen');
+    assert.equal(input.alignment.input.source.reference,'MSA notebook');
+    const result=await executeProteinStructureJob({operation:'analyze',input:{name:'input.json',text:prepared.content}});
+    const record=await parseAnalysisRecord(result.content),geometry=record.fields.geometry.value as any;
+    assert.equal(record.method.version,'2');
+    assert.equal(geometry.residues[2].alignment.entropyBits,null);
+    assert.equal(geometry.residues[3].coordinate,null);
+    assert.equal(geometry.residues[3].alignment.entropyBits,0);
+    assert.ok(result.residues!.includes('alignment_column_1based'));
+    const replay=await executeProteinStructureJob({operation:'replay',input:{name:'saved.json',text:result.content}});
+    assert.equal(replay.verified,true);
+    assert.equal(replay.content,result.content); assert.equal(replay.residues,result.residues);
+    await assert.rejects(executeProteinStructureJob({operation:'prepare',input:{name:'private.cif',text:cif},
+      preparation:{...preparation,alignment:{...preparation.alignment,proteinId:'other'}}}),/complete ungapped alignment target/);
+  });
+
   it('prepares ordinary input, computes literal geometry and verifies a fresh native replay',async()=>{
     const prepared=await executeProteinStructureJob({operation:'prepare',input:{name:'private.cif',text:cif},
       preparation:{proteinFasta:'>target\nMKACDEFGH\n',labelAsymId:'A',proteinStart:3,model:1,alternateLocation:null,

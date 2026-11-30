@@ -98,6 +98,26 @@ describe('terminal protein reference evidence workflow', () => {
       await parseAnalysisRecord(changed);
       await assert.rejects(run({ type: 'replay-experiment', content: changed, outputFormat: 'json' }));
     }
+    input.alignment = { proteinId: 'matched-row', input: parseProteinAlignmentFasta(
+      '>matched-row\n-MKACD-EFGH\n>second\n-MK-CN-EFGH\n>third\nAMKXCXKEFGH\n', 'local-msa.faa',
+      { kind: 'local', description: 'Separate MSA evidence', reference: 'MSA notebook' }) };
+    const combined = await createProteinCoordinateExperiment(input, { contactCutoffAngstrom: 5, minSequenceSeparation: 1 });
+    const combinedJson = serializeAnalysisRecord(combined.record);
+    const combinedReplay = await run({ type: 'replay-experiment', content: combinedJson, outputFormat: 'json' });
+    assert(combinedReplay.type === 'experiment-replayed');
+    assert.equal(combinedReplay.report.method.version, '2');
+    assert.equal(combinedReplay.exportText, combinedJson);
+    const combinedTable = await run({ type: 'replay-experiment', content: combinedJson, outputFormat: 'tsv' });
+    assert(combinedTable.type === 'experiment-replayed');
+    assert.equal(combinedTable.exportText, exportProteinCoordinateTsv(combined.record));
+    assert(combinedTable.exportText!.includes('alignment_column_1based'));
+    assert.equal(combined.result.residues[2].alignment!.entropyBits, null);
+    assert.equal(combined.result.residues[4].alignment!.entropyBits, 1);
+    assert.equal(combined.result.residues[3].coordinate, null);
+    const forgedDiversity = await rehash(combined.record, copy => {
+      (copy.fields.geometry.value as unknown as ProteinCoordinateResult).residues[4].alignment!.entropyBits = 0;
+    });
+    await assert.rejects(run({ type: 'replay-experiment', content: forgedDiversity, outputFormat: 'json' }));
   });
 
   it('replays supplied protein alignments in the real worker with exact diversity, missingness and provenance', async () => {

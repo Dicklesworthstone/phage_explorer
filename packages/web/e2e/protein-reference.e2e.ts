@@ -182,6 +182,107 @@ test('actual mapped CDS computes residue evidence, exports every row and replays
   await finalize();
 });
 
+test('local protein alignment and mmCIF evidence survive export, saved replay and mismatched replacement', async ({ page }, testInfo) => {
+  test.setTimeout(120000);
+  const { finalize } = setupTestHarness(page, testInfo);
+  await page.addInitScript(() => localStorage.setItem('phage-explorer-main-prefs', JSON.stringify({ experienceLevel: 'power' })));
+  const cif = 'data_literal\nloop_\n' + ['group_PDB', 'type_symbol', 'label_atom_id', 'label_alt_id', 'label_comp_id', 'label_asym_id',
+    'label_seq_id', 'auth_asym_id', 'auth_seq_id', 'pdbx_PDB_ins_code', 'Cartn_x', 'Cartn_y', 'Cartn_z', 'occupancy', 'pdbx_PDB_model_num']
+    .map(name => '_atom_site.' + name).join('\n') + '\n' + [
+      'ATOM C CA . ALA A 1 Z -2 ? 0 0 0 1 1', 'ATOM C CA . ASP A 3 Z 10 A 3 4 0 1 1', 'ATOM C CA . GLY A 6 Z 10 B 0 0 12 1 1',
+    ].join('\n') + '\n#\n';
+  const msa = '>msa-target\n-MKACD-EFGH-\n>row2\n-MK-CN-EF-H-\n>row3\nAMX-CXYEYGXT\n>row4\n--KXC--EFGX-\n';
+  try {
+    await page.goto('/?phage=lambda&model=0');
+    await expectExplorerIdentity(page, testInfo);
+    const welcome = page.getByRole('dialog', { name: 'Welcome to Phage Explorer' });
+    if (await welcome.isVisible()) await welcome.getByRole('button', { name: 'Skip', exact: true }).click();
+    const explorerBefore = await page.getByRole('heading', { level: 1 }).textContent();
+    let overlay = await openReferences(page);
+    let workbench = overlay.getByRole('region', { name: 'Local mmCIF coordinate workbench', exact: true });
+    await workbench.getByLabel('Local mmCIF file', { exact: true }).setInputFiles({ name: 'private.cif', mimeType: 'text/plain', buffer: Buffer.from(cif) });
+    await workbench.getByLabel('Coordinate protein FASTA', { exact: true }).setInputFiles({ name: 'protein.faa', mimeType: 'text/plain', buffer: Buffer.from('>coordinate-protein\nMKACDEFGH\n') });
+    await workbench.getByLabel('mmCIF label chain ID', { exact: true }).fill('A');
+    await workbench.getByLabel('Protein position for polymer label 1', { exact: true }).fill('3');
+    await workbench.getByLabel('Coordinate source description', { exact: true }).fill('Private literal coordinates');
+    await workbench.getByLabel('Coordinate source citation', { exact: true }).fill('Coordinate notebook');
+    await workbench.getByLabel('Coordinate alignment FASTA', { exact: true }).setInputFiles({ name: 'alignment.faa', mimeType: 'text/plain', buffer: Buffer.from(msa) });
+    await expect(workbench.getByRole('button', { name: 'Review local mmCIF mapping', exact: true })).toBeDisabled();
+    await workbench.getByLabel('Coordinate alignment target ID', { exact: true }).fill('msa-target');
+    await workbench.getByLabel('Coordinate alignment source description', { exact: true }).fill('Independent private alignment');
+    await workbench.getByLabel('Coordinate alignment source citation', { exact: true }).fill('Alignment notebook');
+    await workbench.getByRole('button', { name: 'Review local mmCIF mapping', exact: true }).click();
+    await expect(workbench).toContainText('Attached alignment alignment.faa, exact target msa-target');
+    await workbench.getByLabel('Local CA distance cutoff', { exact: true }).fill('12');
+    await workbench.getByRole('button', { name: 'Analyze local mmCIF geometry', exact: true }).click();
+    let result = workbench.getByRole('region', { name: 'Local mmCIF geometry results', exact: true });
+    await expect(result).toContainText('8 / 9');
+    await expect(result).toContainText('3 / 9');
+    await expect(result).toContainText('Coordinates and entropy available');
+    const table = result.getByRole('table', { name: 'Explicitly mapped local C-alpha coordinates and supplied alignment evidence', exact: true });
+    await expect(table.getByRole('row').nth(3).getByRole('cell').nth(2)).toHaveText('1 / -2');
+    await expect(table.getByRole('row').nth(3).getByRole('cell').nth(11)).toHaveText('unavailable');
+    await expect(table.getByRole('row').nth(4).getByRole('cell').nth(3)).toHaveText('unavailable');
+    await expect(table.getByRole('row').nth(4).getByRole('cell').nth(11)).toHaveText('0.0000');
+    await expect(table.getByRole('row').nth(5).getByRole('cell').nth(11)).toHaveText('1.0000');
+    await expect(table.getByRole('row').nth(7).getByRole('cell').nth(11)).toHaveText('0.8113');
+    await expect(table.getByRole('row').nth(8).getByRole('cell').nth(2)).toHaveText('6 / 10B');
+    const save = async (name: string, filename: string) => {
+      const pending = page.waitForEvent('download');
+      await result.getByRole('button', { name, exact: true }).click();
+      const downloaded = await pending;
+      expect(await downloaded.failure()).toBeNull();
+      const path = testInfo.outputPath(filename); await downloaded.saveAs(path);
+      return { path, content: await readFile(path, 'utf8') };
+    };
+    const saved = await save('Export local coordinate experiment JSON', 'combined-protein.json');
+    const record = JSON.parse(saved.content), evidence = record.fields.geometry.value;
+    expect(record.method.version).toBe('2');
+    expect(evidence.coverage).toMatchObject({ proteinResidues: 9, coordinateResidues: 3, entropyResidues: 8, coordinateAndEntropyResidues: 2 });
+    expect(evidence.residues.map((row: { alignment: { column: number } }) => row.alignment.column)).toEqual([2, 3, 4, 5, 6, 8, 9, 10, 11]);
+    expect(evidence.contacts.map((row: { query: { proteinPosition: number }; partner: { proteinPosition: number }; distanceAngstrom: number }) =>
+      [row.query.proteinPosition, row.partner.proteinPosition, row.distanceAngstrom])).toEqual([[3, 8, 12]]);
+    const residues = await save('Export local coordinate residue TSV', 'combined-residues.tsv');
+    expect(residues.content).toContain('alignment_column_1based');
+    expect(residues.content).toContain('Alignment notebook');
+    expect(residues.content.split('\n').filter(line => line && !line.startsWith('#'))).toHaveLength(10);
+    const prepared = await save('Export prepared coordinate input JSON', 'combined-input.json');
+    const input = JSON.parse(prepared.content);
+    expect(input.source.reference).toBe('Coordinate notebook');
+    expect(input.alignment.input.source.reference).toBe('Alignment notebook');
+    await workbench.getByLabel('Replay local coordinate experiment JSON', { exact: true }).setInputFiles(saved.path);
+    await expect(result).toContainText('Fresh replay verified');
+    expect((await save('Export local coordinate experiment JSON', 'combined-replayed.json')).content).toBe(saved.content);
+    let library = workbench.locator('details[aria-label="Saved local protein geometry experiments"]');
+    await library.locator('summary').first().click();
+    await library.getByLabel('Snapshot name', { exact: true }).fill('Coordinates and independent alignment');
+    await library.getByRole('button', { name: 'Save snapshot locally', exact: true }).click();
+    await expect(library.getByRole('status')).toContainText('Saved an immutable');
+    const snapshotId = await library.getByLabel('Saved snapshot', { exact: true }).inputValue();
+    expect(snapshotId).not.toBe('');
+    await expect(page.getByRole('heading', { level: 1 })).toHaveText(explorerBefore!);
+    await page.reload(); await expectExplorerIdentity(page, testInfo);
+    overlay = await openReferences(page);
+    workbench = overlay.getByRole('region', { name: 'Local mmCIF coordinate workbench', exact: true });
+    result = workbench.getByRole('region', { name: 'Local mmCIF geometry results', exact: true });
+    await expect(result).toHaveCount(0);
+    library = workbench.locator('details[aria-label="Saved local protein geometry experiments"]');
+    await library.locator('summary').first().click();
+    await library.getByLabel('Saved snapshot', { exact: true }).selectOption(snapshotId);
+    await library.getByRole('button', { name: 'Open saved snapshot', exact: true }).click();
+    await expect(library.getByRole('status')).toContainText('recomputed and verified');
+    await expect(result).toContainText('Fresh replay verified');
+    expect((await save('Export local coordinate experiment JSON', 'combined-restored.json')).content).toBe(saved.content);
+    input.alignment.proteinId = 'row2';
+    await workbench.getByLabel('Load prepared coordinate input JSON', { exact: true }).setInputFiles({ name: 'mismatched.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(input)) });
+    await expect(workbench.getByRole('alert')).toContainText('complete ungapped alignment target');
+    await expect(result).toContainText('explicitly matched target msa-target');
+    expect((await save('Export local coordinate experiment JSON', 'combined-after-failure.json')).content).toBe(saved.content);
+    await expect(page.getByRole('heading', { level: 1 })).toHaveText(explorerBefore!);
+    await testInfo.attach('combined-protein-evidence', { path: saved.path, contentType: 'application/json' });
+  } finally { await finalize(); }
+});
+
 test('closing and changing phage while the real protein worker is loading cannot accept stale evidence', async ({ page }, testInfo) => {
   const { finalize } = setupTestHarness(page, testInfo);
   await page.addInitScript(() => localStorage.setItem('phage-explorer-main-prefs', JSON.stringify({ experienceLevel: 'power' })));

@@ -47,7 +47,8 @@ export interface ProteinStructureResult {
   alignment: { rows: number; columns: number; targetPresent: boolean };
   residues: Array<{
     position: number; aminoAcid: string;
-    alignment: { column: number; observed: number; total: number; gaps: number; entropyBits: number | null } | null;
+    alignment: { column: number; observed: number; total: number; gaps: number; entropyBits: number | null;
+      unknown?: number; counts?: Record<string, number> } | null;
     coordinate: ReferenceChainCoordinate | null; intrachainNeighbors: number | null;
     interchainNeighbors: number | null; comparedResidues: number | null;
     nearestNonlocalDistanceAngstrom: number | null;
@@ -447,12 +448,20 @@ export function exportProteinStructureTsv(record: AnalysisRecord, section: 'resi
 
 export const PROTEIN_COORDINATE_METHOD = { id: 'supplied-mmcif-protein-geometry', version: '1',
   implementation: 'TypeScript exact user-declared polymer-offset mapping and shared C-alpha Euclidean geometry for one explicit mmCIF chain/model/alternate location' } as const;
+export const ALIGNED_PROTEIN_COORDINATE_METHOD = { id: PROTEIN_COORDINATE_METHOD.id, version: '2',
+  implementation: 'TypeScript exact complete-target MSA correspondence, unweighted observed-column Shannon entropy, and shared C-alpha geometry for one explicit mmCIF chain/model/alternate location' } as const;
+export function proteinCoordinateMethod(input: ProteinCoordinateInput) {
+  return input.alignment ? ALIGNED_PROTEIN_COORDINATE_METHOD : PROTEIN_COORDINATE_METHOD;
+}
 export interface ProteinCoordinateResult {
   protein: { id: string; description: string; length: number };
   structure: ParsedProteinCoordinates['selection'] & { labelAsymId: string; authAsymId: string; proteinStart: number };
+  alignment?: { proteinId: string; rows: number; columns: number };
   residues: ProteinStructureResult['residues'];
   contacts: ProteinStructureResult['contacts'];
-  coverage: { proteinResidues: number; coordinateResidues: number; unmappedResidues: number; intrachainContacts: number };
+  coverage: { proteinResidues: number; coordinateResidues: number; unmappedResidues: number; intrachainContacts: number;
+    alignmentResidues?: number; entropyResidues?: number; insufficientAlignmentResidues?: number;
+    coordinateAndEntropyResidues?: number };
   limitations: string[];
 }
 export interface ProteinCoordinateExperiment {
@@ -466,6 +475,13 @@ const PROTEIN_COORDINATE_LIMITATIONS = [
   'Distances are Euclidean C-alpha separations in Angstroms within the selected chain and model. Missing coordinates and zero-occupancy atoms are unavailable, not interpolated; other models, chains and assembly copies are not combined.',
   'An explicit alternate location includes that conformer and atoms without an alternate identifier. Other conformers are omitted; duplicate selected residue identities are rejected. Positive fractional occupancy is retained without weighting distances.',
   'C-alpha proximity is not an all-atom clash, solvent accessibility, binding affinity, docking energy, mutation effect or host-range prediction. This input contains no homolog alignment, so entropy is unavailable.',
+];
+const ALIGNED_PROTEIN_COORDINATE_LIMITATIONS = [
+  ...PROTEIN_COORDINATE_LIMITATIONS.slice(0, -1),
+  'C-alpha proximity is not an all-atom clash, solvent accessibility, binding affinity, docking energy, mutation effect or host-range prediction.',
+  'The explicitly selected alignment target matches the entire supplied coordinate protein exactly after removing alignment gaps. This establishes a positional correspondence, not biological homology, accessions or a genomic CDS mapping.',
+  'Entropy is unweighted observed-column diversity in bits; canonical residues are counted, gaps and X/B/Z/J are reported separately as missing observations. Fewer than two observed rows yields null entropy, not zero. Duplicate or closely related rows retain their supplied weight.',
+  'Alignment diversity and C-alpha geometry are separate descriptive measurements. Their intersection does not establish evolutionary constraint, structural accessibility, functional sites or a mutation effect.',
 ];
 
 export function resolveProteinCoordinateOptions(input: ProteinCoordinateInput, config: ProteinStructureOptions = {}): ResolvedProteinStructureOptions {
@@ -488,25 +504,53 @@ export async function createProteinCoordinateExperiment(value: unknown, config: 
   const parsed = parseProteinCoordinates(value), { input, chain, selection } = parsed;
   const options = resolveProteinCoordinateOptions(input, config);
   const geometry = mappedProteinGeometry(input.protein.sequence, chain, [], options, signal);
+  let alignment: ProteinCoordinateResult['alignment'];
+  if (input.alignment) {
+    const { input: msa, proteinId } = input.alignment;
+    const target = msa.rows.find(row => row.id === proteinId)!;
+    let position = 0;
+    for (let column = 0; column < target.alignedSequence.length; column++) {
+      if (column % 256 === 0) proteinActive(signal);
+      if (target.alignedSequence[column] === '-') continue;
+      geometry.residues[position++].alignment = { column: column + 1, ...proteinColumnEvidence(msa.rows, column) };
+    }
+    alignment = { proteinId, rows: msa.rows.length, columns: target.alignedSequence.length };
+  }
+  const entropyResidues = geometry.residues.filter(row => row.alignment !== null && row.alignment.entropyBits !== null).length;
+  const coordinateAndEntropyResidues = geometry.residues.filter(row => row.coordinate !== null && row.alignment !== null && row.alignment.entropyBits !== null).length;
   const result: ProteinCoordinateResult = {
     protein: { id: input.protein.id, description: input.protein.description, length: input.protein.sequence.length },
     structure: { ...selection, labelAsymId: chain.labelAsymId, authAsymId: chain.authAsymId, proteinStart: chain.start },
+    ...(alignment ? { alignment } : {}),
     residues: geometry.residues, contacts: geometry.contacts,
     coverage: { proteinResidues: input.protein.sequence.length, coordinateResidues: geometry.coordinateResidues,
-      unmappedResidues: input.protein.sequence.length - geometry.coordinateResidues, intrachainContacts: geometry.intrachainContacts },
-    limitations: [...PROTEIN_COORDINATE_LIMITATIONS],
+      unmappedResidues: input.protein.sequence.length - geometry.coordinateResidues, intrachainContacts: geometry.intrachainContacts,
+      ...(alignment ? { alignmentResidues: input.protein.sequence.length, entropyResidues,
+        insufficientAlignmentResidues: input.protein.sequence.length - entropyResidues, coordinateAndEntropyResidues } : {}) },
+    limitations: [...(alignment ? ALIGNED_PROTEIN_COORDINATE_LIMITATIONS : PROTEIN_COORDINATE_LIMITATIONS)],
   };
   const field = { label: 'Supplied mmCIF C-alpha geometry at explicitly mapped protein positions', value: analysisJson(result),
     units: 'records' as const, coverage: { available: geometry.coordinateResidues, total: input.protein.sequence.length, unit: 'residues' as const },
     limitations: result.limitations };
-  const recordOptions = { method: PROTEIN_COORDINATE_METHOD,
+  const demo = input.source.kind === 'demo' || input.alignment?.input.source.kind === 'demo';
+  const alignmentField = { label: 'Supplied alignment diversity mapped to the complete coordinate protein', value: analysisJson(alignment ?? null),
+    units: 'records' as const, coverage: { available: entropyResidues, total: input.protein.sequence.length, unit: 'residues' as const },
+    limitations: result.limitations };
+  const recordOptions = { method: proteinCoordinateMethod(input),
     inputs: [{ id: 'coordinates', accession: null, source: input.source.kind,
-      description: 'Exact local mmCIF text, supplied protein sequence, explicit chain/model/alternate-location selection and polymer-to-protein offset. No deposited-complex or genome identity is implied.',
-      data: analysisJson(input) }], parameters: { ...options }, seed: null, references: [PROTEIN_COORDINATE_REFERENCE], fields: {
-      geometry: input.source.kind === 'demo' ? { ...field, kind: 'demo' as const,
-        assumptions: ['The user explicitly identified this supplied coordinate input as a teaching demonstration.'] }
+      description: alignment
+        ? 'Exact local mmCIF, protein sequence, explicit coordinate selection and offset, plus the separately attributed MSA and exact selected target. No deposited-complex or genomic identity is implied.'
+        : 'Exact local mmCIF text, supplied protein sequence, explicit chain/model/alternate-location selection and polymer-to-protein offset. No deposited-complex or genome identity is implied.',
+      data: analysisJson(input) }], parameters: { ...options }, seed: null,
+    references: [PROTEIN_COORDINATE_REFERENCE, ...(alignment ? [PROTEIN_ALIGNMENT_REFERENCE] : [])], fields: {
+      geometry: demo ? { ...field, kind: 'demo' as const,
+        assumptions: [alignment ? 'The user identified the coordinates or attached alignment as a teaching demonstration.'
+          : 'The user explicitly identified this supplied coordinate input as a teaching demonstration.'] }
         : { ...field, kind: 'sequence-score' as const },
-      alignment: { kind: 'unavailable' as const, label: 'Homolog alignment diversity', value: null, units: null,
+      alignment: alignment ? demo ? { ...alignmentField, kind: 'demo' as const,
+        assumptions: ['The user identified the coordinates or attached alignment as a teaching demonstration.'] }
+        : { ...alignmentField, kind: 'sequence-score' as const }
+        : { kind: 'unavailable' as const, label: 'Homolog alignment diversity', value: null, units: null,
         coverage: { available: 0, total: input.protein.sequence.length, unit: 'residues' as const }, limitations: result.limitations,
         missingInputs: ['A supplied coordinate file and one target sequence do not provide a homolog alignment.'] },
     } };
@@ -519,11 +563,14 @@ export async function createProteinCoordinateExperiment(value: unknown, config: 
 
 export async function replayProteinCoordinateExperiment(content: string, signal?: AbortSignal): Promise<ProteinCoordinateExperiment> {
   proteinActive(signal);
-  const saved = await parseAnalysisRecord(content, { methodId: PROTEIN_COORDINATE_METHOD.id, methodVersion: PROTEIN_COORDINATE_METHOD.version });
-  if (proteinCanonical(saved.method) !== proteinCanonical(PROTEIN_COORDINATE_METHOD) ||
-      proteinCanonical(saved.references) !== proteinCanonical([PROTEIN_COORDINATE_REFERENCE]) || saved.seed !== null ||
-      saved.inputs.length !== 1 || saved.inputs[0].id !== 'coordinates') throw new Error('Local mmCIF method, references, seed or input contract differs.');
-  const fresh = await createProteinCoordinateExperiment(saved.inputs[0].data, saved.parameters, signal);
+  const saved = await parseAnalysisRecord(content, { methodId: PROTEIN_COORDINATE_METHOD.id });
+  if (saved.seed !== null || saved.inputs.length !== 1 || saved.inputs[0].id !== 'coordinates') throw new Error('Local mmCIF method, references, seed or input contract differs.');
+  const input = validateProteinCoordinateInput(saved.inputs[0].data);
+  if (proteinCanonical(saved.method) !== proteinCanonical(proteinCoordinateMethod(input)) ||
+      proteinCanonical(saved.references) !== proteinCanonical([PROTEIN_COORDINATE_REFERENCE, ...(input.alignment ? [PROTEIN_ALIGNMENT_REFERENCE] : [])])) {
+    throw new Error('Local mmCIF method, references or attached alignment contract differs.');
+  }
+  const fresh = await createProteinCoordinateExperiment(input, saved.parameters, signal);
   if (proteinCanonical(fresh.options) !== proteinCanonical(saved.parameters) ||
       fresh.record.cacheKey !== saved.cacheKey || fresh.record.resultId !== saved.resultId) throw new Error('Fresh local mmCIF geometry differs from the saved input, settings or result.');
   return fresh;
@@ -533,14 +580,17 @@ export async function replayProteinCoordinateExperiment(content: string, signal?
 export function exportProteinCoordinateTsv(record: AnalysisRecord, section: 'residues' | 'contacts' = 'residues'): string {
   proteinJsonBudget(record, 10 * 1024 * 1024, true);
   const result = record.fields.geometry?.value as unknown as ProteinCoordinateResult;
-  if (proteinCanonical(record.method) !== proteinCanonical(PROTEIN_COORDINATE_METHOD) || record.inputs.length !== 1 ||
+  if (record.inputs.length !== 1 ||
       record.inputs[0].id !== 'coordinates' || !result?.protein || !result.structure || !Array.isArray(result.residues) || !Array.isArray(result.contacts)) {
     throw new Error('Expected a produced or replayed local mmCIF geometry result.');
   }
   const input = validateProteinCoordinateInput(record.inputs[0].data);
+  if (proteinCanonical(record.method) !== proteinCanonical(proteinCoordinateMethod(input))) throw new Error('Local mmCIF export method differs from its input contract.');
   const comments = ['# method=' + record.method.id + '; version=' + record.method.version + '; result=' + record.resultId + '; inputSha256=' + record.inputs[0].sha256,
     '# protein=' + proteinCanonical(result.protein) + '; selection=' + proteinCanonical(result.structure) + '; options=' + proteinCanonical(record.parameters),
     '# source_attribution=' + proteinCanonical(input.source),
+    ...(input.alignment ? ['# alignment_target=' + proteinCanonical(input.alignment.proteinId) + '; alignment_source_attribution=' + proteinCanonical(input.alignment.input.source),
+      '# Alignment columns are one-based; canonical residues contribute to observed counts. Gaps and X/B/Z/J are missing observations; empty entropy is unavailable, not zero.'] : []),
     '# Protein and label sequence positions are one-based. Author numbers and insertion codes are labels, not sequence offsets. Empty cells mean no supplied coordinate/comparison.',
     '# Distances are within-chain C-alpha separations in Angstroms; no all-atom, assembly, binding or experimental-accuracy claim is implied.',
     '# limitations=' + proteinCanonical(result.limitations)];
@@ -552,6 +602,14 @@ export function exportProteinCoordinateTsv(record: AnalysisRecord, section: 'res
       row.coordinate?.labelSeqId ?? null, row.coordinate?.authSeqId ?? null, row.coordinate?.insertionCode ?? null,
       row.coordinate?.x ?? null, row.coordinate?.y ?? null, row.coordinate?.z ?? null, row.intrachainNeighbors,
       row.comparedResidues, row.nearestNonlocalDistanceAngstrom]);
+    if (input.alignment) {
+      header.push('alignment_column_1based', 'observed_rows', 'total_rows', 'gaps', 'unknown_rows', 'amino_acid_counts', 'entropy_bits');
+      rows.forEach((cells, index) => {
+        const alignment = result.residues[index].alignment;
+        cells.push(alignment?.column ?? null, alignment?.observed ?? null, alignment?.total ?? null, alignment?.gaps ?? null,
+          alignment?.unknown ?? null, alignment?.counts ? proteinCanonical(alignment.counts) : null, alignment?.entropyBits ?? null);
+      });
+    }
   } else if (section === 'contacts') {
     header = ['query_protein', 'query_label_chain', 'query_author_chain', 'query_protein_position_1based', 'query_label_seq_id', 'query_auth_seq_id', 'query_insertion_code', 'query_amino_acid',
       'partner_protein', 'partner_label_chain', 'partner_author_chain', 'partner_protein_position_1based', 'partner_label_seq_id', 'partner_auth_seq_id', 'partner_insertion_code', 'partner_amino_acid', 'distance_angstrom'];
