@@ -261,7 +261,9 @@ export function PangenomeGraphOverlay(): React.ReactElement | null {
         <p>VCF exports every query from the accepted alignment, regardless of graph/table filters or draft settings.
           Use the matching reference FASTA from this same experiment: its contig is named reference and retains the submitted reference origin.
           Haploid calls are alignment-conditional; unresolved or uncovered loci use a missing genotype, not reference.
-          QUAL and FILTER are unspecified, not confidence or PASS. No read depth, gVCF coverage or repeat-left-normalization is provided.
+          Each combined locus is left-aligned and parsimonious; complex locus grouping remains alignment-dependent.
+          Missing original or normalization context stays a missing genotype. Unresolved reference context prevents export.
+          QUAL and FILTER are unspecified, not confidence or PASS. No read depth or gVCF coverage is provided.
           Sample headers map safe query identifiers back to the original names. Overlapping padded indels form combined loci;
           if a resolved reference anchor or fully observed alternate cannot be represented, export fails without a partial file.</p>
         <PangenomeCdsPanel accepted={accepted} options={draft} localGenomes={localGenomes} busy={busy || !!penaltyError} run={session.run} />

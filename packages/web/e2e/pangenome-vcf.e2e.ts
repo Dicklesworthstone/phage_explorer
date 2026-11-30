@@ -49,6 +49,36 @@ test('haploid VCF and matching reference retain accepted settings through draft 
     await panel.getByLabel('Import pangenome FASTA, dataset JSON or saved analysis').setInputFiles({ name: 'saved.json', mimeType: 'application/json', buffer: Buffer.from(saved) });
     await expect(panel).toContainText('Verified pangenome replay');
     expect(await downloaded(page, () => panel.getByRole('button', { name: 'Export haploid variants VCF', exact: true }).click())).toBe(vcf);
+    // Equivalent repeat deletions at different supplied alignment columns must
+    // converge to one normalized locus without fabricating missing context.
+    await panel.getByLabel('Paste pangenome FASTA').fill('>ref\nCAAAAAAG\n>a\nCAAAAA-G\n>b\nC-AAAAAG\n>unknown\nNAAAAAAG');
+    await panel.getByRole('button', { name: 'Load pasted sequences', exact: true }).click();
+    await panel.getByLabel('Pangenome reference sequence').selectOption('ref');
+    await panel.getByLabel('Pangenome alignment mode').selectOption('provided');
+    await panel.getByLabel('Terminal gap interpretation').selectOption('missing');
+    await panel.getByRole('button', { name: 'Build sequence graph', exact: true }).click();
+    await expect(panel.getByTestId('pangenome-result')).not.toHaveAttribute('data-result-id', id ?? '');
+    await expect(panel.getByTestId('pangenome-result')).toHaveAttribute('data-result-id', /^[a-f0-9]{64}$/);
+    const repeatId = await panel.getByTestId('pangenome-result').getAttribute('data-result-id');
+    const normalized = await downloaded(page, () => panel.getByRole('button', { name: 'Export haploid variants VCF', exact: true }).click());
+    expect(normalized).toContain('##phage_explorer_vcf_normalization=left-parsimonious-v1');
+    expect(normalized).toContain(`##phage_explorer_result=${repeatId}`);
+    expect(normalized.split('\n').filter(line => line && !line.startsWith('#'))).toEqual([
+      'reference\t1\t.\tCA\tC\t.\t.\tAC=2;AN=2\tGT\t1\t1\t.',
+    ]);
+    expect(await downloaded(page, () => panel.getByRole('button', { name: 'Export VCF reference FASTA', exact: true }).click()))
+      .toBe('>reference original_id_uri=ref\nCAAAAAAG\n');
+    const repeatedSaved = await downloaded(page, () => panel.getByRole('button', { name: 'Export pangenome analysis', exact: true }).click());
+    // VCF normalization must not rewrite the graph's original aligned inputs.
+    expect(JSON.parse(repeatedSaved).inputs[0].data.sequences).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: 'a', sequence: 'CAAAAA-G' }),
+      expect.objectContaining({ id: 'b', sequence: 'C-AAAAAG' }),
+    ]));
+    await panel.getByLabel('Import pangenome FASTA, dataset JSON or saved analysis').setInputFiles({
+      name: 'repeated-indels.json', mimeType: 'application/json', buffer: Buffer.from(repeatedSaved),
+    });
+    await expect(panel).toContainText('Verified pangenome replay');
+    expect(await downloaded(page, () => panel.getByRole('button', { name: 'Export haploid variants VCF', exact: true }).click())).toBe(normalized);
     expect(pageErrors).toEqual([]);
   } finally { await finalize(); }
 });

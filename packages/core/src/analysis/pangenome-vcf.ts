@@ -1,13 +1,15 @@
 /** Haploid VCF 4.3 from an accepted multiple alignment, not a read-based caller.
  * Specification: https://github.com/samtools/hts-specs/blob/master/VCFv4.3.tex
  * Unknown sequence is never a reference genotype. Overlapping padded events are
- * combined into one multiallelic locus; alleles are not repeat-left-normalized.
+ * combined into one multiallelic locus and normalized against the exact reference.
  */
 import { validatePangenomeInput, resolveAlignmentGraphOptions, type AlignmentPangenome,
   type PangenomeSequence } from './alignment-pangenome';
 
 export const PANGENOME_VCF_LIMITS = { bytes: 10 * 1024 * 1024, work: 64000000 } as const;
 interface Span { start: number; end: number }
+interface Alleles { ref: string; samples: Array<string | null> }
+interface NormalizedLocus extends Alleles { source: Span; start: number }
 interface AlignmentInput {
   reference: PangenomeSequence; queries: PangenomeSequence[];
   columns: number; positions: Int32Array; previousBase: Int32Array; nextBase: Int32Array;
@@ -57,6 +59,56 @@ export function exportPangenomeReferenceFasta(graph: AlignmentPangenome): string
   return referenceFasta(checkedAlignment(graph));
 }
 
+/**
+ * Tan, Abecasis & Kang (2015), doi:10.1093/bioinformatics/btv112:
+ * trim common suffixes, extend left when an allele would become empty, then
+ * trim the common prefix. Every allele is kept nonempty at the contig boundary.
+ *
+ * A virtual shared reference prefix avoids copying a long allele on every
+ * one-base shift through a repeat. Materialize only the final strings. Work is
+ * charged for compared and materialized bases, not just outer loop iterations.
+ * Missing genotypes never participate in normalization or become reference.
+ */
+function normalizeAlleles(value: Alleles, start: number, reference: string, spend: (amount?: number) => void):
+  Alleles & { start: number; contextStart: number } {
+  const active = [value.ref, ...value.samples.filter((allele): allele is string => allele !== null)];
+  const shortest = Math.min(...active.map(allele => allele.length));
+  if (shortest === 0) throw new Error('VCF normalization requires padded nonempty alleles.');
+  let left = start, rightTrim = 0;
+  const character = (allele: string, index: number): string => {
+    const prefix = start - left;
+    return index < prefix ? reference[left + index] : allele[index - prefix];
+  };
+  while (true) {
+    spend(active.length);
+    const suffix = character(active[0], start - left + active[0].length - rightTrim - 1);
+    if (!active.every(allele => character(allele, start - left + allele.length - rightTrim - 1) === suffix)) break;
+    if (shortest + start - left - rightTrim === 1) {
+      if (left === 0) break;
+      if (!resolved(reference[left - 1])) {
+        throw new Error('VCF left normalization requires unresolved reference context; select a resolved aligned region. No ambiguous anchor was substituted.');
+      }
+      left--;
+    }
+    rightTrim++;
+  }
+  let prefixTrim = 0;
+  while (shortest + start - left - rightTrim - prefixTrim > 1) {
+    spend(active.length);
+    const prefix = character(active[0], prefixTrim);
+    if (!active.every(allele => character(allele, prefixTrim) === prefix)) break;
+    prefixTrim++;
+  }
+  const materialize = (allele: string): string => {
+    const prefix = start - left, end = prefix + allele.length - rightTrim;
+    spend(end - prefixTrim);
+    return (prefixTrim < prefix ? reference.slice(left + prefixTrim, left + Math.min(prefix, end)) : '')
+      + (end > prefix ? allele.slice(Math.max(0, prefixTrim - prefix), end - prefix) : '');
+  };
+  return { start: left + prefixTrim, contextStart: left, ref: materialize(value.ref),
+    samples: value.samples.map(allele => allele === null ? null : materialize(allele)) };
+}
+
 /** Emit variant-only, haploid GT records. A dot is unknown/uncovered sequence,
  * never a negative result. No read depths, quality values or filter passes are
  * invented. The supplied result identity is metadata, not a verification step;
@@ -103,7 +155,7 @@ export function exportPangenomeVcf(graph: AlignmentPangenome, resultId?: string)
     return merged;
   };
   let spans = merge(Array.from(ends, (end, start) => ({ start, end })).filter(s => s.end > 0));
-  const alleles = (span: Span): { ref: string; samples: Array<string | null> } => {
+  const alleles = (span: Span): Alleles => {
     const ref = reference.sequence.slice(span.start, span.end).replaceAll('-', '');
     spend(span.end - span.start);
     if (/[^ACGT]/.test(ref)) throw new Error('A VCF allele or padding base contains unresolved reference sequence; select a resolved aligned region.');
@@ -146,6 +198,47 @@ export function exportPangenomeVcf(graph: AlignmentPangenome, resultId?: string)
     }
     spans = merge(spans);
   }
+  const referenceDna = reference.sequence.replaceAll('-', '');
+  const referenceColumns = new Int32Array(referenceDna.length);
+  for (let column = 0; column < columns; column++) {
+    if (reference.sequence[column] !== '-') referenceColumns[positions[column]] = column;
+  }
+  const loci: NormalizedLocus[] = [];
+  for (const original of spans) {
+    const source = { ...original };
+    while (true) {
+      spend();
+      const value = alleles(source);
+      const hasAlternate = value.samples.some(allele => allele !== null && allele !== value.ref);
+      // Opposing gap placements can spell the reference. Missing observations
+      // cannot establish that an originally observed difference disappeared.
+      if (!hasAlternate) {
+        if (value.samples.every(allele => allele === value.ref)) break;
+        throw new Error('A variant has no fully observed query allele after combining, padding or normalizing its locus; export a smaller region or the alignment instead.');
+      }
+      const normalized = normalizeAlleles(value, positions[source.start], referenceDna, spend);
+      const extendedStart = Math.min(source.start, referenceColumns[normalized.contextStart]);
+      const grew = extendedStart < source.start;
+      source.start = extendedStart;
+      const previous = loci[loci.length - 1];
+      if (previous && source.start < previous.source.end) {
+        // A shift can jump entirely past an earlier event without final REF
+        // overlap. Rebuild from the full crossed alignment footprint, never by
+        // concatenating independently normalized alleles with invented context.
+        source.start = Math.min(source.start, previous.source.start);
+        source.end = Math.max(source.end, previous.source.end);
+        loci.pop();
+        continue;
+      }
+      // Re-read added columns from every actual query. An unknown or uncovered
+      // base makes that genotype missing, even when normalization trims it away.
+      // Re-normalize after coverage changes; dropping an allele can expose a
+      // further shared suffix. Source footprints only grow, so missing stays so.
+      if (grew) continue;
+      loci.push({ source: { ...source }, start: normalized.start, ref: normalized.ref, samples: normalized.samples });
+      break;
+    }
+  }
   const lines = [
     '##fileformat=VCFv4.3',
     '##source=PhageExplorerAlignmentExport',
@@ -154,23 +247,20 @@ export function exportPangenomeVcf(graph: AlignmentPangenome, resultId?: string)
     `##phage_explorer_terminal_gaps=${graph.options.terminalGaps}`,
     `##phage_explorer_alignment=${graph.options.alignment}`,
     `##phage_explorer_normalization=${graph.options.normalization ?? 'none'}`,
-    '##phage_explorer_interpretation="Alignment-conditional haploid alleles; no read-based calling, quality calibration or repeat left-normalization. Variant-only: absence is not a coverage assertion."',
+    '##phage_explorer_vcf_normalization=left-parsimonious-v1',
+    '##phage_explorer_interpretation="Alignment-conditional haploid alleles, left-aligned and parsimonious within each combined locus. Complex locus decomposition remains alignment-dependent. No read-based calling or quality calibration. Variant-only: absence is not a coverage assertion."',
     '##INFO=<ID=AC,Number=A,Type=Integer,Description="Alternate allele counts among callable query sequences">',
     '##INFO=<ID=AN,Number=1,Type=Integer,Description="Number of callable haploid query sequences">',
-    '##FORMAT=<ID=GT,Number=1,Type=String,Description="Haploid allele index; dot means unresolved or missing coverage across the complete padded locus">',
+    '##FORMAT=<ID=GT,Number=1,Type=String,Description="Haploid allele index; dot means unresolved or missing coverage across the original locus and all normalization context">',
     ...(resultId ? [`##phage_explorer_result=${resultId}`] : []),
     ...queries.map((query, q) => `##SAMPLE=<ID=query${q + 1},Description="Original sequence identifier (URI encoded): ${encoded(query.id)}">`),
     ['#CHROM', 'POS', 'ID', 'REF', 'ALT', 'QUAL', 'FILTER', 'INFO', 'FORMAT', ...queries.map((_, q) => `query${q + 1}`)].join('\t'),
   ];
   // All metadata is ASCII because original identifiers are URI encoded.
   let bytes = lines.reduce((n, line) => n + line.length + 1, 0), previousEnd = 0;
-  for (const span of spans) {
-    const value = alleles(span), alternatives = [...new Set(value.samples.filter((a): a is string => a !== null && a !== value.ref))].sort();
-    // Opposing gap placements can spell exactly the reference after grouping.
-    // This is not a variant. Missing observations, however, cannot prove that.
-    if (!alternatives.length && value.samples.every(a => a === value.ref)) continue;
-    if (!alternatives.length) throw new Error('A variant has no fully observed query allele after combining or padding its locus; export a smaller region or the alignment instead.');
-    const start = positions[span.start], end = positions[span.end];
+  for (const value of loci) {
+    const alternatives = [...new Set(value.samples.filter((a): a is string => a !== null && a !== value.ref))].sort();
+    const start = value.start, end = start + value.ref.length;
     if (start < previousEnd || !value.ref || alternatives.some(a => !a)) throw new Error('VCF loci could not be represented without overlapping or empty alleles.');
     previousEnd = end;
     const genotypes = value.samples.map(a => a === null ? '.' : a === value.ref ? '0' : String(alternatives.indexOf(a) + 1));

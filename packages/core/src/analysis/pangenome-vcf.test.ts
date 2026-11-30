@@ -27,6 +27,12 @@ function read(text: string): { samples: string[]; rows: Row[] } {
     assert(pos - 1 >= previousEnd); previousEnd = pos - 1 + ref.length;
     const alt = alternatives.split(','); assert(/^[ACGT]+$/.test(ref));
     assert(alt.every(a => /^[ACGT]+$/.test(a) && a !== ref)); assert.equal(new Set(alt).size, alt.length);
+    // Independent normalization criteria: no removable shared suffix and no
+    // shared prefix unless trimming it would empty an allele. Position one is
+    // the sole left-extension boundary; unresolved reference extension fails.
+    const alleles = [ref, ...alt], allLong = alleles.every(a => a.length > 1);
+    if (pos > 1 || allLong) assert(new Set(alleles.map(a => a.at(-1))).size > 1, 'left-aligned/right-parsimonious');
+    if (allLong) assert(new Set(alleles.map(a => a[0])).size > 1, 'left-parsimonious');
     assert(calls.every(g => /^(\.|0|[1-9][0-9]*)$/.test(g)));
     const gt = calls.map(g => g === '.' ? null : Number(g));
     assert(gt.every(g => g === null || g <= alt.length));
@@ -59,7 +65,7 @@ describe('alignment-derived haploid VCF', () => {
   });
   it('pads insertions and deletions correctly at either end and does not split an internal indel', () => {
     const examples = [
-      ['--ACGT', 'TTACGT', 1, 'A', 'TTA'], ['ACGT--', 'ACGTTT', 4, 'T', 'TTT'],
+      ['--ACGT', 'TTACGT', 1, 'A', 'TTA'], ['ACGT--', 'ACGTTT', 3, 'G', 'GTT'],
       ['ACGT', '--GT', 1, 'ACG', 'G'], ['ACGT', 'AC--', 2, 'CGT', 'C'],
       ['AC--GT', 'ACTTGT', 2, 'C', 'CTT'], ['ACCCGT', 'A---GT', 1, 'ACCC', 'A'],
     ] as const;
@@ -69,6 +75,79 @@ describe('alignment-derived haploid VCF', () => {
       assert.deepEqual(rows, [{ pos, ref: expectedRef, alt: [alternate], gt: [1] }]);
       assert.equal(spell(ref.replaceAll('-', ''), rows, 0), query.replaceAll('-', ''));
     }
+  });
+  it('canonicalizes equivalent homopolymer and tandem-repeat indel placements', () => {
+    for (const [reference, repeat, offsets, expectedRef, alternate] of [
+      ['CAAAAAAG', 'A', [1, 2, 3, 4, 5, 6], 'CA', 'C'],
+      ['GCACACAT', 'CA', [1, 3, 5], 'GCA', 'G'],
+    ] as const) {
+      let expected: string | undefined;
+      for (const offset of offsets) {
+        const query = reference.slice(0, offset) + '-'.repeat(repeat.length) + reference.slice(offset + repeat.length);
+        const output = exportPangenomeVcf(graph({ ref: reference, query }));
+        expected ??= output;
+        assert.equal(output, expected, 'equivalent deletion alignment must have the same VCF');
+        const rows = read(output).rows;
+        assert.deepEqual(rows, [{ pos: 1, ref: expectedRef, alt: [alternate], gt: [1] }]);
+        assert.equal(spell(reference, rows, 0), query.replaceAll('-', ''));
+      }
+      expected = undefined;
+      for (const offset of offsets) {
+        const aligned = reference.slice(0, offset) + '-'.repeat(repeat.length) + reference.slice(offset);
+        const query = reference.slice(0, offset) + repeat + reference.slice(offset);
+        const output = exportPangenomeVcf(graph({ ref: aligned, query }));
+        expected ??= output;
+        assert.equal(output, expected, 'equivalent insertion alignment must have the same VCF');
+        const rows = read(output).rows;
+        assert.deepEqual(rows, [{ pos: 1, ref: alternate, alt: [expectedRef], gt: [1] }]);
+        assert.equal(spell(reference, rows, 0), query);
+      }
+    }
+  });
+  it('remerges multiallelic repeat events and remains a fixed point in normalized representation', () => {
+    const reference = 'C' + 'A'.repeat(8) + 'G';
+    const a = reference.slice(0, 8) + '-' + reference.slice(9);
+    const b = reference.slice(0, 5) + '--' + reference.slice(7);
+    const rows = read(exportPangenomeVcf(graph({ ref: reference, a, b, c: reference }))).rows;
+    assert.deepEqual(rows, [{ pos: 1, ref: 'CAA', alt: ['C', 'CA'], gt: [2, 1, 0] }]);
+    [a, b, reference].forEach((query, q) => assert.equal(spell(reference, rows, q), query.replaceAll('-', '')));
+    // Build an independent MSA from the emitted alleles and unchanged suffix.
+    const normalized = graph({ ref: reference, a: 'CA-' + reference.slice(3),
+      b: 'C--' + reference.slice(3), c: reference });
+    assert.deepEqual(read(exportPangenomeVcf(normalized)).rows, rows);
+  });
+  it('rebuilds complete haplotypes when a repeat shift jumps past a separate earlier variant', () => {
+    const reference = 'CAAAAAAAAAAG', a = 'CAAAAAAAAA-G', b = 'CAAAATAAAAAG';
+    const rows = read(exportPangenomeVcf(graph({ ref: reference, a, b }))).rows;
+    // The deletion alone would shift to [0,2), entirely before the SNP at 5.
+    // Merging only final overlapping REF spans would miss the crossed change.
+    assert.deepEqual(rows, [{ pos: 5, ref: 'AA', alt: ['A', 'AT'], gt: [1, 2] }]);
+    assert.equal(spell(reference, rows, 0), a.replaceAll('-', ''));
+    assert.equal(spell(reference, rows, 1), b);
+    const cis = read(exportPangenomeVcf(graph({ ref: 'CAAAAAAG', a: 'CAT-AAAG' }))).rows;
+    assert.deepEqual(cis, [{ pos: 3, ref: 'AA', alt: ['T'], gt: [1] }]);
+    assert.equal(spell('CAAAAAAG', cis, 0), 'CATAAAG');
+  });
+  it('retains missing genotypes from original and newly traversed normalization context', () => {
+    const value = graph({ ref: 'CAAAAAAG', a: 'CAAAAA-G', b: 'NAAAAAAG', c: '-AAAAAAG',
+      d: 'CAAAANAG', e: 'CAAAAAAG' }, { terminalGaps: 'missing' });
+    const rows = read(exportPangenomeVcf(value)).rows;
+    assert.deepEqual(rows, [{ pos: 1, ref: 'CA', alt: ['C'], gt: [1, null, null, null, 0] }]);
+    assert.equal(spell('CAAAAAAG', rows, 0), 'CAAAAAG');
+    assert.equal(spell('CAAAAAAG', rows, 4), 'CAAAAAAG');
+  });
+  it('refuses unresolved left context without changing the accepted alignment', () => {
+    const value = graph({ ref: 'NAAAAAG', a: 'NAAAA-G' }), before = JSON.stringify(value);
+    assert.throws(() => exportPangenomeVcf(value), /left normalization requires unresolved reference context/);
+    assert.equal(JSON.stringify(value), before);
+    assert.deepEqual(read(exportPangenomeVcf(graph({ ref: 'NACG', a: 'NATG' }))).rows,
+      [{ pos: 3, ref: 'C', alt: ['T'], gt: [1] }]);
+  });
+  it('normalizes a full-length homopolymer within the bounded export budget', () => {
+    const reference = 'C' + 'A'.repeat(249998) + 'G', query = reference.slice(0, -2) + '-G';
+    const rows = read(exportPangenomeVcf(graph({ ref: reference, query }))).rows;
+    assert.deepEqual(rows, [{ pos: 1, ref: 'CA', alt: ['C'], gt: [1] }]);
+    assert.equal(spell(reference, rows, 0), query.replaceAll('-', ''));
   });
   it('combines overlapping padded deletions, insertions and SNVs into one faithful locus', () => {
     const value = graph({ ref: 'AC--GTT', a: 'ATGGGTT', b: 'A----TT', c: 'AC--GTT' });

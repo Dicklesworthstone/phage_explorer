@@ -30,7 +30,9 @@ bun scripts/pangenome.ts export --experiment experiment.json --format FORMAT --o
 
 VCF: alignment-derived haploid calls; missing coverage is not a reference call. No QUAL,
 read depth or filter PASS is invented. Export reference-fasta from the same experiment
-for the matching reference contig. Alleles are not repeat-left-normalized; no gVCF.
+for the matching reference contig. Alleles are left-aligned and parsimonious per combined
+locus; complex locus decomposition remains alignment-dependent. No gVCF. Unresolved
+reference normalization context fails; unknown query context stays a missing genotype.
 
 Input: 2-24 DNA sequences in FASTA or pangenome dataset JSON (not GenBank).
 provided: use an existing multiple-sequence alignment; equal lengths alone do not establish homology.
