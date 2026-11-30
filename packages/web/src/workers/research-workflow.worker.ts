@@ -1,7 +1,7 @@
 /** Private input parsing and CDS analysis stay off the UI thread. No network operations. */
 import { importLocalGenomes, type GenomeInput, type LocalGenome, type GenomeImportResult } from '../../../core/src/genome-import';
 import { createReferenceCodonExperiment, referenceGenomeFromPhage, type ReferenceCodonOptions } from '../../../core/src/analysis/codon-reference';
-import type { AnalysisRecord } from '../../../core/src/analysis-result';
+import { parseAnalysisRecord, type AnalysisRecord } from '../../../core/src/analysis-result';
 import { COMMAND_LIMITS, parseCommandTape, serializeCommandPlan, type CommandPlan } from '../../../core/src/command-session';
 import type { ResearchRecordingResult, ResearchTapeInspection } from '../../../tui/src/research-replay';
 import type { ComparisonGenomeInput, GenomeComparisonOptions } from '../../../comparison/src/comparison-experiment';
@@ -19,6 +19,8 @@ import { searchSpacerReferences, createSpacerRecord, type SpacerGenome, type Spa
   type SpacerSearchOptions } from '../../../core/src/analysis/spacer-reference';
 
 export type ResearchWorkerRequest = { type: 'parse'; input: GenomeInput } |
+  { type: 'experiment-inspect'; content: string } |
+  { type: 'experiment-replay'; content: string; format: 'json' | 'tsv' | 'fasta' | 'none' } |
   { type: 'plan-review'; content: string } |
   { type: 'plan-fork'; content: string; name: string } |
   { type: 'plan-edit'; content: string; edit: ResearchPlanEdit } |
@@ -39,6 +41,8 @@ export type ResearchWorkerRequest = { type: 'parse'; input: GenomeInput } |
   { type: 'restriction-digest-replay'; content: string } |
   { type: 'exact-repeats'; genome: LocalGenome; options: ResolvedExactRepeatOptions };
 export type ResearchWorkerResult = { type: 'parsed'; result: GenomeImportResult } | { type: 'analysis'; record: AnalysisRecord } |
+  { type: 'experiment-inspected'; record: AnalysisRecord; inputSha256: string } |
+  { type: 'experiment-replayed'; record: AnalysisRecord; inputSha256: string; exportText: string | null; formats: Array<'json' | 'tsv' | 'fasta'> } |
   { type: 'plan-reviewed'; plan: CommandPlan; genomes: ResearchTapeInspection['genomes'] } |
   { type: 'plan-recorded'; result: ResearchRecordingResult & { allResultsJson: string } };
 
@@ -118,6 +122,18 @@ async function editPlan(content: string, edit: ResearchPlanEdit): Promise<Resear
 }
 
 export async function executeResearchRequest(request: ResearchWorkerRequest): Promise<ResearchWorkerResult> {
+  if (request.type === 'experiment-inspect') {
+    if (typeof request.content !== 'string' || request.content.length > COMMAND_LIMITS.bytes
+      || new TextEncoder().encode(request.content).length > COMMAND_LIMITS.bytes) throw new Error('Standalone experiment exceeds the 10 MiB limit.');
+    const record = await parseAnalysisRecord(request.content.replace(/^\uFEFF/, ''));
+    const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(request.content));
+    const inputSha256 = Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, '0')).join('');
+    return { type: 'experiment-inspected', record, inputSha256 };
+  }
+  if (request.type === 'experiment-replay') {
+    const { replayAnalysisRecord } = await import('../../../core/src/analysis-replay');
+    return { type: 'experiment-replayed', ...await replayAnalysisRecord(request.content, request.format) };
+  }
   if (request.type === 'plan-review') return reviewPlan(request.content);
   if (request.type === 'plan-edit') return editPlan(request.content, request.edit);
   if (request.type === 'plan-fork') {

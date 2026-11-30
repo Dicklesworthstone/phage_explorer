@@ -36,6 +36,7 @@ import { downloadString } from '../../utils/export';
 import { readLocalTextFile } from '../../utils/fileSystem';
 import { AnalysisRecordDetails } from './primitives/OverlayProvenance';
 import { SavedResearchPanel } from './SavedResearchPanel';
+import { ResearchExperimentPanel } from './ResearchExperimentPanel';
 import { GENOME_COMPARISON_METHOD, GENOME_COMPARISON_LIMITS, DEFAULT_GENOME_COMPARISON_OPTIONS, type ComparisonGenomeInput } from '../../../../comparison/src/comparison-experiment';
 import type { GenomeComparisonResult } from '../../../../comparison/src/types';
 import { SYNTENY_EXPERIMENT_METHOD, exportSyntenyTsv, type SyntenyExperiment } from '../../../../comparison/src/synteny-experiment';
@@ -883,6 +884,7 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
   };
   return <section aria-label="Saved research workflows" style={{ borderTop: '1px solid var(--color-border)', paddingTop: '1rem', display: 'grid', gap: '.7rem' }}>
     <h3>Saved research workflows</h3>
+    <ResearchExperimentPanel disabled={busy || active} />
     <p>Record explicit navigation, complete genome comparisons, annotation-order synteny, RNA pairing intervals, self/pairwise dot plots, restriction digests, mosaic reference similarity, sourced spacer comparisons, GC skew, repeats, reference-backed or illustrative single-genome CDS, multi-genome pangenomes and their linked phylogenies below, save their private inputs, and replay with fresh result verification. Actions in other panels are not recorded. Import every required query and reference genome before starting; nothing is uploaded.</p>
     <SavedResearchPanel kind="workflow" suggestedName={state.tape.name} disabled={busy || active}
       capture={state.tape.commands.length && !active ? workflow.commands.export : null} restore={restoreLocal} onActivityChange={setLibraryBusy} />

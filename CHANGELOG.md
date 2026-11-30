@@ -6,6 +6,25 @@ All notable changes to [Phage Explorer](https://github.com/Dicklesworthstone/pha
 
 ## Unreleased
 
+### Standalone experiments in the browser and shared genomic replay
+
+- Open a standalone analysis record directly in the browser research workspace.
+  Inspect the exact captured inputs, complete result fields and evidence without
+  running its method or changing the explorer and command workflow.
+- Explicitly recompute through the shared browser/native dispatcher; require the
+  complete replayed record and original input digest to agree before accepting
+  verified output. Keep the original JSON separately available, including its
+  whitespace and UTF-8 byte-order mark.
+- Save original or verified JSON as local experiment snapshots and transfer them
+  in research collections. Reopening starts with integrity inspection and
+  requires a new explicit numerical verification. Preserve accepted evidence
+  through cancellation, timeout, worker failure and rejected replacement.
+  [Browser controls and exports](README.md#open-standalone-experiments-in-the-browser).
+- Extend generic replay to complete genome comparisons, alignment pangenomes,
+  aligned-DNA phylogenies and Non-B DNA motifs. Retain supported JSON/TSV/FASTA
+  projections across the existing methods.
+  [Shared replay implementation](https://github.com/Dicklesworthstone/phage_explorer/commit/b71902844bfac973db0355b534fbd51a054abefc).
+
 ### Measured third-order epistasis
 
 - Accept triple substitutions and calculate WT-referenced eight-genotype

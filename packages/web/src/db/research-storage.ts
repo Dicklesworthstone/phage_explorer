@@ -9,6 +9,7 @@ import { WORKFLOW_RESULTS_LIMITS } from '../../../core/src/workflow-results';
  * explicit replay establishes numerical verification.
  */
 export const RESEARCH_SNAPSHOT_TYPES = {
+  experiment: { title: 'standalone experiments', format: 'phage-explorer-analysis', methods: [] },
   genomes: { title: 'local genome workspaces', format: 'phage-explorer-local-genomes', methods: [] },
   workflow: { title: 'command workflows', format: 'phage-explorer-commands', methods: [] },
   'workflow-results': { title: 'complete workflow results', format: 'phage-explorer-workflow-results', methods: [] },
@@ -131,7 +132,7 @@ export function validateResearchSnapshotContent(kind: ResearchSnapshotKind, cont
   if (content.length > limit) throw new Error(`Snapshot exceeds ${limit / (1024 * 1024)} MiB. Export a smaller experiment.`);
   const bytes = new TextEncoder().encode(content).length;
   if (bytes > limit) throw new Error(`Snapshot exceeds ${limit / (1024 * 1024)} MiB. Export a smaller experiment.`);
-  const value: unknown = JSON.parse(content);
+  const value: unknown = JSON.parse(kind === 'experiment' ? content.replace(/^\uFEFF/, '') : content);
   if (!object(value) || value.version !== 1) throw new Error('Unsupported saved research format/version.');
   const definition = RESEARCH_SNAPSHOT_TYPES[kind];
   const methods: readonly string[] = definition.methods;

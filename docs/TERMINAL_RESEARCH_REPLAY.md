@@ -98,10 +98,14 @@ the full captured inputs and results.
 | **U** from a workflow pane | Return to the accepted standalone experiment |
 | **Esc** during work | Cancel the owned operation; a late reply cannot replace accepted evidence |
 
-The replay engine is shared with `phage-explorer workflow replay-experiment`.
-It supports the same methods and versions, including circular digests and exact
-repeats, RNA interval pairing, attachment/excision products, supplied measured
-assays, reference comparisons and supported protein evidence. Unsupported
+The replay engine is shared with `phage-explorer workflow replay-experiment`
+and the browser's standalone experiment workspace. It supports the same methods
+and versions, including complete genome comparisons, alignment pangenomes,
+aligned-DNA phylogenies (including pangenome-backed and masked versions), Non-B DNA
+motifs, circular digests and exact repeats, RNA interval pairing,
+attachment/excision products, supplied measured assays, reference comparisons and
+supported protein evidence. Comparison, pangenome and phylogeny records provide
+complete JSON; Non-B DNA also provides candidate-coordinate TSV. Unsupported
 methods remain inspectable and can be copied as original JSON; they cannot
 be marked numerically verified. Not every method has a TSV or FASTA projection.
 An unsupported export fails before creating a destination.

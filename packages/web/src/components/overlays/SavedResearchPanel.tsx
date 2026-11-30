@@ -101,6 +101,7 @@ export function SavedResearchPanel({ kind, suggestedName, capture, restore, disa
         return kind === 'genomes' ? 'Saved genomes parsed. Review and explicitly add them to the explorer.'
           : kind === 'workflow' ? 'Saved workflow loaded for review. No recorded commands were run.'
           : kind === 'workflow-results' ? 'Saved complete results loaded for inspection. Integrity and sources checked; numerical results have not been recomputed. No commands ran.'
+          : kind === 'experiment' ? 'Saved standalone experiment loaded for inspection. Integrity checked; numerical results have not been recomputed. Choose Verify standalone experiment to run the method.'
           : kind === 'views' ? 'Named views loaded. Restore a view to verify its original genome and annotations.'
           : 'Saved experiment recomputed and verified by its analysis pipeline.';
       })}>Open saved snapshot</button>

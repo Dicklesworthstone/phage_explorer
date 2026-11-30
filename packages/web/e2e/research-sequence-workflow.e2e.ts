@@ -4,7 +4,9 @@ import { resolve } from 'node:path';
 import { createServer, loadConfigFromFile, mergeConfig, type InlineConfig, type UserConfig } from 'vite';
 import { parseCommandTape, parseCommandPlan, serializeCommandTape, serializeCommandPlan, type CommandPlan } from '../../core/src/command-session';
 import { importLocalGenomes, exportLocalGenomeBundle } from '../../core/src/genome-import';
-import { analysisJson, createAnalysisRecord, parseAnalysisRecord } from '../../core/src/analysis-result';
+import { analysisJson, createAnalysisRecord, parseAnalysisRecord, serializeAnalysisRecord } from '../../core/src/analysis-result';
+import { createRestrictionDigestRecord } from '../../core/src/analysis/restriction-digest';
+import { reconstructProphageExcision, createProphageExcisionRecord, type ProphageExcisionInput } from '../../core/src/analysis/prophage-excision';
 import { parseWorkflowResults, workflowAnalysisAt } from '../../core/src/workflow-results';
 import type { SpacerLibrary, ReferenceSpacerHit } from '../../core/src/analysis/spacer-reference';
 import type { RNAStructureAnalysis } from '../../core/src/analysis/rna-structure';
@@ -105,7 +107,7 @@ const test = base.extend<{ workflowFixture: void }>({
                 super(url, options);
                 this.addEventListener('message', event => {
                   const type = event.data?.result?.type;
-                  if (!(window.holdWorkflowReply && ['analysis', 'plan-recorded', 'plan-reviewed'].includes(type))
+                  if (!(window.holdWorkflowReply && ['analysis', 'plan-recorded', 'plan-reviewed', 'experiment-replayed'].includes(type))
                     && !(window.holdWorkflowParseReply && type === 'parsed')) return;
                   window.holdWorkflowReply = false;
                   window.holdWorkflowParseReply = false;
@@ -1102,4 +1104,118 @@ test('records non-B sequence candidates, preserves accepted evidence through dra
   await expect(page.getByRole('alert')).toContainText('Step 1 (overlay.nonBDNA)');
   await expect(page.getByRole('alert')).toContainText('differs');
   expect(await download(page, 'Export complete workflow results JSON')).toBe(archiveText);
+});
+
+
+test('standalone experiment JSON survives inspection, explicit verification and saved reopening beside an existing workflow', async ({ page }) => {
+  await start(page);
+  await page.getByRole('combobox', { name: 'Workflow digest topology', exact: true }).selectOption('circular');
+  await page.getByRole('button', { name: 'Run and record restriction digest', exact: true }).click();
+  await recorded(page, 1);
+  await page.getByRole('button', { name: 'Stop workflow recording', exact: true }).click();
+  const workflow = await download(page, 'Export research workflow');
+  const resultId = await page.getByTestId('workflow-result').getAttribute('data-result-id');
+  const ids = await page.evaluate(() => [...(window as unknown as WorkflowFixture).workflowIds]);
+  const record = await createRestrictionDigestRecord('GAATTCAA', { enzymes: ['EcoRI'], topology: 'circular' },
+    { accession: 'PRIVATE_STANDALONE', source: 'local' });
+  const original = '\uFEFF \n' + JSON.stringify(record) + '\r\n';
+  const panel = page.getByRole('region', { name: 'Standalone experiments', exact: true });
+  await panel.getByLabel('Open standalone experiment JSON (up to 10 MiB)', { exact: true })
+    .setInputFiles({ name: 'private-digest.json', mimeType: 'application/json', buffer: Buffer.from(original) });
+  await expect(panel.getByTestId('standalone-experiment')).toHaveAttribute('data-result-id', record.resultId);
+  await expect(panel.getByTestId('standalone-verification-state')).toContainText('numerical results not recomputed');
+  await expect(panel.getByRole('button', { name: 'Export verified experiment JSON', exact: true })).toBeDisabled();
+  expect(await page.evaluate(() => (window as unknown as WorkflowFixture).workflowRequestTypes.filter(type => type.startsWith('experiment-'))))
+    .toEqual(['experiment-inspect']);
+  await panel.getByRole('combobox', { name: 'Inspect experiment content', exact: true }).selectOption('field:fragments');
+  await expect(panel.getByTestId('standalone-experiment-content')).toContainText('"length": 8');
+  await expect(panel.getByTestId('standalone-experiment-content')).toContainText('"wrapsOrigin": true');
+  expect(await download(page, 'Export original experiment JSON')).toBe(original);
+  await panel.getByRole('button', { name: 'Verify standalone experiment', exact: true }).click();
+  await expect(panel.getByTestId('standalone-verification-state')).toContainText('Verified by fresh numerical replay');
+  expect(await download(page, 'Export verified experiment JSON')).toBe(serializeAnalysisRecord(record));
+  expect(await download(page, 'Export verified experiment TSV')).toContain('1\t1\t8\ttrue\n');
+  await expect(panel.getByRole('button', { name: 'Export verified experiment FASTA', exact: true })).toHaveCount(0);
+  expect(await download(page, 'Export research workflow')).toBe(workflow);
+  await expect(page.getByTestId('workflow-result')).toHaveAttribute('data-result-id', resultId!);
+  expect(await page.evaluate(() => (window as unknown as WorkflowFixture).workflowIds)).toEqual(ids);
+
+  const library = panel.locator('details[aria-label="Saved standalone experiments"]');
+  await library.locator('summary').click();
+  await library.getByLabel('Snapshot name', { exact: true }).fill('Original private digest');
+  await library.getByRole('button', { name: 'Save snapshot locally', exact: true }).click();
+  await expect(library.getByRole('status')).toContainText('Saved an immutable local snapshot');
+  expect(await download(page, 'Export original experiment JSON')).toBe(original);
+
+  await page.reload();
+  await expect(page.getByRole('button', { name: 'Start workflow recording', exact: true })).toBeEnabled();
+  await expect(panel.getByTestId('standalone-experiment')).toHaveCount(0);
+  await library.locator('summary').click();
+  const saved = library.getByRole('combobox', { name: 'Saved snapshot', exact: true });
+  const option = saved.locator('option').filter({ hasText: 'Original private digest' });
+  await expect(option).toHaveCount(1);
+  await saved.selectOption((await option.getAttribute('value'))!);
+  await library.getByRole('button', { name: 'Open saved snapshot', exact: true }).click();
+  await expect(panel.getByTestId('standalone-verification-state')).toContainText('numerical results not recomputed');
+  await expect(library.getByRole('status')).toContainText('loaded for inspection');
+  await expect(panel.getByRole('button', { name: 'Export verified experiment JSON', exact: true })).toBeDisabled();
+  expect(await page.evaluate(() => (window as unknown as WorkflowFixture).workflowRequestTypes.filter(type => type.startsWith('experiment-'))))
+    .toEqual(['experiment-inspect']);
+  expect(await download(page, 'Export original experiment JSON')).toBe(original);
+});
+
+test('standalone experiment verification cancellation and forged results preserve the accepted original', async ({ page }) => {
+  const record = await createRestrictionDigestRecord('GAATTCAA', { enzymes: ['EcoRI'], topology: 'circular' });
+  const original = serializeAnalysisRecord(record), panel = page.getByRole('region', { name: 'Standalone experiments', exact: true });
+  const input = panel.getByLabel('Open standalone experiment JSON (up to 10 MiB)', { exact: true });
+  await input.setInputFiles({ name: 'accepted.json', mimeType: 'application/json', buffer: Buffer.from(original) });
+  await expect(panel.getByTestId('standalone-experiment')).toHaveAttribute('data-result-id', record.resultId);
+  await panel.getByRole('button', { name: 'Verify standalone experiment', exact: true }).click();
+  await expect(panel.getByTestId('standalone-verification-state')).toContainText('Verified by fresh numerical replay');
+  await page.evaluate(() => { const fixture = window as unknown as WorkflowFixture; fixture.holdWorkflowReply = true; fixture.workflowReplyHeld = false; });
+  await panel.getByRole('button', { name: 'Verify standalone experiment', exact: true }).click();
+  await expect.poll(() => page.evaluate(() => (window as unknown as WorkflowFixture).workflowReplyHeld)).toBe(true);
+  await panel.getByRole('button', { name: 'Cancel standalone experiment operation', exact: true }).click();
+  await page.evaluate(() => (window as unknown as WorkflowFixture).releaseWorkflowReply());
+  await expect(panel.getByTestId('standalone-verification-state')).toContainText('Verified by fresh numerical replay');
+  expect(await download(page, 'Export verified experiment JSON')).toBe(original);
+
+  const forged = structuredClone(record);
+  forged.fields.fragments.value = [{ start: 1, end: 1, length: 999, wrapsOrigin: true }];
+  const rehashed = await createAnalysisRecord(forged), changed = ' \n' + JSON.stringify(rehashed);
+  await input.setInputFiles({ name: 'false-claim.json', mimeType: 'application/json', buffer: Buffer.from(changed) });
+  await expect(panel.getByTestId('standalone-experiment')).toHaveAttribute('data-result-id', rehashed.resultId);
+  await expect(panel.getByTestId('standalone-verification-state')).toContainText('numerical results not recomputed');
+  await panel.getByRole('combobox', { name: 'Inspect experiment content', exact: true }).selectOption('field:fragments');
+  await expect(panel.getByTestId('standalone-experiment-content')).toContainText('999');
+  await panel.getByRole('button', { name: 'Verify standalone experiment', exact: true }).click();
+  await expect(panel.getByRole('alert')).toContainText('Recomputed restriction');
+  await expect(panel.getByRole('button', { name: 'Export verified experiment JSON', exact: true })).toBeDisabled();
+  expect(await download(page, 'Export original experiment JSON')).toBe(changed);
+  await input.setInputFiles({ name: 'invalid.json', mimeType: 'application/json', buffer: Buffer.from('{invalid') });
+  await expect(panel.getByRole('alert')).toBeVisible();
+  await expect(panel.getByTestId('standalone-experiment')).toHaveAttribute('data-result-id', rehashed.resultId);
+  expect(await download(page, 'Export original experiment JSON')).toBe(changed);
+});
+
+test('standalone circular excision replays into exact reconstructed FASTA products', async ({ page }) => {
+  const input: ProphageExcisionInput = {
+    format: 'phage-explorer-prophage-excision', version: 1,
+    locus: { name: 'Origin-crossing arithmetic control', accession: null, sequence: 'TTGATTAACCGACG', topology: 'circular',
+      source: { kind: 'local', reference: 'Declared synthetic arithmetic fixture', version: '1', license: null } },
+    attL: { start: 10, end: 12, strand: '+', evidence: 'Declared GA core' },
+    attR: { start: 2, end: 4, strand: '+', evidence: 'Declared GA core' },
+  };
+  const record = await createProphageExcisionRecord(input, reconstructProphageExcision(input, { flankLength: 2 }));
+  const panel = page.getByRole('region', { name: 'Standalone experiments', exact: true });
+  await panel.getByLabel('Open standalone experiment JSON (up to 10 MiB)', { exact: true })
+    .setInputFiles({ name: 'excision.json', mimeType: 'application/json', buffer: Buffer.from(serializeAnalysisRecord(record)) });
+  await expect(panel.getByTestId('standalone-experiment')).toHaveAttribute('data-result-id', record.resultId);
+  await panel.getByRole('button', { name: 'Verify standalone experiment', exact: true }).click();
+  await expect(panel.getByTestId('standalone-verification-state')).toContainText('Verified by fresh numerical replay');
+  const fasta = await download(page, 'Export verified experiment FASTA');
+  expect(fasta.trimEnd().split(/^>/m).filter(Boolean).map(part => part.split('\n').slice(1).join(''))).toEqual(['GACGTT', 'GATTAACC']);
+  expect(fasta).toContain('>excised_phage topology=circular');
+  expect(fasta).toContain('source_origin_start0=2');
+  expect(fasta).toContain(record.resultId);
 });

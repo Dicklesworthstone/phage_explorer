@@ -24,12 +24,14 @@ export interface OpenFileOptions {
 /** Read private input with bounded bytes and strict UTF-8 decoding. File.text()
  * silently replaces malformed bytes, changing the identifiers and source text
  * that later become part of a saved experiment. Cancellation settles promptly
- * even when the browser's underlying read cannot be interrupted.
+ * even when the browser's underlying read cannot be interrupted. Opt into
+ * preserving a leading BOM when an export must retain the original UTF-8 bytes.
  */
 export function readLocalTextFile(
   file: Pick<Blob, 'size' | 'arrayBuffer'>,
   maximumBytes: number,
   signal: AbortSignal,
+  preserveByteOrderMark = false,
 ): Promise<string> {
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -53,7 +55,7 @@ export function readLocalTextFile(
       if (settled) return;
       if (!bytes || bytes.byteLength !== size) throw new Error('The local file read was incomplete or its size changed. Choose the file again.');
       let content: string;
-      try { content = new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
+      try { content = new TextDecoder('utf-8', { fatal: true, ignoreBOM: preserveByteOrderMark }).decode(bytes); }
       catch { throw new Error('The selected file contains invalid UTF-8. Re-export it as UTF-8 before importing.'); }
       finish(content);
     }).catch(error => finish(undefined, error instanceof Error ? error : new Error(String(error))));

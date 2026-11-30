@@ -1194,3 +1194,53 @@ describe('saved standalone RNA, spacer and mosaic experiments', () => {
     assert.equal((await reopened.read(saved[0].id, 'rna')).content, serializeAnalysisRecord(rna.record));
   }));
 });
+
+
+describe('standalone experiment snapshots', () => {
+  it('preserves a BOM and all original whitespace through save, reopening and collection transfer without numerical replay', async () => {
+    const record = await createAnalysisRecord({
+      method: { id: 'unimplemented-fixture-method', version: '1', implementation: 'Inspection-only routing fixture' },
+      inputs: [{ id: 'source', accession: 'PRIVATE_α', source: 'local', description: 'Private supplied source', data: 'ACGT' }],
+      parameters: {}, seed: null, references: [],
+      fields: { claimedCount: { kind: 'sequence-score', label: 'Unverified stored claim', value: 999, units: 'count',
+        coverage: { available: 4, total: 4, unit: 'bases' }, limitations: ['Intentionally unsupported numerical claim for storage testing.'] } },
+    });
+    const original = '\uFEFF \n' + JSON.stringify(record) + '\r\n';
+    assert.equal(validateResearchSnapshotContent('experiment', original), new TextEncoder().encode(original).length);
+    assert.equal(researchSnapshotByteLimit('experiment'), RESEARCH_STORAGE_LIMITS.snapshotBytes);
+    let collection = '';
+    await fixture(async ({ store }) => {
+      const saved = await store.save('experiment', 'Original standalone α', original);
+      const reopened = new ResearchStorage('isolated-test');
+      assert.equal((await reopened.read(saved.id, 'experiment')).content, original);
+      assert.equal((await reopened.read(saved.id, 'experiment')).bytes, new TextEncoder().encode(original).length);
+      await assert.rejects(reopened.read(saved.id, 'workflow'), /another panel/);
+      collection = await reopened.exportCollection();
+      const parsed = await parseResearchCollection(collection);
+      assert.equal(parsed.snapshots[0].kind, 'experiment');
+      assert.equal(parsed.snapshots[0].content, original);
+      assert.equal(JSON.parse(parsed.snapshots[0].content.replace(/^\uFEFF/, '')).fields.claimedCount.value, 999);
+    });
+    await fixture(async ({ store }) => {
+      await store.importCollection(await store.previewCollection(collection));
+      const [saved] = await store.list('experiment');
+      assert.equal((await store.read(saved.id, 'experiment')).content, original);
+      assert.equal(await store.exportCollection(), collection);
+    });
+  });
+
+  it('keeps existing file-reader decoding while explicitly preserving original experiment BOM bytes', async () => {
+    const original = '\uFEFF \n{"private":"α"}\r\n', bytes = new TextEncoder().encode(original);
+    const file = { size: bytes.length, arrayBuffer: async () => bytes.slice().buffer };
+    assert.equal(await readLocalTextFile(file, 1024, new AbortController().signal), original.slice(1));
+    assert.equal(await readLocalTextFile(file, 1024, new AbortController().signal, true), original);
+  });
+
+  it('retains the ordinary byte quota and refuses unrelated formats for generic experiment routing', () => {
+    assert.throws(() => validateResearchSnapshotContent('experiment', content), /does not match/);
+    const maximum = RESEARCH_STORAGE_LIMITS.snapshotBytes;
+    const header = JSON.stringify({ format: 'phage-explorer-analysis', version: 1 });
+    assert.equal(validateResearchSnapshotContent('experiment', header + ' '.repeat(maximum - header.length)), maximum);
+    assert.throws(() => validateResearchSnapshotContent('experiment', '\uFEFF' + header + ' '.repeat(maximum - header.length)), /10 MiB/);
+  });
+});

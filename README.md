@@ -1706,6 +1706,54 @@ the plan that produced them until the edited plan completes. Downloads include
 the embedded private genome and reference inputs; this workflow does not upload
 them or automatically save them to browser storage.
 
+### Open standalone experiments in the browser
+
+In **Local genomes: import or export** → **Saved research workflows**, use
+**Open a standalone experiment** to load a `phage-explorer-analysis` JSON file
+exported by a browser research panel or native command. The file contains its
+captured inputs, method, parameters and result fields; it does not require a
+catalog lookup, genome admission or a command tape.
+
+Opening checks content integrity and exposes the original record for inspection.
+Choose a result field, captured input, method parameters or reference description
+in **Inspect experiment content**. **Experiment inputs and evidence** shows the
+source declarations, coverage, units, assumptions and limitations. The preview
+is bounded to 20,000 characters; the original JSON export retains the full file.
+
+Choose **Verify standalone experiment** to recompute the saved method from its
+exact captured inputs in a cancellable worker. A successful replay must match the
+complete saved record before verified JSON or supported TSV/FASTA exports become
+available. Genome comparisons, alignment pangenomes (including annotated graphs),
+aligned-DNA phylogenies (including pangenome-backed and masked versions) and Non-B
+DNA motifs use the same shared replay engine as the terminal, alongside the
+existing supported assays, sequence analyses and reference comparisons.
+
+| Experiment | Generic verified exports |
+|---|---|
+| Complete genome comparison | JSON |
+| Alignment pangenome | JSON |
+| Aligned-DNA neighbor-joining phylogeny | JSON |
+| Non-B DNA motifs | JSON and candidate-coordinate TSV |
+| Attachment integration or prophage excision | JSON and reconstructed-product FASTA |
+
+Other methods expose only their implemented projections. An unsupported method
+can still be inspected and exported as its original JSON, but cannot be labeled
+numerically verified. Verification checks reproducibility; it does not authenticate
+source declarations or establish biological validity.
+
+**Export original experiment JSON** preserves the original UTF-8 text, including
+whitespace and a byte-order mark when present. A failed or cancelled operation
+preserves the preceding accepted experiment and verified output. Standalone work
+retains the explorer selection, workflow recordings, drafts and complete results.
+
+Select **Original experiment JSON** or **Verified experiment JSON** under
+**Snapshot content**, then use **Saved standalone experiments on this device** →
+**Save snapshot locally** to keep a local copy. Snapshots also travel in exported
+research collections. Reopening performs integrity inspection and requires
+explicit verification again. Each experiment is limited to 10 MiB; snapshots share
+the existing 64 MiB / 64-snapshot quota. Opening, replay and local saving do not
+upload or sync the file.
+
 ### Inspect and save complete workflow-result archives
 
 In **Saved research workflows** → **Complete workflow results**, load a
