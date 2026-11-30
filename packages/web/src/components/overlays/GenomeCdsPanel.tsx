@@ -5,12 +5,15 @@ import { useLocalGenomes } from '../../db/local-genomes';
 import { readLocalTextFile } from '../../utils/fileSystem';
 import { downloadString } from '../../utils/export';
 import { GenomeCdsSession, type GenomeCdsSelection, type GenomeCdsDownloadKind, type GenomeCdsWorkResult } from '../../workers/GenomeCdsSession';
+import { SavedResearchPanel } from './SavedResearchPanel';
+import { replaySavedResearch } from '../../db/research-storage';
 
 const PAGE_SIZE = 25;
 const preview = (value: string | null) => value === null ? '—' : value.length > 200 ? value.slice(0, 200) + '…' : value;
 
-export function GenomeCdsResults({ value, page = 0, busy = false, onPage = () => {}, onExport = () => {} }: {
+export function GenomeCdsResults({ value, origin = 'selection', page = 0, busy = false, onPage = () => {}, onExport = () => {} }: {
   value: GenomeCdsWorkResult;
+  origin?: 'selection' | 'standalone';
   page?: number;
   busy?: boolean;
   onPage?: (page: number) => void;
@@ -22,6 +25,9 @@ export function GenomeCdsResults({ value, page = 0, busy = false, onPage = () =>
   const first = currentPage * PAGE_SIZE, rows = result.rows.slice(first, first + PAGE_SIZE);
   return <section aria-label="Accepted CDS export" data-testid="genome-cds-result" data-result-id={record.resultId}>
     <h4>{verified ? 'Verified saved CDS export' : 'Prepared CDS export'}: {preview(result.source.name)}</h4>
+    <p data-testid="genome-cds-origin">{origin === 'standalone'
+      ? 'Standalone saved experiment. Its embedded source owns these results; explorer inputs and selection are unchanged.'
+      : 'Selected local genome. These results belong to the exact imported source shown below.'}</p>
     <p>{result.summary.selectedCds} selected / {result.summary.mappedCds} mapped CDS.{' '}
       {result.summary.cdsAvailable} DNA available / {result.summary.cdsUnavailable} unavailable;{' '}
       {result.summary.proteinsAvailable} proteins available / {result.summary.proteinsUnavailable} unavailable.</p>
@@ -72,12 +78,13 @@ export function GenomeCdsResults({ value, page = 0, busy = false, onPage = () =>
   </section>;
 }
 
-/** Reuses only sources already held in the local-genome workspace. */
+/** New analyses use accepted local genomes; standalone replay owns its embedded source. */
 export function GenomeCdsPanel(): React.ReactElement {
   const genomes = useLocalGenomes(state => state.genomes);
   const currentId = usePhageStore(state => state.currentPhage?.localGenome?.contentId ?? '');
   const [selected, setSelected] = useState(currentId);
   const [page, setPage] = useState(0), [downloadError, setDownloadError] = useState<string | null>(null);
+  const [libraryBusy, setLibraryBusy] = useState(false);
   const session = useMemo(() => new GenomeCdsSession(() => new Worker(new URL('../../workers/genome-cds.worker.ts', import.meta.url), { type: 'module' })), []);
   const genome = genomes.find(item => item.phage.localGenome?.contentId === selected) ?? null;
   const scope = useMemo<GenomeCdsSelection | null>(() => genome ? {
@@ -85,7 +92,8 @@ export function GenomeCdsPanel(): React.ReactElement {
   } : null, [genome, currentId]);
   const snapshot = useSyncExternalStore(session.subscribe, session.getSnapshot, session.getSnapshot);
   const state = snapshot.scope === scope ? snapshot : null;
-  const accepted = state ? session.getAccepted(scope) : null;
+  const accepted = session.getAccepted(scope);
+  const busy = snapshot.busy || libraryBusy;
   useEffect(() => { session.activate(); return session.deactivate; }, [session]);
   useEffect(() => { session.setScope(scope); setPage(0); setDownloadError(null); }, [session, scope]);
   useEffect(() => {
@@ -106,11 +114,15 @@ export function GenomeCdsPanel(): React.ReactElement {
     setDownloadError(null);
     void session.run(scope, async signal => ({ kind: 'replay', content: await readLocalTextFile(file, GENOME_CDS_LIMITS.recordBytes, signal) }));
   };
+  const replayStandalone = (file: File | undefined) => {
+    if (!file) return;
+    setDownloadError(null);
+    void session.replayStandalone(signal => readLocalTextFile(file, GENOME_CDS_LIMITS.recordBytes, signal));
+  };
   const download = (kind: GenomeCdsDownloadKind) => {
-    if (!scope) return;
     try {
       const file = session.export(scope, kind);
-      if (!file) throw new Error('The selected genome changed or work is still running. Prepare the current source before exporting.');
+      if (!file) throw new Error('No current accepted CDS export is available, or work is still running. Prepare or reopen an experiment before exporting.');
       downloadString(file.content, file.filename, file.mimeType); setDownloadError(null);
     } catch (cause) { setDownloadError(cause instanceof Error ? cause.message : 'Could not export the CDS result.'); }
   };
@@ -118,10 +130,24 @@ export function GenomeCdsPanel(): React.ReactElement {
   return <section aria-label="Annotated CDS and proteome export" style={{ display: 'grid', gap: 'var(--space-2)' }}>
     <h3>Export annotated CDS and proteins</h3>
     <p>Prepare all mapped CDS from an imported genome, including joined and reverse-strand transcripts. Each annotation keeps its declared translation table.
+      Reopen a saved experiment directly from its embedded source, without first importing that genome.
       Work stays in this browser; no catalog or external service is needed.</p>
-    {!genomes.length && <p>Import an annotated genome above to prepare its CDS and protein sequences.</p>}
-    <label>CDS export genome <select aria-label="CDS export genome" value={selected} disabled={!genomes.length}
-      onChange={event => { session.cancel(); setSelected(event.target.value); }}>
+    <SavedResearchPanel kind="genome-cds" suggestedName={`${accepted?.experiment.result.source.name ?? 'Annotated genome'} · CDS and proteins`}
+      disabled={snapshot.busy} onActivityChange={setLibraryBusy}
+      capture={accepted ? () => {
+        const file = session.export(scope, 'json');
+        if (!file) throw new Error('The accepted source changed or CDS work is still running.');
+        return file.content;
+      } : null}
+      restore={(content, signal) => replaySavedResearch(signal, { run: () => session.replayStandalone(content),
+        cancel: session.cancel, error: () => session.getSnapshot().error })} />
+    <label>Reopen standalone CDS experiment JSON <input aria-label="Reopen standalone CDS experiment JSON" type="file" accept=".json,application/json"
+      disabled={busy} onChange={event => { const file = event.currentTarget.files?.[0]; event.currentTarget.value = ''; replayStandalone(file); }} /></label>
+    <p>Standalone reopening recomputes the exact saved source, selected CDS and proteins. It leaves imported genomes and the explorer selection unchanged.
+      Failed or cancelled replay preserves the previous accepted export.</p>
+    {!genomes.length && <p>Import an annotated genome above to prepare new CDS and protein sequences, or reopen a saved experiment here.</p>}
+    <label>CDS export genome <select aria-label="CDS export genome" value={selected} disabled={!genomes.length || libraryBusy}
+      onChange={event => setSelected(event.target.value)}>
       {!genomes.length && <option value="">No imported genomes</option>}
       {genomes.map(item => <option key={item.phage.localGenome!.contentId} value={item.phage.localGenome!.contentId}>
         {preview(item.phage.name)} · {preview(item.phage.accession)} · {item.phage.localGenome!.contentId.slice(0, 12)}
@@ -129,15 +155,15 @@ export function GenomeCdsPanel(): React.ReactElement {
     </select></label>
     {scope && genome && <p>Selected source: {preview(scope.input.name)} · {genome.sequence.length.toLocaleString()} bases. Content ID: <code>{scope.contentId}</code></p>}
     <div style={{ display: 'flex', gap: 'var(--space-2)', flexWrap: 'wrap' }}>
-      <button type="button" className="btn btn-primary" disabled={!scope || !state || state.busy} onClick={prepare}>Prepare CDS and protein export</button>
-      {state?.busy && <button type="button" className="btn" onClick={session.cancel}>Cancel CDS export</button>}
+      <button type="button" className="btn btn-primary" disabled={!scope || !state || busy} onClick={prepare}>Prepare CDS and protein export</button>
+      {snapshot.busy && <button type="button" className="btn" onClick={session.cancel}>Cancel CDS export</button>}
     </div>
     <label>Replay CDS export JSON <input aria-label="Replay CDS export JSON" type="file" accept=".json,application/json"
-      disabled={!scope || !state || state.busy} onChange={event => { const file = event.currentTarget.files?.[0]; event.currentTarget.value = ''; replay(file); }} /></label>
-    <p>Saved JSON is recomputed before acceptance and must match the selected genome's content ID. Failed or cancelled work preserves the last accepted export.
+      disabled={!scope || !state || busy} onChange={event => { const file = event.currentTarget.files?.[0]; event.currentTarget.value = ''; replay(file); }} /></label>
+    <p>Selection-matched replay must match the selected genome's content ID. Use standalone reopening above for another source.
       Limits: 10 MiB per input/output, 12,000 selected CDS and 8,000,000 extracted bases.</p>
-    <p role="status" data-testid="genome-cds-status">{state?.busy ? state.phase : state?.notice ?? 'Choose an imported local genome.'}</p>
-    {(state?.error || downloadError) && <p role="alert">{downloadError ?? state?.error}</p>}
-    {accepted && <GenomeCdsResults value={accepted} page={page} busy={state?.busy} onPage={setPage} onExport={download} />}
+    <p role="status" data-testid="genome-cds-status">{snapshot.busy ? snapshot.phase : snapshot.notice ?? 'Choose an imported local genome or reopen a standalone experiment.'}</p>
+    {(snapshot.error || downloadError) && <p role="alert">{downloadError ?? snapshot.error}</p>}
+    {accepted && <GenomeCdsResults value={accepted} origin={snapshot.acceptedOrigin ?? 'selection'} page={page} busy={busy} onPage={setPage} onExport={download} />}
   </section>;
 }

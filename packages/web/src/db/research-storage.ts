@@ -11,6 +11,7 @@ export const RESEARCH_SNAPSHOT_TYPES = {
   views: { title: 'named explorer views', format: 'phage-explorer-saved-views', methods: [] },
   'codon-reference': { title: 'reference experiments', format: 'phage-explorer-analysis', methods: ['reference-codon-adaptation'] },
   'codon-selection': { title: 'aligned CDS dN/dS experiments', format: 'phage-explorer-analysis', methods: ['aligned-codon-dnds'] },
+  'genome-cds': { title: 'CDS and protein exports', format: 'phage-explorer-analysis', methods: ['genome-annotated-cds-export'] },
   'protein-structure': { title: 'mapped protein experiments', format: 'phage-explorer-analysis', methods: ['mapped-protein-reference-evidence'] },
   'protein-alignment': { title: 'protein alignment experiments', format: 'phage-explorer-analysis', methods: ['supplied-protein-alignment-diversity'] },
   'protein-coordinates': { title: 'local protein geometry experiments', format: 'phage-explorer-analysis', methods: ['supplied-mmcif-protein-geometry'] },

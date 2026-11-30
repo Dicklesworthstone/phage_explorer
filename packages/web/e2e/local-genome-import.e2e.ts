@@ -861,6 +861,53 @@ test('local CDS and proteome export uses real workers, replays portable evidence
     await expect(result).toHaveAttribute('data-result-id', record.resultId);
     const workers = await page.evaluate(() => (window as unknown as { genomeCdsWorkerStats: () => { created: number; terminated: number } }).genomeCdsWorkerStats());
     expect(workers.created).toBeGreaterThanOrEqual(5); expect(workers.terminated).toBe(workers.created);
+
+    // A browser-produced export must reopen in a fresh session without first
+    // reconstructing a local workspace or changing the current catalog view.
+    await page.reload(); await expectExplorerIdentity(page, info);
+    overlay = await importPanel(page);
+    const explorerBefore = await page.getByRole('heading', { level: 1 }).textContent();
+    await expect(panel.getByLabel('CDS export genome', { exact: true })).toBeDisabled();
+    await expect(panel.getByLabel('Replay CDS export JSON', { exact: true })).toBeDisabled();
+    await panel.getByLabel('Reopen standalone CDS experiment JSON', { exact: true })
+      .setInputFiles({ name: 'portable-proteome.json', mimeType: 'application/json', buffer: Buffer.from(saved) });
+    await expect(status).toContainText('Verified standalone CDS replay');
+    await expect(result).toHaveAttribute('data-result-id', record.resultId);
+    await expect(result.getByTestId('genome-cds-origin')).toContainText('Standalone saved experiment');
+    expect(await downloadText(page, () => button('Export CDS analysis JSON').click())).toBe(saved);
+    expect(await downloadText(page, () => button('Export CDS DNA FASTA').click())).toBe(dna);
+    expect(await downloadText(page, () => button('Export protein FASTA').click())).toBe(proteins);
+    expect(await downloadText(page, () => button('Export CDS table TSV').click())).toBe(tsv);
+    await expect(page.getByRole('heading', { level: 1 })).toHaveText(explorerBefore!);
+    await expect(panel.getByLabel('CDS export genome', { exact: true })).toBeDisabled();
+    await panel.getByLabel('Reopen standalone CDS experiment JSON', { exact: true })
+      .setInputFiles({ name: 'damaged-proteome.json', mimeType: 'application/json', buffer: Buffer.from('{') });
+    await expect(panel.getByRole('alert')).toBeVisible();
+    await expect(status).toContainText('Previous accepted export preserved');
+    await expect(result).toHaveAttribute('data-result-id', record.resultId);
+
+    const local = panel.locator('details[aria-label="Saved CDS and protein exports"]');
+    await local.locator('summary').first().click();
+    await local.getByLabel('Snapshot name', { exact: true }).fill('Standalone proteome round trip');
+    await local.getByRole('button', { name: 'Save snapshot locally', exact: true }).click();
+    await expect(local).toContainText('Saved an immutable local snapshot');
+    const savedId = await local.getByRole('combobox', { name: 'Saved snapshot', exact: true }).inputValue();
+    expect(savedId).not.toBe('');
+    await page.reload(); await expectExplorerIdentity(page, info);
+    overlay = await importPanel(page);
+    await expect(result).toHaveCount(0);
+    await local.locator('summary').first().click();
+    await expect(local.getByRole('combobox', { name: 'Saved snapshot', exact: true })).toContainText('Standalone proteome round trip');
+    await local.getByRole('combobox', { name: 'Saved snapshot', exact: true }).selectOption(savedId);
+    await local.getByRole('button', { name: 'Open saved snapshot', exact: true }).click();
+    await expect(local).toContainText('Saved experiment recomputed and verified');
+    await expect(result).toHaveAttribute('data-result-id', record.resultId);
+    await expect(result.getByTestId('genome-cds-origin')).toContainText('Standalone saved experiment');
+    expect(await downloadText(page, () => button('Export protein FASTA').click())).toBe(proteins);
+    await expect(panel.getByLabel('CDS export genome', { exact: true })).toBeDisabled();
+    await expect(page.getByRole('heading', { level: 1 })).toHaveText(explorerBefore!);
+    const reopenedWorkers = await page.evaluate(() => (window as unknown as { genomeCdsWorkerStats: () => { created: number; terminated: number } }).genomeCdsWorkerStats());
+    expect(reopenedWorkers.created).toBeGreaterThanOrEqual(1); expect(reopenedWorkers.terminated).toBe(reopenedWorkers.created);
     expect(requests.some(request => request.includes('atgaaataattatttcat') || request.includes('ATGAAATAATTATTTCAT') || request.includes('CDS export alpha'))).toBe(false);
     expect(pageErrors).toEqual([]);
     await info.attach('cds-export-identities', { body: JSON.stringify({ resultId: record.resultId, workers, selectedCds: 2, proteinsAvailable: 1 }), contentType: 'application/json' });

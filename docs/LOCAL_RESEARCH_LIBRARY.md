@@ -11,6 +11,7 @@ room. Unsaved changes are not included in an earlier snapshot.
 | Panel | Snapshot contents | What Open does |
 |---|---|---|
 | Local genomes | Original FASTA/GenBank files and the selected local DNA/AA view, using the existing local bundle format | Reparse in the local worker and show the usual review/add step. No records are automatically added or selected. |
+| Annotated CDS and protein exports | Exact supplied genome source, selected mapped CDS, conceptual protein sequences, source identities and every unavailable reason | Reparse the embedded source and recompute every selected CDS and protein before accepting the saved result. No genome needs to be imported or selected first. |
 | Saved research workflows | The stopped command tape, its embedded genome bundle, expected outputs and parameters | Load and validate for review. Add bundled genomes and choose Replay separately; opening never executes commands. |
 | Reference-backed codon adaptation | Complete reference experiment with original sequence, annotations, reference counts and parameters | Rerun the existing reference-experiment verification before displaying scores. |
 | Explicit coding-alignment dN/dS | Complete accepted aligned CDS sequences, declared genetic code and homology evidence, effective comparison/window settings, counts, distances and result identity | Recompute the original codon comparison before accepting the saved result. Failed or cancelled reopening preserves the preceding accepted experiment. |
@@ -35,6 +36,19 @@ unapplied draft edits. An import failure, numerical mismatch or cancellation
 cannot turn into a successful reopen. Competing input controls are disabled while
 a saved experiment is opening. Synthetic examples retain their synthetic source
 labels when saved and reopened; saving does not turn them into observed data.
+
+Inside **Import local genomes**, open **Export annotated CDS and proteins**.
+Choose **Reopen standalone CDS experiment JSON** to reopen a downloaded experiment,
+or use **Saved CDS and protein exports on this device** to save and reopen a named
+snapshot. Both routes reconstruct the embedded source and verify the complete
+saved result before accepting it. They work with no imported genomes and leave
+the explorer selection unchanged. The accepted experiment can again export its
+analysis JSON, complete TSV, CDS DNA FASTA and available protein FASTA. Unsupported
+proteins retain their original unavailable reasons.
+
+The separate **Replay CDS export JSON** control checks the selected imported
+genome's content ID. Use standalone reopening for an experiment from another
+source. A failed or cancelled reopen preserves the previous accepted export.
 
 The protein workbenches are inside **Host Interactions**. Each input family has
 its own saved list, and all three are included in portable collection backups.

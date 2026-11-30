@@ -6,6 +6,21 @@ All notable changes to [Phage Explorer](https://github.com/Dicklesworthstone/pha
 
 ## Unreleased
 
+### Standalone reopening and local saving of CDS/protein exports
+
+- Reopen an exported annotated-CDS experiment directly from its embedded genome
+  source, without first importing or selecting that genome. Fresh replay checks
+  every selected CDS, conceptual protein, unavailable reason and saved identity.
+- Save accepted CDS/protein experiments in the existing local research library
+  and include them in portable collection backups. Reopening leaves the explorer
+  selection unchanged and restores JSON, complete TSV, CDS DNA FASTA and available
+  protein FASTA downloads.
+- Standalone results retain their own source when the explorer selection changes.
+  Selection-bound exports still retire with their source; failed or cancelled
+  replacement preserves the preceding accepted experiment.
+  [Workflow and storage boundaries](docs/LOCAL_RESEARCH_LIBRARY.md).
+  [Replay engine](https://github.com/Dicklesworthstone/phage_explorer/commit/81ccf97ed1ada23694b40f81c00d89cd4a107fb8).
+
 ### Explicit alignment-region exclusions through phylogeny workflows
 
 - Exclude supplied zero-based, half-open alignment intervals before distances

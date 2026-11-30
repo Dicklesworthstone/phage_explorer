@@ -14,6 +14,7 @@ import { hostGeneWorkflowFixture } from '../../../core/src/analysis/host-gene-kn
 import { createCompatibilityExperiment, replayCompatibilityExperiment } from '../../../core/src/analysis/alignment-compatibility';
 import { executeAttachmentRequest, isProphageExcisionWork } from '../workers/ProphageAttachmentSession';
 import { executeCodonSelectionRequest } from '../workers/CodonSelectionSession';
+import { executeGenomeCdsRequest } from '../workers/GenomeCdsSession';
 import proteinReference from '../../../../data/protein-references/lambda-lamb-v1.json';
 import { parseProteinReferenceBundle, parseProteinAlignmentFasta, prepareProteinCoordinateInput } from '../../../core/src/protein-reference';
 import { ProteinEvidenceSession, executeProteinEvidenceRequest, type ProteinEvidenceRequest } from '../workers/ProteinEvidenceSession';
@@ -111,6 +112,32 @@ async function fixture(test: (value: ReturnType<typeof transactionFixture>) => P
 }
 
 describe('saved research format routing', () => {
+  it('saves and reopens exact CDS and protein sources without restoring a genome workspace', () => fixture(async ({ store }) => {
+    const work = await executeGenomeCdsRequest({ kind: 'analyze', options: { geneIds: [1, 2] }, input: { name: 'saved-proteome.gb', text:
+      'LOCUS       SAVED 18 bp DNA circular\nACCESSION   SAVED\nFEATURES             Location/Qualifiers\n'
+      + '     CDS             1..9\n     CDS             complement(10..18)\n                     /pseudo\n'
+      + 'ORIGIN\n        1 atgaaataattatttcat\n//\n' } });
+    const exported = serializeAnalysisRecord(work.experiment.record);
+    assert(validateResearchSnapshotContent('genome-cds', exported) > 0);
+    assert.throws(() => validateResearchSnapshotContent('codon-selection', exported), /match/);
+    assert.throws(() => validateResearchSnapshotContent('genome-cds', content), /match/);
+    const saved = await store.save('genome-cds', 'Private CDS and proteins', exported);
+    const reopened = await new ResearchStorage('isolated-test').read(saved.id, 'genome-cds');
+    const replay = await executeGenomeCdsRequest({ kind: 'replay', content: reopened.content });
+    assert.equal(replay.verified, true);
+    assert.deepEqual(replay.experiment, work.experiment);
+    assert.deepEqual(replay.experiment.result.rows.map(row => row.cds), ['ATGAAATAA', 'ATGAAATAA']);
+    assert.deepEqual(replay.experiment.result.rows.map(row => row.protein), ['MK*', null]);
+    const collection = await store.exportCollection();
+    assert.equal((await parseResearchCollection(collection)).snapshots[0].kind, 'genome-cds');
+    const tampered = structuredClone(work.experiment.record);
+    (tampered.fields.cds.value as unknown as typeof replay.experiment.result).rows[0].protein = 'FALSE';
+    const forged = await createAnalysisRecord({ ...tampered, inputs: tampered.inputs.map(({ sha256: _sha, ...source }) => source) });
+    const bad = await store.save('genome-cds', 'Changed calculated protein', serializeAnalysisRecord(forged));
+    await assert.rejects(executeGenomeCdsRequest({ kind: 'replay', content: (await store.read(bad.id, 'genome-cds')).content }), /Recomputed/);
+    assert.equal((await store.read(saved.id, 'genome-cds')).content, exported);
+  }));
+
   it('stores and freshly replays both exact excision molecules in the attachment library', () => fixture(async ({ store }) => {
     const work = await executeAttachmentRequest({ kind: 'excise', input: { format: 'phage-explorer-prophage-excision', version: 1,
       locus: { name: 'Private integrated locus', accession: null, sequence: 'CCGACGTTGATTAA', topology: 'linear',

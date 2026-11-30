@@ -39,4 +39,14 @@ describe('accepted CDS export presentation', () => {
     assert.match(empty, /disabled=""[^>]*>Export CDS DNA FASTA/);
     assert.match(empty, /disabled=""[^>]*>Export protein FASTA/);
   });
+
+  it('identifies standalone restored evidence by its embedded source without claiming explorer selection', async () => {
+    const experiment = await createGenomeCdsExperiment(genbank());
+    const markup = renderToStaticMarkup(<GenomeCdsResults value={{ experiment, verified: true }} origin="standalone" />);
+    assert.match(markup, /Standalone saved experiment/);
+    assert.match(markup, /explorer inputs and selection are unchanged/);
+    assert.ok(markup.includes(experiment.result.source.contentId));
+    assert.ok(markup.includes(experiment.input.name.replaceAll('<', '&lt;').replaceAll('>', '&gt;')));
+    assert.ok(!markup.includes('Selected local genome.'));
+  });
 });
