@@ -2,6 +2,8 @@
  * Neighbor joining of explicitly aligned DNA, not a molecular-clock estimator.
  * Saitou & Nei (1987), doi:10.1093/oxfordjournals.molbev.a040454.
  * Kimura (1980), doi:10.1007/BF01731581, Eq. 10 (K80 distance).
+ * Tamura & Nei (1993), doi:10.1093/oxfordjournals.molbev.a040023 (TN93,
+ * homogeneous sites; equivalently MEGA 1.01 manual, Eq. 4.26).
  * Site resampling: Felsenstein (1985), doi:10.1111/j.1558-5646.1985.tb00420.x.
  * A shared complete-deletion mask retains homologous A/C/G/T columns in every
  * taxon. Pangenome input replays its recorded alignment before projection;
@@ -22,7 +24,7 @@ export interface PhylogenySource { name: string; fasta: string; kind: 'local' | 
 /** Zero-based, half-open columns in the original MSA or reconstructed parent pangenome alignment. */
 export interface PhylogenyExcludedRegion { start: number; end: number }
 export interface PhylogenyOptions {
-  distance: 'p-distance' | 'jc69' | 'k80'; deletion: 'complete'; bootstrap: number; seed: number;
+  distance: 'p-distance' | 'jc69' | 'k80' | 'tn93'; deletion: 'complete'; bootstrap: number; seed: number;
   /** Omitted/empty preserves the original unmasked contract. Coordinates precede pangenome projection. */
   excludedRegions?: PhylogenyExcludedRegion[];
 }
@@ -39,14 +41,25 @@ export interface PhylogenySplit { side: string[]; other: string[]; length: numbe
 export interface K80PairComparison {
   taxonA: string; taxonB: string; comparedSites: number; transitions: number; transversions: number;
 }
+export interface TN93PairComparison {
+  taxonA: string; taxonB: string; comparedSites: number;
+  purineTransitions: number; pyrimidineTransitions: number; transversions: number;
+  /** Both sequences over the common retained columns; counts sum to 2 * comparedSites. */
+  pooledBaseCounts: { A: number; C: number; G: number; T: number };
+  pooledBaseFrequencies: { A: number; C: number; G: number; T: number };
+}
 export interface AlignedPhylogenyResult {
   taxa: string[]; alignmentSites: number; usedSites: number; excludedColumns: number[]; variableSites: number;
   /** Present for a nonempty mask projected into this inference alignment. Missing columns remain in excludedColumns. */
   columnSelection?: { excludedRegions: PhylogenyExcludedRegion[]; userExcludedColumns: number[]; retainedColumns: number[] };
   /** Present only for K80: observed evidence for each complete-deletion pair. */
   k80Comparisons?: K80PairComparison[];
+  /** Present only for TN93; frequencies are estimated separately for each pair. */
+  tn93Comparisons?: TN93PairComparison[];
   distances: number[][]; tree: NeighborJoiningTree; splits: PhylogenySplit[]; newick: string;
-  bootstrap: { requested: number; completed: number; saturated: number; supportAvailable: boolean };
+  bootstrap: { requested: number; completed: number; saturated: number; supportAvailable: boolean;
+    /** TN93 only: a nonidentical pair lacked at least one nucleotide in its resampled composition. */
+    missingComposition?: number };
   negativeEdges: number; zeroEdges: number; distanceResidualRMSE: number; warnings: string[];
 }
 export interface PangenomePhylogenySource { name: string; experiment: string; reference: string }
@@ -128,7 +141,8 @@ export function resolvePhylogenyOptions(input: Partial<PhylogenyOptions> = {}): 
   const { excludedRegions: requested, ...base } = input, regions = excludedRegions(requested);
   const options = { distance: 'p-distance', deletion: 'complete', bootstrap: 0, seed: 1, ...base,
     ...(regions.length ? { excludedRegions: regions } : {}) } as PhylogenyOptions;
-  if (options.distance !== 'p-distance' && options.distance !== 'jc69' && options.distance !== 'k80') throw new Error('Choose p-distance, jc69 or k80.');
+  if (options.distance !== 'p-distance' && options.distance !== 'jc69' && options.distance !== 'k80'
+    && options.distance !== 'tn93') throw new Error('Choose p-distance, jc69, k80 or tn93.');
   if (options.deletion !== 'complete') throw new Error('Only explicit complete-column deletion is supported.');
   integer(options.bootstrap, 0, PHYLOGENY_LIMITS.bootstrap, 'Bootstrap count');
   if (options.bootstrap > 0 && options.bootstrap < 20) throw new Error('Use at least 20 bootstrap replicates, or 0 to disable support.');
@@ -237,6 +251,7 @@ function randomFor(seed: number): () => number {
     value ^= value + Math.imul(value ^ value >>> 7, 61 | value); return ((value ^ value >>> 14) >>> 0) / 4294967296; };
 }
 class SaturatedDistance extends Error {}
+class MissingTN93Composition extends Error {}
 interface AlignmentPatterns {
   patterns: string[];
   multiplicities: Uint32Array;
@@ -275,10 +290,63 @@ function compressAlignment(taxa: AlignedTaxon[], userExcluded: Set<number>, sign
   return { patterns, multiplicities: Uint32Array.from(counts), siteToPattern: siteToPattern.subarray(0, retained),
     excludedColumns, variableSites };
 }
+/** Homogeneous-site TN93, with the pair's empirical pooled composition.
+ * All four frequencies must be positive for a nonidentical pair. An identity
+ * pair has zero distance without requiring an identifiable substitution model.
+ * No pseudocounts, gamma correction or fallback distance are introduced.
+ */
+function tn93PairDistance(taxa: AlignedTaxon[], patterns: string[], weights: Uint32Array, sites: number,
+  a: number, b: number, comparisons?: TN93PairComparison[]): number {
+  const counts = { A: 0, C: 0, G: 0, T: 0 };
+  let purineTransitions = 0, pyrimidineTransitions = 0, transversions = 0;
+  for (let i = 0; i < patterns.length; i++) {
+    const count = weights[i];
+    if (!count) continue;
+    // Complete deletion has already restricted both states to A/C/G/T.
+    const left = patterns[i][a] as keyof typeof counts, right = patterns[i][b] as keyof typeof counts;
+    counts[left] += count; counts[right] += count;
+    if (left === right) continue;
+    if ((left === 'A' || left === 'G') && (right === 'A' || right === 'G')) purineTransitions += count;
+    else if ((left === 'C' || left === 'T') && (right === 'C' || right === 'T')) pyrimidineTransitions += count;
+    else transversions += count;
+  }
+  const frequencies = { A: counts.A / (2 * sites), C: counts.C / (2 * sites),
+    G: counts.G / (2 * sites), T: counts.T / (2 * sites) };
+  comparisons?.push({ taxonA: taxa[a].id, taxonB: taxa[b].id, comparedSites: sites,
+    purineTransitions, pyrimidineTransitions, transversions, pooledBaseCounts: counts, pooledBaseFrequencies: frequencies });
+  if (purineTransitions + pyrimidineTransitions + transversions === 0) return 0;
+  if (Object.values(counts).some(count => count === 0)) {
+    throw new MissingTN93Composition(`TN93 cannot estimate a nonidentical pair without all four pooled base frequencies (${taxa[a].id}, ${taxa[b].id}). No pseudocounts or substitute model are used.`);
+  }
+  const r = counts.A + counts.G, y = counts.C + counts.T;
+  const ag = counts.A * counts.G, ct = counts.C * counts.T;
+  // Exact integer numerators detect all three log boundaries before division.
+  // With <=100000 sites, every product is below Number.MAX_SAFE_INTEGER.
+  const denominatorR = ag * r, denominatorY = ct * y, denominatorV = r * y;
+  const removedR = purineTransitions * r * r + transversions * ag;
+  const removedY = pyrimidineTransitions * y * y + transversions * ct;
+  const removedV = 2 * sites * transversions;
+  if (removedR >= denominatorR || removedY >= denominatorY || removedV >= denominatorV) {
+    throw new SaturatedDistance(`TN93 is undefined when any corrected logarithm is nonpositive (${taxa[a].id}, ${taxa[b].id}; ${purineTransitions} A/G transitions, ${pyrimidineTransitions} C/T transitions, ${transversions} transversions, ${sites} sites). No finite branch estimate is available.`);
+  }
+  // log1p retains tiny changes. Near saturation the positive integer numerator
+  // avoids rounding a valid argument to zero by subtracting two nearby floats.
+  const logRemaining = (removed: number, denominator: number): number => removed <= denominator / 2
+    ? Math.log1p(-removed / denominator) : Math.log((denominator - removed) / denominator);
+  const gR = r / (2 * sites), gY = y / (2 * sites);
+  const kR = ag / (sites * r), kY = ct / (sites * y);
+  const kV = 2 * gR * gY - kR * gY - kY * gR;
+  return -kR * logRemaining(removedR, denominatorR) - kY * logRemaining(removedY, denominatorY)
+    - kV * logRemaining(removedV, denominatorV);
+}
 function distanceMatrix(taxa: AlignedTaxon[], patterns: string[], sites: number, options: PhylogenyOptions, weights: Uint32Array,
-  k80Comparisons?: K80PairComparison[]): number[][] {
+  k80Comparisons?: K80PairComparison[], tn93Comparisons?: TN93PairComparison[]): number[][] {
   const matrix = taxa.map(() => taxa.map(() => 0));
   for (let a = 0; a < taxa.length; a++) for (let b = a + 1; b < taxa.length; b++) {
+    if (options.distance === 'tn93') {
+      matrix[a][b] = matrix[b][a] = tn93PairDistance(taxa, patterns, weights, sites, a, b, tn93Comparisons);
+      continue;
+    }
     let differences = 0, transitions = 0;
     for (let i = 0; i < patterns.length; i++) {
       const left = patterns[i][a], right = patterns[i][b];
@@ -330,13 +398,14 @@ export function inferAlignedPhylogeny(fasta: string, supplied: Partial<Phylogeny
   // The work cap is unchanged; only identical site evaluations are shared.
   const work = 2 * length * taxa.length
     + options.bootstrap * (usedSites + patterns.length)
-    + (options.bootstrap + 1) * (patterns.length * pairs + taxa.length ** 3);
+    + (options.bootstrap + 1) * (patterns.length * pairs * (options.distance === 'tn93' ? 3 : 1) + taxa.length ** 3);
   if (work > PHYLOGENY_LIMITS.work) throw new Error('Requested alignment/bootstrap exceeds the computation budget; reduce taxa, sites or bootstrap count explicitly.');
   const k80Comparisons = options.distance === 'k80' ? [] as K80PairComparison[] : undefined;
-  const ids = taxa.map(taxon => taxon.id), distances = distanceMatrix(taxa, patterns, usedSites, options, multiplicities, k80Comparisons), tree = neighborJoining(ids, distances);
+  const tn93Comparisons = options.distance === 'tn93' ? [] as TN93PairComparison[] : undefined;
+  const ids = taxa.map(taxon => taxon.id), distances = distanceMatrix(taxa, patterns, usedSites, options, multiplicities, k80Comparisons, tn93Comparisons), tree = neighborJoining(ids, distances);
   const epsilonFor = (matrix: number[][]) => Number.EPSILON * 256 * Math.max(...matrix.flat());
   const epsilon = epsilonFor(distances), splits = treeSplits(tree, epsilon), counts = new Map(splits.map(split => [JSON.stringify(split.side), 0]));
-  const random = randomFor(options.seed), weights = new Uint32Array(patterns.length); let completed = 0, saturated = 0;
+  const random = randomFor(options.seed), weights = new Uint32Array(patterns.length); let completed = 0, saturated = 0, missingComposition = 0;
   for (let replicate = 0; replicate < options.bootstrap; replicate++) {
     abort(signal);
     weights.fill(0);
@@ -348,9 +417,13 @@ export function inferAlignedPhylogeny(fasta: string, supplied: Partial<Phylogeny
       const found = treeSplits(neighborJoining(ids, bootDistances), epsilonFor(bootDistances));
       for (const split of found) { const key = JSON.stringify(split.side); if (counts.has(key)) counts.set(key, counts.get(key)! + 1); }
       completed++;
-    } catch (error) { if (error instanceof SaturatedDistance) saturated++; else throw error; }
+    } catch (error) {
+      if (error instanceof SaturatedDistance) saturated++;
+      else if (error instanceof MissingTN93Composition) missingComposition++;
+      else throw error;
+    }
   }
-  const supportAvailable = options.bootstrap > 0 && saturated === 0;
+  const supportAvailable = options.bootstrap > 0 && saturated === 0 && missingComposition === 0;
   if (supportAvailable) for (const split of splits) { split.bootstrapCount = counts.get(JSON.stringify(split.side))!; split.support = split.bootstrapCount / completed; }
   const negativeEdges = tree.edges.filter(edge => edge.length < -epsilon).length;
   const zeroEdges = tree.edges.filter(edge => Math.abs(edge.length) <= epsilon).length;
@@ -362,6 +435,7 @@ export function inferAlignedPhylogeny(fasta: string, supplied: Partial<Phylogeny
     'Bootstrap proportions resample retained alignment columns and count positive-length unrooted bipartitions, not probabilities that a clade is true. Linked sites and recombination can invalidate independent-site interpretation.',
     options.distance === 'jc69' ? 'JC69 assumes equal base frequencies and substitution rates; saturated distances cannot be estimated.'
       : options.distance === 'k80' ? 'K80 (Kimura two-parameter) distinguishes A↔G/C↔T transitions from transversions, with equal equilibrium base frequencies and homogeneous independent sites. Distances are conditional expected substitutions/site, not a test of model adequacy; either saturated logarithm is unavailable.'
+      : options.distance === 'tn93' ? 'TN93 (Tamura–Nei) uses separate A↔G and C↔T transition classes and unequal equilibrium base frequencies estimated by pooling each pair over retained columns. Frequencies are re-estimated in each bootstrap sample. Homogeneous independent sites and a stationary reversible process are assumed; lineage composition changes and among-site rate variation are not modeled. A nonidentical pair missing any nucleotide or having a nonpositive corrected logarithm is unavailable; no pseudocounts or fallback model are used. Identical pairs return zero without identifying substitution parameters. Distances are conditional expected substitutions/site, not a test of model adequacy.'
       : 'p-distance is the observed difference fraction; multiple substitutions at a site are not corrected.',
   ];
   if (options.excludedRegions) warnings.push('Explicit user-selected regions were excluded before distances and site resampling. This selection is a supplied hypothesis, not automatic detection or correction of recombination; selection uncertainty is not estimated.');
@@ -369,12 +443,15 @@ export function inferAlignedPhylogeny(fasta: string, supplied: Partial<Phylogeny
   if (!variableSites) warnings.push('No variable usable sites: all taxa are unresolved; zero-length binary resolutions have no supported splits.');
   if (tree.tiedSteps) warnings.push('NJ encountered equal minimum criteria. Deterministic tie-breaking is not independent evidence of a resolved topology.');
   if (negativeEdges) warnings.push('Negative NJ branch lengths are preserved and reported, not clipped. This tree is not suitable for tools requiring nonnegative branch lengths.');
-  if (saturated) warnings.push(`${saturated} bootstrap samples had saturated ${options.distance === 'k80' ? 'K80' : 'JC69'} distances. All split supports are withheld rather than conditioning on successful samples.`);
+  if (saturated) warnings.push(`${saturated} bootstrap samples had saturated ${options.distance === 'tn93' ? 'TN93' : options.distance === 'k80' ? 'K80' : 'JC69'} distances. All split supports are withheld rather than conditioning on successful samples.`);
+  if (missingComposition) warnings.push(`${missingComposition} bootstrap samples had nonidentical TN93 pairs missing at least one nucleotide. All split supports are withheld rather than conditioning on samples with estimable composition.`);
   abort(signal);
   const omitted = new Set(excludedColumns);
   return { taxa: ids, alignmentSites: length, usedSites, excludedColumns, variableSites, distances, tree, splits, newick: newickFor(tree),
-    bootstrap: { requested: options.bootstrap, completed, saturated, supportAvailable }, negativeEdges, zeroEdges, distanceResidualRMSE: treeResidual(tree, distances), warnings,
+    bootstrap: { requested: options.bootstrap, completed, saturated, supportAvailable,
+      ...(options.distance === 'tn93' ? { missingComposition } : {}) }, negativeEdges, zeroEdges, distanceResidualRMSE: treeResidual(tree, distances), warnings,
     ...(k80Comparisons ? { k80Comparisons } : {}),
+    ...(tn93Comparisons ? { tn93Comparisons } : {}),
     ...(options.excludedRegions ? { columnSelection: { excludedRegions: options.excludedRegions, userExcludedColumns,
       retainedColumns: Array.from({ length }, (_, column) => column).filter(column => !omitted.has(column)) } } : {}) };
 }
@@ -391,7 +468,8 @@ export async function createAlignedPhylogenyExperiment(input: PhylogenySource, s
     parameters: analysisJson(options) as AnalysisRecord['parameters'], seed: options.seed,
     references: [{ id: '10.1093/oxfordjournals.molbev.a040454', version: '1987', description: 'Saitou and Nei: neighbor joining' },
       { id: '10.1111/j.1558-5646.1985.tb00420.x', version: '1985', description: 'Felsenstein: site bootstrap for phylogenies' },
-      ...(options.distance === 'k80' ? [{ id: '10.1007/BF01731581', version: '1980', description: 'Kimura: two-parameter distance, Eq. 10; transition and transversion fractions over the retained homologous sites' }] : [])],
+      ...(options.distance === 'k80' ? [{ id: '10.1007/BF01731581', version: '1980', description: 'Kimura: two-parameter distance, Eq. 10; transition and transversion fractions over the retained homologous sites' }] : []),
+      ...(options.distance === 'tn93' ? [{ id: '10.1093/oxfordjournals.molbev.a040023', version: '1993', description: 'Tamura and Nei: homogeneous-site distance (MEGA Eq. 4.26); separate purine/pyrimidine transitions and pairwise pooled base frequencies over retained homologous sites' }] : [])],
     fields: { phylogeny: { kind: 'sequence-score', label: 'Alignment-derived unrooted distance tree and split resampling frequencies', units: 'dimensionless',
       value: analysisJson(result), coverage: { available: result.usedSites, total: result.alignmentSites, unit: 'bases' }, limitations: result.warnings } } });
   abort(signal); return { record, source, options, result };

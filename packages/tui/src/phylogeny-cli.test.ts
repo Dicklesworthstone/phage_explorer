@@ -284,6 +284,27 @@ test('K80 transition saturation creates no partial terminal experiment', async (
   await assert.rejects(stat(f.output), { code: 'ENOENT' });
 });
 
+test('actual launcher and browser worker replay TN93 composition without changing model or source identity', async () => {
+  const f = await fixture(), input = join(f.dir, 'tn93.fa');
+  const content = ['A', 'B', 'C', 'D'].map((id, i) => `>${id}\n${i < 2 ? 'ACGT'.repeat(20) : 'GCGT'.repeat(4) + 'ACGT'.repeat(16)}\n`).join('');
+  await writeFile(input, content, { flag: 'wx' });
+  const inferred = launch(['phylogeny', ...f.args.map(value => value === f.input ? input : value), '--distance', 'tn93'], f.dir);
+  assert.equal(inferred.status, 0, inferred.stderr);
+  const saved = await readFile(f.output, 'utf8');
+  const accepted = await executeAlignedPhylogenyRequest({ kind: 'replay', content: saved });
+  assert.equal(accepted.options.distance, 'tn93'); assert.equal(accepted.source.fasta, content);
+  assert.equal(accepted.record.resultId, JSON.parse(inferred.stdout).resultId);
+  assert.deepEqual(accepted.result.tn93Comparisons?.find(pair => pair.taxonA === 'A' && pair.taxonB === 'C')?.pooledBaseCounts,
+    { A: 36, C: 40, G: 44, T: 40 });
+  const replay = launch(['phylogeny', 'replay', '--experiment', f.output], f.dir);
+  assert.equal(replay.status, 0, replay.stderr); assert.equal(JSON.parse(replay.stdout).resultId, accepted.record.resultId);
+  const bad = join(f.dir, 'missing-composition.fa'), output = join(f.dir, 'must-not-exist.json');
+  await writeFile(bad, '>A\nAAAA\n>B\nGAAA\n>C\nAAAA\n', { flag: 'wx' });
+  const rejected = await run(['infer', '--alignment', bad, '--source', 'Synthetic missing composition', '--distance', 'tn93', '--output', output]);
+  assert.equal(rejected.code, 1); assert.match(rejected.stderr, /all four pooled/);
+  await assert.rejects(stat(output), { code: 'ENOENT' });
+});
+
 test('actual launcher connects rooted phylogeny to ancestry and both replay commands retain its full lineage', async () => {
   const f = await fixture(), input = join(f.dir, 'ancestry.fa'), rootedPath = join(f.dir, 'rooted.json');
   const original = ['A', 'B', 'C', 'D'].map((id, i) => `>${id} original description\r\n${i < 2 ? 'A'.repeat(80) : 'G'.repeat(10) + 'A'.repeat(70)}${['N-', 'RN', '--', 'AA'][i]}\r\n`).join('');

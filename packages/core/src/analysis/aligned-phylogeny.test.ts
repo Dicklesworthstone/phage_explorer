@@ -382,6 +382,140 @@ describe('Kimura two-parameter aligned distances', () => {
   });
 });
 
+describe('Tamura–Nei unequal-composition aligned distances', () => {
+  // A fixed joint table is independent of the production inverse-distance
+  // formula. Each entry is the number of sites with row/column base A,C,G,T.
+  const jointAlignment = (joint: number[][]) => {
+    let first = '', second = '';
+    for (let a = 0; a < 4; a++) for (let b = 0; b < 4; b++) {
+      first += 'ACGT'[a].repeat(joint[a][b]); second += 'ACGT'[b].repeat(joint[a][b]);
+    }
+    return fasta({ A: first, B: first, C: second, D: second });
+  };
+  const balanced = [[22, 1, 2, 0], [1, 22, 0, 2], [2, 0, 22, 1], [0, 2, 1, 22]];
+  test('recovers known elapsed substitutions from independently exponentiated TN93 generators', () => {
+    // Q_ij = exchangeability_ij * pi_j, with pi=[.15,.35,.4,.1],
+    // AG=4, CT=2, all transversions=1, normalized by -sum(pi_i Q_ii).
+    // Independent scaled Taylor exp(Q*t) + squaring generated these tables.
+    // Symmetric off-diagonals were rounded at N=100000; diagonals restore
+    // exact pi marginals. Error tolerances cover this integer rounding only.
+    const fixtures = [
+      { time: .25, tolerance: 3e-5, joint: [[9744, 1054, 3901, 301], [1054, 29834, 2812, 1300],
+        [3901, 2812, 32484, 803], [301, 1300, 803, 7596]] },
+      { time: .75, tolerance: 5e-5, joint: [[5025, 2571, 6670, 734], [2571, 22824, 6855, 2750],
+        [6670, 6855, 24516, 1959], [734, 2750, 1959, 4557]] },
+    ];
+    for (const fixture of fixtures) {
+      const result = inferAlignedPhylogeny(jointAlignment(fixture.joint), { distance: 'tn93' });
+      near(result.distances[0][2], fixture.time, fixture.tolerance);
+      assert.equal(result.distances[2][0], result.distances[0][2]); assert.equal(result.distances[0][1], 0);
+      const evidence = result.tn93Comparisons!.find(pair => pair.taxonA === 'A' && pair.taxonB === 'C')!;
+      assert.deepEqual(evidence.pooledBaseCounts, { A: 30000, C: 70000, G: 80000, T: 20000 });
+      assert.deepEqual(evidence.pooledBaseFrequencies, { A: .15, C: .35, G: .4, T: .1 });
+      assert.equal(evidence.comparedSites, 100000);
+    }
+  });
+  test('reduces to K80 only when composition and the two transition proportions agree', () => {
+    const input = jointAlignment(balanced);
+    near(inferAlignedPhylogeny(input, { distance: 'tn93' }).distances[0][2],
+      inferAlignedPhylogeny(input, { distance: 'k80' }).distances[0][2]);
+    // Keep each marginal at .25, but use eight A/G versus two C/T changes.
+    const unequalTransitions = jointAlignment([[20, 1, 4, 0], [1, 23, 0, 1], [4, 0, 20, 1], [0, 1, 1, 23]]);
+    assert.ok(Math.abs(inferAlignedPhylogeny(unequalTransitions, { distance: 'tn93' }).distances[0][2]
+      - inferAlignedPhylogeny(unequalTransitions, { distance: 'k80' }).distances[0][2]) > 1e-4);
+  });
+  test('classifies all directed changes and pools each pair independently of other taxon frequencies', () => {
+    const background = 'ACGT'.repeat(8), transitionsR = new Set(['AG', 'GA']), transitionsY = new Set(['CT', 'TC']);
+    for (const left of 'ACGT') for (const right of 'ACGT') {
+      if (left === right) continue;
+      const column = background.indexOf(left), changed = background.slice(0, column) + right + background.slice(column + 1);
+      // The third taxon has different composition; it must not alter A/B's
+      // pooled frequencies while every pair remains estimable.
+      const records = { A: background, B: changed, C: 'C' + background.slice(1) };
+      const result = inferAlignedPhylogeny(fasta(records), { distance: 'tn93' });
+      const evidence = result.tn93Comparisons![0];
+      assert.equal(evidence.purineTransitions, transitionsR.has(left + right) ? 1 : 0);
+      assert.equal(evidence.pyrimidineTransitions, transitionsY.has(left + right) ? 1 : 0);
+      assert.equal(evidence.transversions, !transitionsR.has(left + right) && !transitionsY.has(left + right) ? 1 : 0);
+      for (const base of ['A', 'C', 'G', 'T'] as const) {
+        assert.equal(evidence.pooledBaseCounts[base], 16 - Number(base === left) + Number(base === right));
+      }
+      const independent = inferAlignedPhylogeny(fasta({ ...records, C: background }), { distance: 'tn93' });
+      assert.deepEqual(evidence, independent.tn93Comparisons![0]);
+    }
+  });
+  test('uses exactly the same mask for composition and differences, including explicit exclusions', () => {
+    const plain = jointAlignment(balanced), records = parseAlignedDNA(plain);
+    const extended = fasta(Object.fromEntries(records.map((row, i) => [row.id, row.sequence + (i === 3 ? 'N-?AC' : 'GTCGA')])));
+    const selected = inferAlignedPhylogeny(extended, { distance: 'tn93', excludedRegions: [{ start: 103, end: 105 }] });
+    const expected = inferAlignedPhylogeny(plain, { distance: 'tn93' });
+    assert.deepEqual(selected.distances, expected.distances); assert.deepEqual(selected.tn93Comparisons, expected.tn93Comparisons);
+    assert.deepEqual(selected.excludedColumns, [100, 101, 102, 103, 104]);
+    assert.equal(selected.usedSites, 100);
+  });
+  test('refuses all three exact saturation boundaries without clipping', () => {
+    const boundaries = [
+      [[1, 0, 1, 0], [0, 2, 0, 0], [1, 0, 1, 0], [0, 0, 0, 2]], // A/G logarithm = 0
+      [[2, 0, 0, 0], [0, 1, 0, 1], [0, 0, 2, 0], [0, 1, 0, 1]], // C/T logarithm = 0
+      [[1, 1, 0, 0], [1, 1, 0, 0], [0, 0, 1, 1], [0, 0, 1, 1]], // transversion logarithm = 0
+    ];
+    for (const joint of boundaries) assert.throws(() => inferAlignedPhylogeny(jointAlignment(joint), { distance: 'tn93' }), /TN93 is undefined/);
+    const nearBoundary = [[12501, 0, 12499, 0], [0, 25000, 0, 0], [12499, 0, 12501, 0], [0, 0, 0, 25000]];
+    assert.ok(Number.isFinite(inferAlignedPhylogeny(jointAlignment(nearBoundary), { distance: 'tn93' }).distances[0][2]));
+  });
+  test('refuses incomplete composition for nonidentity but returns zero for identical degenerate sequences', () => {
+    for (const [first, second] of [['AAAA', 'GAAA'], ['ACAC', 'CCAC'], ['ACGT', 'ACGA']]) {
+      // The last case has all four pooled bases and must remain estimable.
+      const input = fasta({ A: first, B: second, C: first });
+      if (first === 'ACGT') assert.ok(inferAlignedPhylogeny(input, { distance: 'tn93' }).distances[0][1] > 0);
+      else assert.throws(() => inferAlignedPhylogeny(input, { distance: 'tn93' }), /all four pooled base frequencies/);
+    }
+    const identity = inferAlignedPhylogeny(fasta({ A: 'AAAA', B: 'AAAA', C: 'AAAA' }), { distance: 'tn93', bootstrap: 20 });
+    assert.ok(identity.distances.every(row => row.every(distance => distance === 0)));
+    assert.deepEqual(identity.tn93Comparisons![0].pooledBaseFrequencies, { A: 1, C: 0, G: 0, T: 0 });
+    assert.equal(identity.bootstrap.completed, 20); assert.equal(identity.bootstrap.missingComposition, 0);
+    assert.deepEqual(identity.splits, []);
+  });
+  test('re-estimates bootstrap composition and matches literal original-column resampling', () => {
+    const records = { A: 'AAAACCGT', B: 'AAAACCGT', C: 'GAAACCGT', D: 'GAAACCGT' };
+    const bootstrap = 200, seed = 0, result = inferAlignedPhylogeny(fasta(records), { distance: 'tn93', bootstrap, seed });
+    let missingComposition = 0, saturated = 0, completed = 0;
+    for (let replicate = 0; replicate < bootstrap; replicate++) {
+      const columns = Array.from({ length: 8 }, (_, draw) => {
+        const state = (seed + Math.imul(replicate * 8 + draw + 1, 0x6d2b79f5)) >>> 0;
+        const mixed = Math.imul(state ^ state >>> 15, 1 | state);
+        const value = mixed ^ mixed + Math.imul(mixed ^ mixed >>> 7, 61 | mixed);
+        return Math.floor(((value ^ value >>> 14) >>> 0) / 4294967296 * 8);
+      });
+      try {
+        inferAlignedPhylogeny(fasta(Object.fromEntries(Object.entries(records).map(([id, sequence]) =>
+          [id, columns.map(column => sequence[column]).join('')]))), { distance: 'tn93' });
+        completed++;
+      } catch (error) {
+        if ((error as Error).message.includes('all four pooled')) missingComposition++;
+        else if ((error as Error).message.includes('TN93 is undefined')) saturated++;
+        else throw error;
+      }
+    }
+    assert.ok(missingComposition > 0); assert.ok(saturated > 0); assert.ok(completed > 0);
+    assert.deepEqual(result.bootstrap, { requested: bootstrap, completed, saturated, missingComposition, supportAvailable: false });
+    for (const split of result.splits) { assert.equal(split.support, null); assert.equal(split.bootstrapCount, null); }
+    assert.deepEqual(result, inferAlignedPhylogeny(fasta(records), { distance: 'tn93', bootstrap, seed }));
+  });
+  test('replays exact composition evidence and rejects rehashed counts or a model substitution', async () => {
+    const experiment = await createAlignedPhylogenyExperiment({ ...source, fasta: jointAlignment(balanced) }, { distance: 'tn93', bootstrap: 20, seed: 0 });
+    assert.ok(experiment.record.references.some(reference => reference.id === '10.1093/oxfordjournals.molbev.a040023'));
+    assert.deepEqual(await replayAlignedPhylogenyExperiment(serializeAnalysisRecord(experiment.record)), experiment);
+    assert.equal(experiment.result.bootstrap.supportAvailable, true);
+    const changed = structuredClone(experiment.result); changed.tn93Comparisons![0].pooledBaseCounts.A++;
+    const forged = await createAnalysisRecord({ ...experiment.record, fields: { ...experiment.record.fields,
+      phylogeny: { ...experiment.record.fields.phylogeny, value: analysisJson(changed) } as AnalysisField } });
+    await assert.rejects(replayAlignedPhylogenyExperiment(serializeAnalysisRecord(forged)), /Recomputed/);
+    const changedModel = await createAnalysisRecord({ ...experiment.record, parameters: { ...experiment.record.parameters, distance: 'k80' } });
+    await assert.rejects(replayAlignedPhylogenyExperiment(serializeAnalysisRecord(changedModel)), /Recomputed/);
+  });
+});
+
 describe('explicit source-alignment exclusions', () => {
   test('changes a competing quartet split using independently counted retained columns', () => {
     // Six AB|CD columns and four AC|BD columns. Removing the first six must

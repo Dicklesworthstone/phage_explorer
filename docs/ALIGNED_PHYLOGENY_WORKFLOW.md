@@ -16,7 +16,7 @@ columns. It does not run a multiple-sequence aligner. The original input text is
 retained in the portable experiment; provenance and homology are user assertions,
 not independently verified evidence.
 
-Choose p-distance, JC69 or K80, 0 or 20–200 bootstrap replicates, and an unsigned
+Choose p-distance, JC69, K80 or TN93, 0 or 20–200 bootstrap replicates, and an unsigned
 32-bit seed (including zero). Common complete deletion excludes any column with
 a gap, missing or ambiguous base in any taxon from every pair. Work is bounded
 by the core method's declared operation budget; exceeding it is an explicit error,
@@ -40,8 +40,8 @@ unrooted splits, resampling counts/proportions, excluded columns and paginated
 pairwise distances. The topology drawing is **not to branch-length or time
 scale**. Its display root has no ancestral meaning. Zero/nonpositive edges are
 dashed rather than shown as supported resolutions, and negative lengths are not
-clipped in the exported tree. JC69 or K80 saturation is an error; if any bootstrap is
-saturated, all split supports are withheld by the core method.
+clipped in the exported tree. JC69, K80 or TN93 saturation is an error; if any bootstrap is
+saturated or lacks estimable TN93 composition, all split supports are withheld by the core method.
 
 Export the complete experiment JSON for reproducibility, or Newick, the distance
 matrix TSV, and split-support JSON for downstream tools. Newick has an arbitrary
@@ -173,7 +173,7 @@ the accepted result, even while a different draft is being edited.
 Exporting only the alignment/tree dataset or consensus FASTA omits the full
 parent chain; use the complete evidence JSON for linked replay.
 
-An explicitly rooted JC69 or K80 experiment can now supply its alignment and
+An explicitly rooted JC69, K80 or TN93 experiment can now supply its alignment and
 fixed tree directly to the ancestral reconstruction method. The complete
 original inference and rooting decision are retained in the new experiment.
 Supply the alignment's license or usage permission explicitly; the phylogeny
@@ -275,3 +275,66 @@ for temporal diagnostics. Dates do not select or justify the root. K80 distance
 correction alone establishes neither temporal signal nor a calibrated clock.
 
 Method reference: [Kimura (1980), equation 10](https://doi.org/10.1007/BF01731581).
+
+### TN93 unequal-composition distances
+
+Select **TN93 unequal base frequencies and two transition classes** in the
+browser, or pass `--distance tn93` to either phylogeny CLI. TN93 permits unequal
+equilibrium base frequencies and separates A↔G transitions from C↔T transitions.
+The implementation uses the homogeneous-site Tamura–Nei correction, without a
+gamma correction or fitted site-rate mixture. It still assumes a stationary,
+reversible process and homologous independent sites. Different lineage
+compositions, recombination and model adequacy are not inferred or corrected.
+
+For each pair, nucleotide counts pool the two sequences over the **same global
+complete-deletion columns** used for every distance. Counts sum to twice the
+number of retained sites. The resulting A/C/G/T frequencies are pair-specific;
+the composition of another taxon does not supply a missing base. Explicit
+excluded regions are removed before both difference counts and composition
+estimation. Pangenome inputs use the recorded reference-backbone projection
+before this shared mask.
+
+Let `P1` and `P2` be the fractions of retained columns with A↔G and C↔T changes,
+and `Q` the transversion fraction. With pooled frequencies `gA,gC,gG,gT`, set
+`gR=gA+gG`, `gY=gC+gT`, `kR=2*gA*gG/gR`, `kY=2*gC*gT/gY`, and
+`kV=2*gR*gY-kR*gY-kY*gR`. The distance in expected substitutions/site is:
+
+```text
+-kR * ln(1 - P1/kR - Q/(2*gR))
+-kY * ln(1 - P2/kY - Q/(2*gY))
+-kV * ln(1 - Q/(2*gR*gY))
+```
+
+A nonidentical pair must have positive counts for **all four** nucleotides and
+positive arguments for all three logarithms. Missing composition and saturation
+are explicit failures; no pseudocount, finite cap or substitute model is used.
+Identical sequences return zero, including homopolymers, without claiming that
+their substitution parameters are identifiable. Integer-count comparisons detect
+exact saturation before division; logarithms retain precision near zero distance
+and near the saturation boundary. TN93's additional composition work is charged
+against the existing computation budget.
+
+Bootstrap draws sample original retained columns, then **re-estimate each
+pair's composition** as well as its changes. A replicate stops at its first
+unavailable pair. `bootstrap.saturated` counts stops for a nonpositive logarithm;
+TN93's additional `bootstrap.missingComposition` counts stops for absent bases.
+If either count is nonzero, every split support is withheld. Successful
+replicates are not silently selected as a new sampling population.
+
+The browser's paginated distance inspection includes both transition counts,
+transversion counts and pooled frequencies. JSON retains exact `tn93Comparisons`
+with pooled counts and frequencies; replay recomputes all of them. Distance and
+split TSV metadata identify the pooling policy and missing-composition count.
+Existing p-distance, JC69 and K80 results keep their original contract. An
+explicitly rooted TN93 experiment can supply the existing temporal and
+conditional ancestral workflows; it does not supply ancestral model parameters,
+validate the root or calibrate a clock.
+
+Regression controls include fixed 100,000-site joint tables generated by an
+independent matrix exponential of a stationary TN93 generator with known elapsed
+substitutions. The K80 reduction is tested with equal base frequencies **and**
+equal purine/pyrimidine transition fractions. These are numerical software
+controls, not empirical validation of a phage phylogeny.
+
+Method references: [Tamura and Nei (1993)](https://doi.org/10.1093/oxfordjournals.molbev.a040023)
+and the authors' [MEGA manual, equation 4.26](https://www.megasoftware.net/mega1_manual/Distance.html).

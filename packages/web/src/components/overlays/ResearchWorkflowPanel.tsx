@@ -1024,6 +1024,7 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
         <label>Backbone homology provenance <textarea value={treeReference} maxLength={2000} onChange={event => setTreeReference(event.target.value)} placeholder="State the source or assessment supporting homology of these backbone columns" /></label>
         <label>Workflow phylogeny distance <select value={treeDistance} onChange={event => setTreeDistance(event.target.value as PhylogenyOptions['distance'])}>
           <option value="p-distance">p-distance</option><option value="jc69">Jukes–Cantor (JC69)</option><option value="k80">Kimura two-parameter (K80)</option>
+          <option value="tn93">Tamura–Nei unequal composition (TN93)</option>
         </select></label>
         <label>Workflow site-bootstrap replicates (0 or 20–200) <input type="number" min={0} max={200} value={treeBootstrap} onChange={event => setTreeBootstrap(event.target.value)} /></label>
         <label>Workflow bootstrap seed <input type="number" min={0} max={4294967295} value={treeSeed} onChange={event => setTreeSeed(event.target.value)} /></label>

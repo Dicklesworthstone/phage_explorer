@@ -270,7 +270,7 @@ Recorded phylogeny uses actionId overlay.phylodynamics with parameters
 captured content IDs, reference/alignment settings and optional GenBank CDS
 selection as a pangenome command. Supply 3–24 taxa and a reference backbone of
 at most 100,000 bases; reference states the required homology assessment.
-options explicitly contains distance (p-distance, jc69 or k80), deletion:
+options explicitly contains distance (p-distance, jc69, k80 or tn93), deletion:
 complete, bootstrap (0 or 20–200) and seed (0–4294967295). Every execution
 reconstructs the parent before computing the unrooted tree. Reference-gap
 columns are excluded and complete deletion removes gaps/ambiguity. These steps

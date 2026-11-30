@@ -21,12 +21,12 @@ export const PHYLOGENY_HELP = `Aligned DNA phylogeny, private computation and ve
 bun run phylogeny inspect --input aligned.fa
 bun run phylogeny infer --input aligned.fa --alignment provided
   --name NAME --reference ALIGNMENT_PROVENANCE --output NEW_EXPERIMENT.json
-  [--source local|demo] [--distance p-distance|jc69|k80] [--bootstrap 0|20..200]
+  [--source local|demo] [--distance p-distance|jc69|k80|tn93] [--bootstrap 0|20..200]
   [--seed 1] [--exclude-regions 0:10,25:30] [--timeout-ms 300000]
 bun run phylogeny infer-pangenome --experiment pangenome.json
   --column-policy reference-backbone-complete --name NAME
   --reference HOMOLOGY_PROVENANCE --output NEW_EXPERIMENT.json
-  [--distance p-distance|jc69|k80] [--bootstrap 0|20..200] [--seed 1]
+  [--distance p-distance|jc69|k80|tn93] [--bootstrap 0|20..200] [--seed 1]
   [--exclude-regions 0:10,25:30] [--timeout-ms 300000]
 bun run phylogeny root --experiment unrooted.json --rooting decision.json
   --output NEW_ROOTED_EXPERIMENT.json [--timeout-ms 300000]
@@ -49,10 +49,15 @@ infer input is an ALREADY ALIGNED homologous DNA FASTA, not raw genomes or prote
 --alignment provided is a declaration, not an automatic alignment or homology test.
 3-64 unique taxa, at most 100000 columns and 2 MiB; the shared computation budget
 also applies. Complete deletion removes a column when any taxon has a gap,
-ambiguous base or missing value. No usable columns and saturated JC69/K80 fail.
+ambiguous base or missing value. No usable columns and saturated JC69/K80/TN93 fail.
 K80 distinguishes transitions from transversions under equal equilibrium base frequencies.
+TN93 estimates pairwise pooled A/C/G/T frequencies and separate A/G and C/T
+transition classes; each bootstrap re-estimates its composition. Nonidentical
+pairs missing any nucleotide fail without pseudocounts or a fallback model.
+Identical pairs return zero. Stationary composition and homogeneous sites are
+assumptions; lineage composition changes and gamma site rates are not modeled.
 Defaults are observed p-distance, no bootstrap, and seed 1. Bootstrap resamples
-retained columns; any saturated replicate withholds ALL support, not just that
+retained columns; any unavailable replicate withholds ALL support, not just that
 replicate. Linked sites and recombination limit its interpretation.
 
 infer-pangenome freshly replays a saved pangenome experiment (at most 10 MiB),
@@ -87,7 +92,7 @@ Rooting retains every taxon, the original alignment, settings and pairwise paths
 It is a user-conditioned root hypothesis, not an independently inferred ancestor.
 Decision files are limited to 64 KiB and decoded as strict UTF-8.
 
-ancestral reconstructs conditional nucleotide states from a VERIFIED JC69 or K80
+ancestral reconstructs conditional nucleotide states from a VERIFIED JC69, K80 or TN93
 rooted experiment. --license explicitly records the alignment license/permission.
 The original alignment, including columns excluded from distance inference, and
 the fixed rooted substitutions/site tree are retained. This does not refit the
@@ -96,14 +101,14 @@ startColumn, endColumn (inclusive, 1-based window, at most 4096 columns),
 gapPolicy (missing|exclude-column), minPosterior (0.25..1), and optionally a fully
 sourced substitution model/site-rate mixture accepted by the ancestral core.
 Defaults: columns 1..min(alignment length,4096), missing gaps, threshold 0.9, JC69.
-The ancestral model is a separate conditional assumption: K80 distance inference
+The ancestral model is a separate conditional assumption: K80 or TN93 distance inference
 does not silently estimate a transition/transversion ratio for reconstruction.
 ancestral-fasta exports thresholded internal-node consensus, with N for excluded,
 impossible, tied or below-threshold sites. It is not a complete replay record or
 an empirical confidence interval. Full JSON verifies the entire alignment/root/
 reconstruction chain; both phylogeny verify and ancestral replay accept it.
 
-temporal joins collection dates to a VERIFIED JC69 or K80 rooted experiment. cohort.json
+temporal joins collection dates to a VERIFIED JC69, K80 or TN93 rooted experiment. cohort.json
 requires exactly name, kind (local|demo), description, reference (text|null),
 license and dateIndependent (true: dates did not guide cohort/alignment selection
 or rooting). --samples supplies the ORIGINAL CSV/TSV; do not embed sampleTable
@@ -239,7 +244,7 @@ export function parsePhylogenyCommand(args: readonly string[]): PhylogenyCommand
     return { type, experimentPath: required('--experiment'), outputPath: required('--output'), format: format as HeadlessPhylogenyFormat, timeoutMs };
   }
   const distance = flags.get('--distance') ?? 'p-distance';
-  if (distance !== 'p-distance' && distance !== 'jc69' && distance !== 'k80') throw new Error('--distance must be p-distance, jc69 or k80.');
+  if (distance !== 'p-distance' && distance !== 'jc69' && distance !== 'k80' && distance !== 'tn93') throw new Error('--distance must be p-distance, jc69, k80 or tn93.');
   const options = resolvePhylogenyOptions({ distance, bootstrap: integer('--bootstrap', 0), seed: integer('--seed', 1),
     excludedRegions: parsePhylogenyExcludedRegions(flags.get('--exclude-regions') ?? '') });
   if (type === 'infer-pangenome') {

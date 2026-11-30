@@ -18,11 +18,11 @@ export const PHYLOGENY_HELP = `Aligned DNA neighbor joining (offline, unrooted)
 
 bun scripts/phylogeny.ts inspect --alignment aligned.fasta
 bun scripts/phylogeny.ts infer --alignment aligned.fasta --source CITATION --output experiment.json
-  [--name NAME] [--distance p-distance|jc69|k80] [--bootstrap 0|20..200] [--seed UINT32] [--demo]
+  [--name NAME] [--distance p-distance|jc69|k80|tn93] [--bootstrap 0|20..200] [--seed UINT32] [--demo]
   [--exclude-regions 0:10,25:30]
 bun scripts/phylogeny.ts infer-pangenome --experiment pangenome.json
   --column-policy reference-backbone-complete --source HOMOLOGY_PROVENANCE --output experiment.json
-  [--name NAME] [--distance p-distance|jc69|k80] [--bootstrap 0|20..200] [--seed UINT32] [--timeout-ms 300000]
+  [--name NAME] [--distance p-distance|jc69|k80|tn93] [--bootstrap 0|20..200] [--seed UINT32] [--timeout-ms 300000]
   [--exclude-regions 0:10,25:30]
 bun scripts/phylogeny.ts root --experiment experiment.json --outgroup A,B --fraction 0.25
   --rooting-evidence 'Outgroup and branch-placement rationale' --date-independent --output rooted.json
@@ -43,8 +43,13 @@ Input must already be aligned DNA: 3–64 unique taxa, equal nonzero lengths,
 up to 100000 sites and 2 MiB UTF-8. Gaps and ambiguity exclude the entire column
 from every pair. All retained columns, including invariant ones, are resampled.
 Inference defaults: observed p-distance, complete deletion, bootstrap 0, seed 1.
-JC69 and K80 reject saturated distances; any saturated bootstrap withholds all support.
+JC69, K80 and TN93 reject saturated distances; any unavailable bootstrap withholds all support.
 K80 distinguishes transitions from transversions under equal equilibrium base frequencies.
+TN93 estimates each pair's pooled A/C/G/T frequencies and separate A/G and C/T
+transition classes on retained sites; bootstrap re-estimates this composition.
+A nonidentical pair missing any nucleotide is unavailable, with no pseudocount
+or model fallback. Identity pairs return zero. TN93 assumes homogeneous sites
+and stationary composition; it does not fit gamma rates or lineage composition changes.
 
 --exclude-regions supplies zero-based, half-open start:end ranges. Coordinates name
 the original aligned FASTA for infer, or the full reconstructed parent alignment
@@ -81,17 +86,17 @@ validate a biological root or molecular clock. Original split support gives
 no root support. The original alignment and settings remain in rooted.json.
 
 ancestral uses the existing terminable worker to reconstruct conditional states
-from a verified JC69 or K80 rooted experiment and its original aligned columns.
+from a verified JC69, K80 or TN93 rooted experiment and its original aligned columns.
 --license records explicit alignment permission; --options is a bounded JSON
 object containing startColumn, endColumn, gapPolicy, minPosterior, and optionally
 a fully sourced substitution model/site-rate mixture. Defaults are columns
-1..min(length,4096), missing gaps, threshold 0.9 and conditional JC69. A K80
+1..min(length,4096), missing gaps, threshold 0.9 and conditional JC69. A K80 or TN93
 distance tree does not silently supply a fitted ancestral model. No tree, root
 or branch length is refitted. Full JSON retains and replays every parent stage;
 ancestral-fasta exports thresholded consensus only, not a replayable experiment.
 The standalone ancestral replay command also accepts this linked record.
 
-Temporal analysis accepts only a verified JC69 or K80 rooted experiment and an exact
+Temporal analysis accepts only a verified JC69, K80 or TN93 rooted experiment and an exact
 collection-date table. The user must declare that dates did not guide alignment,
 cohort selection, tree inference or rooting. The temporal record retains and
 recomputes the complete alignment/root/date lineage. Strict-clock dating consumes

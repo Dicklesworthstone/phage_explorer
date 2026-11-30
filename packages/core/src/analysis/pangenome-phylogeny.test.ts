@@ -2,7 +2,7 @@ import { describe, test } from 'bun:test';
 import assert from 'node:assert/strict';
 import { createAnalysisRecord, serializeAnalysisRecord, type AnalysisRecord } from '../analysis-result';
 import { buildAlignmentPangenome, createAlignmentPangenomeRecord, type AlignmentGraphOptions, type PangenomeInput } from './alignment-pangenome';
-import { createPangenomePhylogenyExperiment, replayAlignedPhylogenyExperiment, type PangenomePhylogenySource } from './aligned-phylogeny';
+import { createAlignedPhylogenyExperiment, createPangenomePhylogenyExperiment, replayAlignedPhylogenyExperiment, type PangenomePhylogenySource } from './aligned-phylogeny';
 import { exportPhylogeny } from './phylogeny-export';
 import { rootAlignedPhylogenyExperiment, replayRootedPhylogenyExperiment, createRootedAncestralExperiment,
   replayRootedAncestralExperiment, type OutgroupRooting } from './phylogeny-rooting';
@@ -32,6 +32,24 @@ async function rehash(record: AnalysisRecord): Promise<string> {
 }
 
 describe('pangenome reference-backbone phylogeny', () => {
+  test('TN93 pools only the projected, explicitly retained backbone and replays its parent evidence', async () => {
+    const sequences = ids.map((_, i) => i < 2 ? 'ACGT'.repeat(20) : 'GCGT'.repeat(4) + 'ACGT'.repeat(16));
+    const rows = sequences.map((sequence, i) => sequence.slice(0, 20) + ['--', 'TT', 'GG', 'CC'][i] + sequence.slice(20));
+    const original = await parent(rows);
+    const experiment = await createPangenomePhylogenyExperiment(original.source,
+      { distance: 'tn93', bootstrap: 20, seed: 0, excludedRegions: [{ start: 22, end: 26 }] });
+    const direct = await createAlignedPhylogenyExperiment({ name: 'Projected synthetic control', kind: 'demo', reference: provenance,
+      fasta: sequences.map((sequence, i) => `>${ids[i]}\n${sequence}`).join('\n') },
+    { distance: 'tn93', bootstrap: 20, seed: 0, excludedRegions: [{ start: 20, end: 24 }] });
+    assert.deepEqual(experiment.result.distances, direct.result.distances);
+    assert.deepEqual(experiment.result.tn93Comparisons, direct.result.tn93Comparisons);
+    assert.equal(experiment.result.usedSites, 76); assert.equal(experiment.record.method.version, '4.0.0');
+    assert.deepEqual(experiment.pangenome?.excludedReferenceGapColumns, [20, 21]);
+    assert.match(exportPhylogeny(experiment, 'distances-tsv'), /# tn93_frequency_policy\tpairwise pooled/);
+    assert.match(exportPhylogeny(experiment, 'splits-tsv'), /# bootstrap_missing_composition\t0/);
+    assert.equal(exportPhylogeny(experiment, 'pangenome-experiment'), original.content);
+    assert.deepEqual(await replayAlignedPhylogenyExperiment(serializeAnalysisRecord(experiment.record)), experiment);
+  });
   test('excludes independent insertion columns and recovers hand-derived distances and AB|CD topology', async () => {
     const original = await parent();
     const experiment = await createPangenomePhylogenyExperiment(original.source, { bootstrap: 20, seed: 0 });

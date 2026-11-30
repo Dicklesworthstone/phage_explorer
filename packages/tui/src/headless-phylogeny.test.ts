@@ -162,3 +162,25 @@ test('K80 parses, runs in the headless worker and exports the original model wit
   assert.ok(Math.abs(direct.result.distances[0][2] - 0.14384103622589045) < 1e-12);
   await assert.rejects(executePhylogenyTask({ ...request, content: '>A\nAAAA\n>B\nGGAA\n>C\nAAAA\n' }, 10000), /K80 is undefined/);
 });
+
+test('TN93 survives headless worker inference, verified replay and annotated exports', async () => {
+  const parsed = parsePhylogenyCommand([...inferArgs, '--distance', 'tn93']);
+  assert.ok(parsed.type === 'infer'); assert.equal(parsed.options.distance, 'tn93');
+  const content = ['A', 'B', 'C', 'D'].map((id, i) => `>${id}\n${i < 2 ? 'ACGT'.repeat(20) : 'GCGT'.repeat(4) + 'ACGT'.repeat(16)}\n`).join('');
+  const options = resolvePhylogenyOptions({ distance: 'tn93', bootstrap: 20, seed: 0 });
+  const direct = await createAlignedPhylogenyExperiment({ ...source, fasta: content }, options);
+  const request: PhylogenyTask = { type: 'infer', content, source, options };
+  const performed = await executePhylogenyTask(request, 10000);
+  assert.equal(performed.output, serializeAnalysisRecord(direct.record));
+  assert.deepEqual(await performPhylogenyTask({ type: 'verify', content: performed.output! }), performed);
+  const evidence = direct.result.tn93Comparisons!.find(pair => pair.taxonA === 'A' && pair.taxonB === 'C')!;
+  assert.deepEqual(evidence.pooledBaseCounts, { A: 36, C: 40, G: 44, T: 40 });
+  assert.equal(evidence.purineTransitions, 4); assert.equal(evidence.pyrimidineTransitions, 0);
+  for (const format of ['distances-tsv', 'splits-tsv'] as const) {
+    const exported = await performPhylogenyTask({ type: 'export', content: performed.output!, format });
+    assert.match(exported.output!, /# distance_method\ttn93\n/);
+    assert.match(exported.output!, /# tn93_frequency_policy\tpairwise pooled over retained columns; re-estimated per bootstrap\n/);
+    assert.match(exported.output!, /# bootstrap_missing_composition\t0\n/);
+  }
+  await assert.rejects(executePhylogenyTask({ ...request, content: '>A\nAAAA\n>B\nGAAA\n>C\nAAAA\n' }, 10000), /all four pooled/);
+});

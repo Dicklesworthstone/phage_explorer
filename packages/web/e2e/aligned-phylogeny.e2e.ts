@@ -28,6 +28,46 @@ async function downloaded(page: Page, action: () => Promise<void>): Promise<stri
   return Buffer.concat(chunks).toString('utf8');
 }
 
+test('TN93 real-worker inference exposes pooled evidence and survives browser-terminal-browser replay', async ({ page }, info) => {
+  test.setTimeout(180000); const { pageErrors, finalize } = setupTestHarness(page, info);
+  const fasta = ['A', 'B', 'C', 'D'].map((id, i) => `>${id}\n${i < 2 ? 'ACGT'.repeat(20) : 'GCGT'.repeat(4) + 'ACGT'.repeat(16)}\n`).join('');
+  await page.addInitScript(() => localStorage.setItem('phage-explorer-main-prefs', JSON.stringify({ experienceLevel: 'power' })));
+  try {
+    const panel = await open(page); await expectExplorerIdentity(page, info);
+    await panel.getByRole('button', { name: 'Load synthetic quartet', exact: true }).click();
+    await panel.getByLabel('Already aligned DNA FASTA', { exact: true }).fill(fasta);
+    await panel.getByLabel('Sequence distance', { exact: true }).selectOption('tn93');
+    await panel.getByRole('checkbox', { name: /I confirm these are homologous/ }).check();
+    await panel.getByRole('button', { name: 'Infer unrooted tree', exact: true }).click();
+    const accepted = panel.getByRole('region', { name: 'Accepted aligned phylogeny', exact: true });
+    await expect(accepted).toContainText('4 taxa; 80/80 columns retained');
+    await expect(accepted).toContainText('0 missing TN93 composition');
+    await panel.getByRole('button', { name: 'Inspect pairwise distances', exact: true }).click();
+    const evidence = accepted.getByRole('table', { name: 'TN93 pairwise composition and substitution counts', exact: true });
+    await expect(evidence.locator('tbody tr')).toHaveCount(6);
+    const exportButton = panel.getByRole('button', { name: 'Export phylogeny experiment JSON', exact: true });
+    const saved = await downloaded(page, () => exportButton.click()), record = await parseAnalysisRecord(saved);
+    expect(record.parameters.distance).toBe('tn93');
+    const result = record.fields.phylogeny.value as unknown as AlignedPhylogenyResult;
+    const pair = result.tn93Comparisons!.find(item => item.taxonA === 'A' && item.taxonB === 'C')!;
+    expect(pair.pooledBaseCounts).toEqual({ A: 36, C: 40, G: 44, T: 40 });
+    expect(pair.purineTransitions).toBe(4); expect(pair.pyrimidineTransitions).toBe(0);
+    const path = info.outputPath('tn93-browser.json'); await writeFile(path, saved, { flag: 'wx' });
+    const replay = JSON.parse(execFileSync('bun', [launcher, 'phylogeny', 'replay', '--experiment', path], { cwd: dirname(path), encoding: 'utf8' }));
+    expect(replay.resultId).toBe(record.resultId); expect(replay.verified).toBe(true);
+    await panel.getByLabel('Sequence distance', { exact: true }).selectOption('k80');
+    await expect(accepted).toHaveCount(0); await expect(exportButton).toBeDisabled();
+    await panel.getByLabel('Restore verified phylogeny experiment JSON (up to 10 MiB)', { exact: true }).setInputFiles({
+      name: 'tn93.json', mimeType: 'application/json', buffer: Buffer.from(saved),
+    });
+    await expect(accepted).toHaveAttribute('data-result-id', record.resultId);
+    await expect(panel.getByLabel('Sequence distance', { exact: true })).toHaveValue('tn93');
+    await expect(panel.getByTestId('aligned-phylogeny-status')).toContainText('Replay verified');
+    expect(await downloaded(page, () => exportButton.click())).toBe(saved);
+    expect(pageErrors).toEqual([]);
+  } finally { await finalize(); }
+});
+
 test('pangenome import reconstructs a backbone tree, preserves its parent through exports, and restores an editable source', async ({ page }, info) => {
   test.setTimeout(180000); const { pageErrors, finalize } = setupTestHarness(page, info);
   const input: PangenomeInput = { format: 'phage-explorer-pangenome', version: 1, name: 'Private insertion quartet', source: 'demo',

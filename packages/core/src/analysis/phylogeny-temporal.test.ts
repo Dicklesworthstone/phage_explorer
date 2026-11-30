@@ -31,6 +31,18 @@ async function rehash(record: AnalysisRecord): Promise<AnalysisRecord> {
 const close = (a: number, b: number) => assert.ok(Math.abs(a - b) < 1e-12, `${a} differs from ${b}`);
 
 describe('alignment-backed temporal experiment', () => {
+  it('retains TN93 model and composition evidence through explicit rooting and dated replay', async () => {
+    const fasta = ['A', 'B', 'C', 'D'].map((id, i) => `>${id}\n${i < 2 ? 'ACGT'.repeat(20) : 'GCGT'.repeat(4) + 'ACGT'.repeat(16)}\n`).join('');
+    const original = await createAlignedPhylogenyExperiment({ ...source, fasta }, { distance: 'tn93', bootstrap: 20, seed: 0 });
+    const rooted = await rootAlignedPhylogenyExperiment(serializeAnalysisRecord(original.record), { ...decision, outgroup: ['A', 'B'] });
+    const experiment = await createRootedTemporalExperiment(serializeAnalysisRecord(rooted.record), metadata, options);
+    assert.match(experiment.dataset.tree.method, /^TN93 neighbor joining/);
+    assert.equal(experiment.dataset.tree.newick, rooted.result.newick);
+    assert.equal(experiment.unrootedResultId, original.record.resultId);
+    assert.ok(experiment.record.references.some(reference => reference.id === '10.1093/oxfordjournals.molbev.a040023'));
+    assert.equal(experiment.result.clockCalibrated, false);
+    assert.deepEqual(await replayRootedTemporalExperiment(serializeAnalysisRecord(experiment.record)), experiment);
+  });
   it('joins samples by ID and matches independently calculated quartet path sums, slope and permutation tail', async () => {
     const { original, rooted, content } = await parent();
     const experiment = await createRootedTemporalExperiment(content, metadata, options);

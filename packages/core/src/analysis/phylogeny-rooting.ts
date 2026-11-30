@@ -206,8 +206,9 @@ export async function prepareRootedAncestralDataset(content: string, license: st
   }
   const rooted = await replayRootedPhylogenyExperiment(content.replace(/^\uFEFF/, ''), signal);
   active(signal);
-  if (rooted.unrooted.options.distance !== 'jc69' && rooted.unrooted.options.distance !== 'k80') {
-    throw new Error('Ancestral handoff requires model-corrected substitution/site branches. Re-infer with JC69 or K80; p-distance is not silently relabeled.');
+  if (rooted.unrooted.options.distance !== 'jc69' && rooted.unrooted.options.distance !== 'k80'
+    && rooted.unrooted.options.distance !== 'tn93') {
+    throw new Error('Ancestral handoff requires model-corrected substitution/site branches. Re-infer with JC69, K80 or TN93; p-distance is not silently relabeled.');
   }
   const { source, options } = rooted.unrooted;
   const rootedResultId = rooted.record.resultId, unrootedResultId = rooted.unrooted.record.resultId;

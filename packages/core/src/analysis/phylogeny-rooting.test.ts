@@ -100,7 +100,7 @@ const ancestralFasta = '\uFEFF' + [3, 1, 0, 2].map(index => {
   return `>${row.id} supplied description ${row.id}\r\n${row.sequence.slice(0, 8).toLowerCase()} ${row.sequence.slice(8).toLowerCase()}`;
 }).join('\r\n') + '\r\n';
 const permission = 'Synthetic test alignment; reuse permitted.';
-async function ancestralParent(distance: 'p-distance' | 'jc69' | 'k80' = 'jc69', fasta = ancestralFasta, kind: 'demo' | 'local' = 'demo') {
+async function ancestralParent(distance: 'p-distance' | 'jc69' | 'k80' | 'tn93' = 'jc69', fasta = ancestralFasta, kind: 'demo' | 'local' = 'demo') {
   const unrooted = await createAlignedPhylogenyExperiment({ name: 'Sourced quartet\noriginal label', kind,
     reference: 'Notebook A\nSupplied homologous alignment, synthetic root hypothesis.', fasta }, { distance, seed: 0, bootstrap: 0 });
   const rooted = await rootAlignedPhylogenyExperiment(serializeAnalysisRecord(unrooted.record), decision());
@@ -109,6 +109,17 @@ async function ancestralParent(distance: 'p-distance' | 'jc69' | 'k80' = 'jc69',
 const close = (actual: number, expected: number) => assert.ok(Math.abs(actual - expected) < 1e-12, `${actual} != ${expected}`);
 
 describe('verified rooted alignment to conditional ancestors', () => {
+  test('replays a TN93 parent through rooting and ancestry without inventing an ancestral fitted model', async () => {
+    const alignment = ['A', 'B', 'C', 'D'].map((id, i) => `>${id}\n${i < 2 ? 'ACGT'.repeat(20) : 'GCGT'.repeat(4) + 'ACGT'.repeat(16)}\n`).join('');
+    const { rooted, content } = await ancestralParent('tn93', alignment);
+    const experiment = await createRootedAncestralExperiment(content, permission, { endColumn: 4 });
+    assert.match(experiment.input.tree.method, /^TN93 neighbor joining/);
+    assert.equal(experiment.input.tree.newick, rooted.result.newick);
+    assert.equal(experiment.result.options.substitution, undefined);
+    assert.ok(experiment.record.references.some(reference => reference.id === '10.1093/oxfordjournals.molbev.a040023'));
+    assert.ok(experiment.record.references.some(reference => reference.id === 'substitution-model' && reference.version === 'JC69'));
+    assert.deepEqual(await replayRootedAncestralExperiment(serializeAnalysisRecord(experiment.record)), experiment);
+  });
   test('retains original source bytes and every alignment column while deriving exact quoted tip IDs', async () => {
     const { rooted, content } = await ancestralParent();
     const prepared = await prepareRootedAncestralDataset('\uFEFF' + content, permission);

@@ -152,7 +152,7 @@ function PangenomeStepEditor({ draft, initial, rows, phylogeny = false, onSave, 
     if (phylogeny) next.push(
       { key: 'name', label: 'Phylogeny name (required; at most 200 UTF-8 bytes)', initial: priorTree?.name ?? 'Captured reference-backbone phylogeny' },
       { key: 'reference', label: 'Why are these backbone columns homologous? Source or assessment (required)', initial: priorTree?.reference ?? '' },
-      { key: 'distance', label: 'Distance model (p-distance, jc69 or k80)', initial: priorTree?.options.distance ?? 'p-distance' },
+      { key: 'distance', label: 'Distance model (p-distance, jc69, k80 or tn93)', initial: priorTree?.options.distance ?? 'p-distance' },
       { key: 'bootstrap', label: 'Site-bootstrap replicates (0 to disable, or 20–200)', initial: String(priorTree?.options.bootstrap ?? 0) },
       { key: 'seed', label: 'Deterministic bootstrap seed (0–4294967295)', initial: String(priorTree?.options.seed ?? 1) });
     setSettings(next); setValues(Object.fromEntries(next.map(field => [field.key, field.initial])));

@@ -47,6 +47,7 @@ export function exportPhylogeny(experiment: AlignedPhylogenyExperiment, format: 
   }
   const { result, options, record } = experiment;
   const metadata = `# method\t${record.method.id}\n# method_version\t${record.method.version}\n# result_id\t${record.resultId}\n# distance_method\t${options.distance}\n# used_sites\t${result.usedSites}\n`
+    + (options.distance === 'tn93' ? `# tn93_frequency_policy\tpairwise pooled over retained columns; re-estimated per bootstrap\n# bootstrap_missing_composition\t${result.bootstrap.missingComposition ?? 0}\n` : '')
     + (experiment.pangenome ? `# pangenome_result_id\t${experiment.pangenome.parentResultId}\n# column_policy\t${experiment.pangenome.columnPolicy}\n# pangenome_alignment_sites\t${experiment.pangenome.alignmentColumns}\n# reference_backbone_sites\t${experiment.pangenome.backboneColumns.length}\n# excluded_reference_gap_sites\t${experiment.pangenome.excludedReferenceGapColumns.length}\n` : '');
   const selection = options.excludedRegions ? `# excluded_region_coordinates\t${experiment.pangenome ? 'pangenome-parent-alignment' : 'original-alignment'}; zero-based; end-exclusive\n# excluded_regions_json\t${JSON.stringify(options.excludedRegions)}\n# retained_source_columns_json\t${JSON.stringify(experiment.pangenome?.retainedAlignmentColumns ?? result.columnSelection?.retainedColumns)}\n` : '';
   if (format === 'distances-tsv') {

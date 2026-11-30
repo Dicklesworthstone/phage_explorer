@@ -176,10 +176,14 @@ export function AlignedPhylogenyPanel({ onTemporalRoot, onAncestralRoot }: {
         {inputMode === 'alignment' && <label style={label}>Alignment provenance type<select style={control} value={source.kind} onChange={e => editSource('kind', e.target.value as PhylogenySource['kind'])}>
           <option value="local">User-supplied local alignment — not independently verified</option><option value="demo">Synthetic demonstration — not experimental evidence</option></select></label>}
         <label style={label}>Sequence distance<select style={control} value={distance} onChange={e => { invalidate(); setDistance(e.target.value as PhylogenyOptions['distance']); }}>
-          <option value="p-distance">Observed p-distance</option><option value="jc69">JC69 correction (rejects saturation)</option><option value="k80">K80 transition/transversion correction (rejects saturation)</option></select></label>
+          <option value="p-distance">Observed p-distance</option><option value="jc69">JC69 correction (rejects saturation)</option><option value="k80">K80 transition/transversion correction (rejects saturation)</option>
+          <option value="tn93">TN93 unequal base frequencies and two transition classes</option></select></label>
         <label style={label}>Site-bootstrap replicates (0 or 20–200)<input style={control} type="number" required min={0} max={200} step={1} value={bootstrap} onChange={e => { invalidate(); setBootstrap(e.target.value); }} /></label>
         <label style={label}>Phylogeny seed (0–4294967295)<input style={control} type="number" required min={0} max={0xffffffff} step={1} value={seed} onChange={e => { invalidate(); setSeed(e.target.value); }} /></label>
       </div>
+      {distance === 'tn93' && <p>TN93 estimates each pair's pooled A/C/G/T composition on retained sites, with separate A↔G and C↔T transitions.
+        It assumes stationary composition and equal rates among sites. Nonidentical pairs need all four nucleotides and nonsaturated logarithms;
+        missing composition is an explicit failure, without pseudocounts or a substitute model.</p>}
       <label style={label}>Exclude alignment regions (optional)<input style={control} maxLength={10000} value={excludedRegions}
         placeholder="0:10,25:30" aria-describedby={`${id}-excluded-regions-help`}
         onChange={event => { invalidate(); setExcludedRegions(event.target.value); }} /></label>
@@ -263,7 +267,8 @@ export function AlignedPhylogenyPanel({ onTemporalRoot, onAncestralRoot }: {
       </section>}
       <Topology result={result} />
       <p>Site resampling: {result.bootstrap.completed}/{result.bootstrap.requested} completed; {result.bootstrap.saturated} saturated.
-        {' '}{result.bootstrap.supportAvailable ? 'Reported support is a resampling proportion, not the probability a split is true.' : 'Split support is unavailable (disabled or at least one bootstrap was saturated).'}</p>
+        {result.bootstrap.missingComposition !== undefined && <> {result.bootstrap.missingComposition} missing TN93 composition.</>}
+        {' '}{result.bootstrap.supportAvailable ? 'Reported support is a resampling proportion, not the probability a split is true.' : 'Split support is unavailable (disabled or at least one bootstrap could not be estimated).'}</p>
       <div style={{ overflowX: 'auto' }}><table aria-label="Positive-length unrooted splits"><thead><tr><th>Split side</th><th>Complement</th><th>Length</th><th>Bootstrap count</th><th>Proportion</th></tr></thead>
         <tbody>{result.splits.map(split => <tr key={JSON.stringify(split.side)}><td>{split.side.join(', ')}</td><td>{split.other.join(', ')}</td><td>{number(split.length)}</td><td>{split.bootstrapCount ?? 'Unavailable'}</td><td>{split.support === null ? 'Unavailable' : number(split.support)}</td></tr>)}</tbody></table></div>
       {!result.splits.length && <p>No positive-length internal splits were resolved. Drawn binary connections are not evidence of resolution.</p>}
@@ -272,6 +277,14 @@ export function AlignedPhylogenyPanel({ onTemporalRoot, onAncestralRoot }: {
       <button type="button" style={control} aria-expanded={showDistances} onClick={() => setShowDistances(!showDistances)}>Inspect pairwise distances</button>
       {showDistances && <><table aria-label="Aligned DNA pairwise distances"><thead><tr><th>First taxon</th><th>Second taxon</th><th>{accepted.options.distance}</th></tr></thead><tbody>
         {pairs.slice(page * 50, (page + 1) * 50).map(pair => <tr key={`${pair.a}:${pair.b}`}><td>{pair.a}</td><td>{pair.b}</td><td>{number(pair.distance)}</td></tr>)}</tbody></table>
+        {result.tn93Comparisons && <><p>TN93 evidence for these pairs: frequencies pool both sequences over the common retained columns.
+          The three difference counts use one observation per column; pooled base counts use two. Bootstrap frequencies are re-estimated in each sample.</p>
+          <div style={{ overflowX: 'auto' }}><table aria-label="TN93 pairwise composition and substitution counts"><thead><tr>
+            <th>Taxa</th><th>Sites</th><th>A↔G</th><th>C↔T</th><th>Transversions</th><th>A frequency</th><th>C frequency</th><th>G frequency</th><th>T frequency</th>
+          </tr></thead><tbody>{result.tn93Comparisons.slice(page * 50, (page + 1) * 50).map(pair => <tr key={`${pair.taxonA}:${pair.taxonB}`}>
+            <td>{pair.taxonA} / {pair.taxonB}</td><td>{pair.comparedSites}</td><td>{pair.purineTransitions}</td><td>{pair.pyrimidineTransitions}</td><td>{pair.transversions}</td>
+            <td>{number(pair.pooledBaseFrequencies.A)}</td><td>{number(pair.pooledBaseFrequencies.C)}</td><td>{number(pair.pooledBaseFrequencies.G)}</td><td>{number(pair.pooledBaseFrequencies.T)}</td>
+          </tr>)}</tbody></table></div></>}
         <div><button type="button" disabled={!page} onClick={() => setDistancePage(page - 1)}>Previous distances</button> {page + 1}/{pages} <button type="button" disabled={page + 1 === pages} onClick={() => setDistancePage(page + 1)}>Next distances</button></div></>}
       <details><summary>Excluded alignment columns (0-based)</summary><p>{result.excludedColumns.length ? result.excludedColumns.join(', ') : 'None'}</p></details>
       <details open><summary>Method assumptions and limits</summary>{result.warnings.map(warning => <p key={warning}>{warning}</p>)}</details>
@@ -317,14 +330,14 @@ bun run phylogeny export --experiment aligned-phylogeny-experiment.json --format
           <button type="button" style={control} disabled={!acceptedRoot || rootChanged || busy || accepted.options.distance === 'p-distance'}
             onClick={() => handoffRoot(onTemporalRoot)}>Use this rooted experiment for temporal diagnostics</button>
           <p>The handoff keeps the original alignment and rooting evidence. Supply collection dates and their provenance in the dated-tree form.
-            It requires JC69 or K80 branches; p-distance is not silently reinterpreted as substitutions/site.</p>
+            It requires JC69, K80 or TN93 branches; p-distance is not silently reinterpreted as substitutions/site.</p>
         </div>}
         {onAncestralRoot && <div>
           <button type="button" style={control} disabled={!acceptedRoot || rootChanged || busy || accepted.options.distance === 'p-distance'}
             onClick={() => handoffRoot(onAncestralRoot)}>Use this rooted experiment for ancestral reconstruction</button>
           <p>Carry the exact original alignment and root into conditional reconstruction. Supply the alignment license or permission,
             then choose the reconstruction model. Tree exclusions and source-column mappings stay in the lineage; the ancestral window and gap policy remain separate.
-            JC69 or K80 branch lengths are required; no dates or fitted clock branches are used.</p>
+            JC69, K80 or TN93 branch lengths are required; no dates or fitted clock branches are used.</p>
         </div>}
         {acceptedRoot && !rootChanged && <section aria-label="Accepted root hypothesis" data-root-result-id={acceptedRoot.record.resultId}>
           <p><strong>USER-CONDITIONED ROOT — NOT INDEPENDENTLY INFERRED</strong>{accepted.source.kind === 'demo' ? ' · SYNTHETIC INPUT' : ''}</p>

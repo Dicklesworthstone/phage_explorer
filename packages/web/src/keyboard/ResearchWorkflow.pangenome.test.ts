@@ -64,7 +64,7 @@ async function phylogenyFixture() {
 }
 
 describe('recorded pangenome-backed phylogenies', () => {
-  it('records all three distance models through production browser workers and deterministically replays both directions through the native worker', async () => {
+  it('records all four distance models through production browser workers and deterministically replays both directions through the native worker', async () => {
     const f = await phylogenyFixture();
     const { createBrowserResearchWorkflow } = await import('../components/overlays/ResearchWorkflowPanel');
     const { useLocalGenomes } = await import('../db/local-genomes');
@@ -75,7 +75,7 @@ describe('recorded pangenome-backed phylogenies', () => {
     try {
       const browser = binding.workflow; browser.start('Browser and terminal linked trees');
       const records: AnalysisRecord[] = [];
-      for (const distance of ['p-distance', 'jc69', 'k80'] as const) {
+      for (const distance of ['p-distance', 'jc69', 'k80', 'tn93'] as const) {
         const parameters = researchPhylogenyParameters(f.pangenome, f.parameters.name, f.parameters.reference,
           { distance, deletion: 'complete', bootstrap: 20, seed: 17 });
         await browser.commands.dispatch(ActionIds.OverlayPhylodynamics, analysisJson(parameters));
@@ -92,6 +92,10 @@ describe('recorded pangenome-backed phylogenies', () => {
         assert.equal(tree.result.usedSites, f.loaded[0].sequence.length);
         assert.equal(tree.result.taxa.length, 4);
         assert.equal(record.seed, 17);
+        if (distance === 'tn93') {
+          assert.ok(tree.result.tn93Comparisons); assert.equal(tree.result.tn93Comparisons.length, 6);
+          assert.ok(tree.result.tn93Comparisons.every(pair => Object.values(pair.pooledBaseCounts).reduce((a, b) => a + b, 0) === 2 * tree.result.usedSites));
+        }
         if (distance === 'p-distance') {
           const indexes = f.contentIds.map(id => tree.result.taxa.indexOf(`local-${id}`));
           assert.equal(tree.result.distances[indexes[0]][indexes[1]], 1 / tree.result.usedSites);
@@ -106,13 +110,13 @@ describe('recorded pangenome-backed phylogenies', () => {
         exportAnalysis: false, captureResults: true }, new AbortController().signal);
       assert.equal(native.type, 'replayed');
       if (native.type !== 'replayed') throw new Error('Expected native replay');
-      assert.equal(native.report.completed, 6);
+      assert.equal(records.length, 4); assert.equal(native.report.completed, records.length * 2);
       assert.equal(native.allResultsJson, archive);
       assert.equal(native.analysisJson, null, 'complete capture uses the archive rather than a separate last-analysis export');
       const results = await parseWorkflowResults(archive);
       records.forEach((record, index) => {
         assert.deepEqual(workflowAnalysisAt(results, index + 1), record);
-        assert.deepEqual(workflowAnalysisAt(results, index + 4), record);
+        assert.deepEqual(workflowAnalysisAt(results, index + 1 + records.length), record);
       });
 
       // Author new expected values natively from a declarative plan. The browser
@@ -125,7 +129,7 @@ describe('recorded pangenome-backed phylogenies', () => {
       assert.equal(recorded.tapeJson, content);
       await browser.loadResultsAndReview(recorded.allResultsJson!, new AbortController().signal);
       assert.equal(await browser.verifyCompleteResults(recorded.allResultsJson!), recorded.allResultsJson);
-      assert.deepEqual(browser.getSnapshot().lastAnalysis, records[2]);
+      assert.deepEqual(browser.getSnapshot().lastAnalysis, records[records.length - 1]);
     } finally { binding.dispose(); useLocalGenomes.setState(before); }
   }, 30000);
 
