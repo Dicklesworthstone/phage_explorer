@@ -30,10 +30,13 @@ const upsert = (db: Database, key: string, value: unknown) => db.query('INSERT O
 async function fixtureStage(stage: AnnotationStage): Promise<void> {
   if (stage.name === 'catalog') {
     const sequence = 'ATGAAATAAATGCCCTAAATGGGGTAAATGTTTTAA';
+    const catalogIndex = stage.command.indexOf('--catalog');
     await buildDatabase({ output: stage.database, tropismPath: stage.database + '.no-optional-tropism',
-      catalog: [{ slug: 'annotated-fixture', name: 'Synthetic Δ publication fixture', accession: 'ANNOTATED_FIXTURE.1',
-        family: 'Synthetic', genus: 'Synthetic', host: 'Unknown fixture host', morphology: 'unknown',
-        lifecycle: 'unknown', genomeType: 'dsDNA', baltimoreGroup: 'I', description: 'Synthetic publication control' }],
+      ...(catalogIndex >= 0 ? { catalogPath: stage.command[catalogIndex + 1] } : {
+        catalog: [{ slug: 'annotated-fixture', name: 'Synthetic Δ publication fixture', accession: 'ANNOTATED_FIXTURE.1',
+          family: 'Synthetic', genus: 'Synthetic', host: 'Unknown fixture host', morphology: 'unknown',
+          lifecycle: 'unknown', genomeType: 'dsDNA', baltimoreGroup: 'I', description: 'Synthetic publication control' }],
+      }),
       fetchSequence: async () => ({ accession: 'ANNOTATED_FIXTURE', sequence, length: sequence.length, gcContent: 0,
         metadata: { version: 'ANNOTATED_FIXTURE.1', warnings: '[]' },
         features: ['MK', 'MP', 'MG', 'MF'].map((translation, index) => ({ type: 'CDS', start: index * 9, end: index * 9 + 9,
@@ -111,6 +114,13 @@ async function expectUnchanged(before: Map<string, Buffer | null>): Promise<void
     else expect(await readFile(target)).toEqual(bytes);
   }
 }
+
+const publicCatalog = () => ({
+  format: 'phage-explorer-public-catalog', version: 1, name: 'Staged public catalog fixture',
+  entries: [{ slug: 'custom-study', name: 'Custom public fixture Δ', accession: 'ANNOTATED_FIXTURE.1',
+    family: 'Synthetic', genus: 'Synthetic', host: 'Unknown fixture host', morphology: 'unknown',
+    lifecycle: 'unknown', genomeType: 'dsDNA', baltimoreGroup: 'I', description: 'Synthetic publication control' }],
+});
 
 describe('complete annotated catalog publication', () => {
   test('runs one staged database through each producer and publishes identical verified source, raw and gzip data', async () => {
@@ -233,6 +243,88 @@ describe('complete annotated catalog publication', () => {
     await expect(buildAnnotatedDatabase({ ...work.options, output }, { runStage: async () => { called = true; } })).rejects.toThrow('immutable dataset artifacts');
     expect(called).toBe(false); await expectUnchanged(work.before);
     expect(await checkWebDatabase(work.options.webOutput)).toEqual(work.oldManifest!);
+  });
+
+  test('captures a custom catalog before producer work and forwards only the staged immutable definition', async () => {
+    const work = await fixture(), catalogPath = join(work.directory, 'selected-public-catalog.json');
+    const original = '\uFEFF' + JSON.stringify(publicCatalog(), null, 2) + '\n';
+    await writeFile(catalogPath, original);
+    const called: string[] = [];
+    const result = await buildAnnotatedDatabase({ ...work.options, catalogPath }, { runStage: async stage => {
+      called.push(stage.name);
+      await expectUnchanged(work.before);
+      if (stage.name === 'catalog') {
+        const index = stage.command.indexOf('--catalog');
+        expect(index).toBeGreaterThan(0);
+        const stagedPath = stage.command[index + 1];
+        expect(stagedPath).not.toBe(catalogPath);
+        expect(await readFile(stagedPath, 'utf8')).toBe(original);
+        const changed = publicCatalog(); changed.entries[0].accession = 'CHANGED_SOURCE.1';
+        await writeFile(catalogPath, JSON.stringify(changed));
+      }
+      await fixtureStage(stage);
+    } });
+    expect(called).toEqual(['catalog', 'esm2', 'pfam', 'atlas']);
+    expect(await checkWebDatabase(work.options.webOutput)).toEqual(result.manifest);
+    const db = new Database(work.options.output, { readonly: true });
+    try {
+      const stored = JSON.parse(db.query<{ value: string }, []>("SELECT value FROM annotation_meta WHERE key='public_catalog'").get()!.value);
+      expect(stored.original).toBe(original);
+      expect(stored.definitionSha256).toBe(sha(original));
+      expect(stored.definition).toEqual(publicCatalog());
+      expect(db.query('SELECT slug, accession, name FROM phages').all()).toEqual([
+        { slug: 'custom-study', accession: 'ANNOTATED_FIXTURE.1', name: 'Custom public fixture Δ' },
+      ]);
+    } finally { db.close(); }
+    expect(JSON.parse(await readFile(catalogPath, 'utf8')).entries[0].accession).toBe('CHANGED_SOURCE.1');
+  });
+
+  for (const tamper of ['snapshot', 'metadata'] as const) test('refuses changed catalog ' + tamper + ' before model inference', async () => {
+    const work = await fixture(), catalogPath = join(work.directory, 'selected-public-catalog.json');
+    const original = JSON.stringify(publicCatalog());
+    await writeFile(catalogPath, original);
+    const called: string[] = [];
+    await expect(buildAnnotatedDatabase({ ...work.options, catalogPath }, { runStage: async stage => {
+      called.push(stage.name); await fixtureStage(stage);
+      if (stage.name === 'catalog') {
+        if (tamper === 'snapshot') {
+          const stagedPath = stage.command[stage.command.indexOf('--catalog') + 1];
+          await writeFile(stagedPath, original + ' ');
+        } else {
+          const db = new Database(stage.database);
+          try { db.query("UPDATE annotation_meta SET value=json_set(value, '$.definitionSha256', ?) WHERE key='public_catalog'").run('0'.repeat(64)); }
+          finally { db.close(); }
+        }
+      }
+    } })).rejects.toThrow(tamper === 'snapshot' ? 'Captured public catalog changed' : 'exact captured public catalog definition');
+    expect(called).toEqual(['catalog']);
+    await expectUnchanged(work.before);
+  });
+
+  for (const target of ['source', 'sqlite', 'gzip', 'manifest'] as const) test('protects a catalog source occupying the ' + target + ' publication path', async () => {
+    const work = await fixture(false);
+    const catalogPath = target === 'source' ? work.options.output : join(work.options.webOutput,
+      target === 'sqlite' ? 'phage.db' : target === 'gzip' ? 'phage.db.gz' : 'phage.db.manifest.json');
+    const original = JSON.stringify(publicCatalog()); let called = false;
+    await writeFile(catalogPath, original); work.before.set(catalogPath, Buffer.from(original));
+    await expect(buildAnnotatedDatabase({ ...work.options, catalogPath }, { runStage: async () => { called = true; } }))
+      .rejects.toThrow('separate from every publication target');
+    expect(called).toBe(false);
+    await expectUnchanged(work.before);
+  });
+
+  test('validates custom catalog CLI input before any producer executes', async () => {
+    const work = await fixture(), catalogPath = join(work.directory, 'invalid-public-catalog.json');
+    const invalid = publicCatalog(); invalid.entries[0].accession = 'NC_001416';
+    await writeFile(catalogPath, JSON.stringify(invalid)); let called = false;
+    await expect(buildAnnotatedDatabase({ ...work.options, catalogPath }, { runStage: async () => { called = true; } })).rejects.toThrow('pinned');
+    expect(called).toBe(false); await expectUnchanged(work.before);
+    const child = Bun.spawnSync([process.execPath, join(import.meta.dir, 'build-annotated-db.ts'),
+      '--catalog', catalogPath, '--esm-revision', REVISION, '--pfam-release', RELEASE,
+      '--output', work.options.output, '--web-output', work.options.webOutput], { cwd: work.directory });
+    expect(child.exitCode).toBe(1);
+    expect(child.stderr.toString()).toContain('pinned uppercase accession.version');
+    await expectUnchanged(work.before);
   });
 
   test('rejects missing or mutable reference versions before executing any producer', async () => {

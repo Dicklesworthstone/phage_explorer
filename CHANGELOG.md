@@ -6,6 +6,18 @@ All notable changes to [Phage Explorer](https://github.com/Dicklesworthstone/pha
 
 ## Unreleased
 
+### Configurable public NCBI database catalogs
+
+- Accept a versioned public catalog in the base and complete annotated database
+  builders. Validate its schema, unique slugs/accessions and explicit accession
+  versions before fetching; preserve the built-in curated catalog by default.
+- Retain the exact supplied definition and SHA-256 provenance in the database.
+  Capture one immutable input for a staged complete build and verify its recorded
+  identity before running the expensive annotation producers.
+- Fetch through the existing NCBI endpoint and reject mismatched returned versions.
+  Supplied display metadata does not become a biological validation claim.
+  [Catalog format and commands](README.md#use-a-public-ncbi-catalog).
+
 ### Abundance association tests within declared sample blocks
 
 - Add an explicit sample-metadata field for within-block pairing permutations in

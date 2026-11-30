@@ -3,11 +3,12 @@
 import { Database } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
-import { copyFile, lstat, mkdir, mkdtemp, readFile, rename } from 'node:fs/promises';
+import { copyFile, lstat, mkdir, mkdtemp, readFile, rename, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { delimiter, dirname, join, resolve, sep } from 'node:path';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
-import { destinationIdentity } from './build-db';
+import { destinationIdentity, readPublicPhageCatalog } from './build-db';
+import { publicCatalogProvenance, type CapturedPublicPhageCatalog } from './phage-catalog';
 import { readProteinInputs, type ProteinInput } from './protein-inputs';
 import { buildWebDatabase, checkWebDatabase, computeDatabaseContentDigest, publishImmutable } from '../../../scripts/build-web-db';
 import type { DatabaseManifest } from '../../web/src/db/types';
@@ -31,6 +32,7 @@ export interface AnnotatedDatabaseOptions {
   cpus?: number;
   eValue?: number;
   tropismPath?: string;
+  catalogPath?: string;
 }
 interface Configuration {
   output: string;
@@ -43,6 +45,7 @@ interface Configuration {
   cpus: number;
   eValue: number;
   tropismPath?: string;
+  catalogPath?: string;
 }
 export interface AnnotationStage {
   name: 'catalog' | 'esm2' | 'pfam' | 'atlas';
@@ -82,17 +85,19 @@ function configure(options: AnnotatedDatabaseOptions): Configuration {
     pfamRelease: options.pfamRelease,
     pfam: options.pfam ? resolve(options.pfam.startsWith('~/') ? join(homedir(), options.pfam.slice(2)) : options.pfam)
       : join(homedir(), '.cache/phage-explorer/pfam', `Pfam-${options.pfamRelease}-A.hmm`),
-    batchSize, cpus, eValue, tropismPath: options.tropismPath ? resolve(options.tropismPath) : undefined };
+    batchSize, cpus, eValue, tropismPath: options.tropismPath ? resolve(options.tropismPath) : undefined,
+    catalogPath: options.catalogPath === undefined ? undefined : resolve(options.catalogPath) };
 }
 
-function stages(config: Configuration, database: string): AnnotationStage[] {
+function stages(config: Configuration, database: string, catalogPath?: string): AnnotationStage[] {
   const python = (script: string, requirements: string[], args: string[]) => [
     'uv', 'run', '--python', '3.12', ...requirements.flatMap(value => ['--with', value]),
     'python', join(import.meta.dir, script), '--database', database, ...args,
   ];
   return [
     { name: 'catalog', database, command: [process.execPath, join(import.meta.dir, 'build-db.ts'), '--output', database,
-      ...(config.tropismPath ? ['--tropism', config.tropismPath] : [])] },
+      ...(config.tropismPath ? ['--tropism', config.tropismPath] : []),
+      ...(catalogPath ? ['--catalog', catalogPath] : [])] },
     { name: 'esm2', database, command: python('generate-esm2-embeddings.py', ['torch>=2.7,<2.9', 'transformers>=4.50,<5'],
       ['--model', config.esmModel, '--revision', config.esmRevision, '--batch-size', String(config.batchSize)]) },
     { name: 'pfam', database, command: python('generate-pfam-domains.py', ['pyhmmer>=0.11,<0.12'],
@@ -109,6 +114,23 @@ async function runStage(stage: AnnotationStage): Promise<void> {
     env: { ...process.env, PATH: `${dirname(process.execPath)}${delimiter}${process.env.PATH ?? ''}` } });
   const status = await child.exited;
   if (status !== 0) throw new Error(`${stage.name} producer exited with status ${status}.`);
+}
+
+/** A child must use the captured document, not a later edit to its input path. */
+async function verifyCapturedCatalog(database: string, snapshotPath: string, catalog: CapturedPublicPhageCatalog): Promise<void> {
+  if (hash(await readFile(snapshotPath)) !== catalog.sha256) {
+    throw new Error('Captured public catalog changed during annotation; no dataset was published.');
+  }
+  const db = new Database(database, { readonly: true });
+  try {
+    const row = db.query<{ value: string }, [string]>('SELECT value FROM annotation_meta WHERE key = ?').get('public_catalog');
+    if (!row || !isDeepStrictEqual(JSON.parse(row.value), publicCatalogProvenance(catalog))) {
+      throw new Error('Catalog producer did not preserve the exact captured public catalog definition.');
+    }
+    const actual = db.query<{ slug: string; accession: string }, []>('SELECT slug, accession FROM phages ORDER BY id').all();
+    const expected = catalog.document.entries.map(({ slug, accession }) => ({ slug, accession }));
+    if (!isDeepStrictEqual(actual, expected)) throw new Error('Built catalog differs from its captured public accession list.');
+  } finally { db.close(); }
 }
 
 const proteinIdentity = (input: ProteinInput) => ({ geneId: input.geneId, phageId: input.phageId,
@@ -269,6 +291,9 @@ export async function buildAnnotatedDatabase(options: AnnotatedDatabaseOptions,
   const config = configure(options);
   const targets = [...new Set([config.output, join(config.webOutput, 'phage.db'),
     join(config.webOutput, 'phage.db.gz'), join(config.webOutput, 'phage.db.manifest.json')])];
+  // Snapshot the user's definition before any network/model work. The subprocess
+  // sees only a private staged copy, so editing the original cannot change this run.
+  const capturedCatalog = config.catalogPath === undefined ? null : await readPublicPhageCatalog(config.catalogPath, targets);
   const previous = new Map<string, string | null>();
   for (const target of targets) previous.set(target, target === config.output || target.endsWith('.db') ? await destinationIdentity(target) : await fileIdentity(target));
   await mkdir(dirname(config.output), { recursive: true });
@@ -278,7 +303,17 @@ export async function buildAnnotatedDatabase(options: AnnotatedDatabaseOptions,
   const webStage = await mkdtemp(join(dirname(config.webOutput), '.phage-annotated-web-'));
   const candidate = join(stage, 'phage.db');
   try {
-    for (const command of stages(config, candidate)) await (dependencies.runStage ?? runStage)(command);
+    const catalogPath = capturedCatalog ? join(stage, 'public-catalog.json') : undefined;
+    if (capturedCatalog && catalogPath) {
+      await writeFile(catalogPath, capturedCatalog.sourceText, { encoding: 'utf8', flag: 'wx' });
+    }
+    for (const command of stages(config, candidate, catalogPath)) {
+      await (dependencies.runStage ?? runStage)(command);
+      if (command.name === 'catalog' && capturedCatalog && catalogPath) {
+        await verifyCapturedCatalog(candidate, catalogPath, capturedCatalog);
+      }
+    }
+    if (capturedCatalog && catalogPath) await verifyCapturedCatalog(candidate, catalogPath, capturedCatalog);
     const contentVersion = validateAnnotatedDatabase(candidate, config);
     const manifest = await buildWebDatabase({ source: candidate, outputDirectory: webStage, immutable: true });
     await checkWebDatabase(webStage);
@@ -322,16 +357,18 @@ if (import.meta.main) {
     const { values } = parseArgs({ args: Bun.argv.slice(2), strict: true, allowPositionals: false, options: {
       'esm-revision': { type: 'string' }, 'pfam-release': { type: 'string' }, 'esm-model': { type: 'string' },
       output: { type: 'string' }, 'web-output': { type: 'string' }, pfam: { type: 'string' }, tropism: { type: 'string' },
+      catalog: { type: 'string' },
       'batch-size': { type: 'string' }, cpus: { type: 'string' }, 'e-value': { type: 'string' }, help: { type: 'boolean' },
     } });
     if (values.help) {
       console.log('bun run build:db:annotated --esm-revision <40-hex-commit> --pfam-release <version>\n'
-        + '  [--output phage.db] [--web-output packages/web/public] [--esm-model MODEL]\n'
+        + '  [--catalog public-catalog.json] [--output phage.db] [--web-output packages/web/public] [--esm-model MODEL]\n'
         + '  [--pfam /path/to/versioned/Pfam-A.hmm] [--batch-size 8] [--cpus 4] [--e-value 0.00001] [--tropism PATH]\n'
         + 'Builds and validates a complete staged catalog before publishing. Failed candidates and prior snapshots are retained.');
     } else {
       const result = await buildAnnotatedDatabase({ esmRevision: values['esm-revision'] ?? '', pfamRelease: values['pfam-release'] ?? '',
         output: values.output, webOutput: values['web-output'], esmModel: values['esm-model'], pfam: values.pfam, tropismPath: values.tropism,
+        catalogPath: values.catalog,
         batchSize: values['batch-size'] === undefined ? undefined : Number(values['batch-size']),
         cpus: values.cpus === undefined ? undefined : Number(values.cpus),
         eValue: values['e-value'] === undefined ? undefined : Number(values['e-value']) });

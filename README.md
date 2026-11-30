@@ -1070,6 +1070,66 @@ release. A custom existing HMM needs its checksum-bound `.source.json` provenanc
 an unversioned cache is refused. Live SQLite sidecars and destinations changed
 during annotation also block publication.
 
+#### Use a public NCBI catalog
+
+Both database builders accept `--catalog public-catalog.json` to replace the
+built-in curated list for that build. Supply a versioned document containing
+public NCBI accessions and the display metadata you want in the catalog:
+
+```json
+{
+  "format": "phage-explorer-public-catalog",
+  "version": 1,
+  "name": "Lambda study catalog",
+  "entries": [
+    {
+      "slug": "lambda",
+      "name": "Enterobacteria phage lambda",
+      "accession": "NC_001416.1",
+      "family": "Siphoviridae",
+      "genus": "Lambdavirus",
+      "host": "Escherichia coli K-12",
+      "morphology": "siphovirus",
+      "lifecycle": "lysogenic",
+      "genomeType": "dsDNA",
+      "baltimoreGroup": "I",
+      "description": "Public reference genome selected for this study.",
+      "pdbIds": ["7VI9"]
+    }
+  ]
+}
+```
+
+```bash
+bun run build:db --catalog public-catalog.json --output study.db
+
+bun run build:db:annotated \
+  --catalog public-catalog.json \
+  --esm-revision "$ESM_REVISION" \
+  --pfam-release "$PFAM_RELEASE" \
+  --output study.db --web-output study-public
+```
+
+Catalogs are limited to 1 MiB of UTF-8 and 1,000 entries. Each accession must
+include its explicit numeric version; slugs and accessions must be unique. The schema rejects unknown keys, arbitrary fetch URLs and embedded
+sequence data. Fetches use the existing NCBI source, and returned accession
+versions must match the requested records. Display metadata is supplied by the
+catalog author, not inferred or independently certified.
+
+The database retains the exact catalog JSON and its SHA-256 identity as the
+`public_catalog` entry in `annotation_meta`. The complete annotated build captures
+the definition before starting producers, passes a private staged copy to the base builder, and checks
+that the resulting database records that same definition before annotation.
+Changing the original catalog file during a run cannot change the captured input.
+The default curated catalog remains available by omitting `--catalog`.
+Custom catalogs do not automatically import the bundled tropism predictions,
+which belong to the built-in catalog; use an explicit `--tropism` file when
+supplying predictions for the custom records.
+
+The input must be a regular file, not a symlink or pipe, and must be separate
+from every database or conventional web publication target. These checks happen
+before producers run, so a build cannot overwrite its own catalog definition.
+
 Atlas generation writes only the database named by `--database` (default `phage.db`).
 It verifies current CDS and embedding identities, records model revision, vector
 digest, projection parameters and library versions, and replaces one model's

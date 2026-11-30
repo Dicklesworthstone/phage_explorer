@@ -25,12 +25,13 @@ import {
   getGeneticCode,
   encodeFloat32VectorLE,
 } from '@phage-explorer/core';
-import { PHAGE_CATALOG, type PhageCatalogEntry } from './phage-catalog';
+import { PHAGE_CATALOG, PUBLIC_CATALOG_LIMITS, parsePublicPhageCatalog, publicCatalogProvenance,
+  type CapturedPublicPhageCatalog, type PhageCatalogEntry } from './phage-catalog';
 import { fetchPhageSequence, type NCBIFeature, type NCBISequenceResult } from './ncbi-fetcher';
 import { collectProteinInputs, PROTEIN_INPUT_METHOD } from './protein-inputs';
-import { readFileSync, existsSync } from 'fs';
+import { constants, readFileSync, existsSync } from 'fs';
 import { createHash } from 'node:crypto';
-import { lstat, mkdir, mkdtemp, readFile, rename } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, open, readFile, realpath, rename } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { updateAntiCrisprInDatabase } from './update-anti-crispr';
@@ -443,9 +444,60 @@ function detectDefenseSystems(
   return hits;
 }
 
+/** Capture one bounded file through an open descriptor before any fetch/model work.
+ * Consumers use these bytes, never reopen the caller's path during the build.
+ */
+export async function readPublicPhageCatalog(path: string, publicationTargets: readonly string[] = []): Promise<CapturedPublicPhageCatalog> {
+  const admitted = await lstat(path);
+  if (!admitted.isFile() || admitted.size > PUBLIC_CATALOG_LIMITS.bytes) {
+    throw new Error('Public catalog must be a regular UTF-8 file no larger than 1 MiB, not a symlink or pipe.');
+  }
+  const source = resolve(path), canonicalSource = await realpath(path);
+  for (const target of publicationTargets) {
+    if (source === resolve(target)) throw new Error('Public catalog source must be separate from every publication target.');
+    try {
+      if (canonicalSource === await realpath(target)) throw new Error('Public catalog source must be separate from every publication target.');
+    } catch (error) {
+      if (!(error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT')) throw error;
+    }
+  }
+  // Nonblocking admission prevents a path swap to a FIFO from hanging before
+  // descriptor validation; O_NOFOLLOW also refuses a newly substituted symlink.
+  const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+  try {
+    const before = await file.stat();
+    if (before.dev !== admitted.dev || before.ino !== admitted.ino) {
+      throw new Error('Public catalog changed while being captured; retry with a stable input file.');
+    }
+    if (!before.isFile() || before.size > PUBLIC_CATALOG_LIMITS.bytes) {
+      throw new Error('Public catalog must be a regular UTF-8 file no larger than 1 MiB.');
+    }
+    const bytes = Buffer.alloc(PUBLIC_CATALOG_LIMITS.bytes + 1);
+    let length = 0;
+    while (length < bytes.length) {
+      const { bytesRead } = await file.read(bytes, length, bytes.length - length, length);
+      if (bytesRead === 0) break;
+      length += bytesRead;
+    }
+    const after = await file.stat();
+    if (length > PUBLIC_CATALOG_LIMITS.bytes) throw new Error('Public catalog exceeds the 1 MiB UTF-8 limit.');
+    if (before.size !== after.size || before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs || length !== after.size) {
+      throw new Error('Public catalog changed while being captured; retry with a stable input file.');
+    }
+    const captured = bytes.subarray(0, length);
+    let sourceText: string;
+    try { sourceText = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(captured); }
+    catch (cause) { throw new Error('Public catalog must contain valid UTF-8.', { cause }); }
+    return { document: parsePublicPhageCatalog(sourceText), sourceText,
+      sha256: createHash('sha256').update(captured).digest('hex') };
+  } finally { await file.close(); }
+}
+
 export interface BuildDatabaseOptions {
   output?: string;
   catalog?: readonly PhageCatalogEntry[];
+  /** A bounded, versioned public accession catalog; mutually exclusive with catalog. */
+  catalogPath?: string;
   fetchSequence?: (accession: string) => Promise<NCBISequenceResult>;
   tropismPath?: string;
 }
@@ -478,7 +530,14 @@ export async function destinationIdentity(path: string): Promise<string | null> 
 /** Build a fresh, complete generation without touching the last usable database. */
 export async function buildDatabase(options: BuildDatabaseOptions = {}): Promise<{ output: string; phageCount: number }> {
   const output = resolve(options.output ?? DB_PATH);
-  const catalog = options.catalog ?? PHAGE_CATALOG;
+  if (options.catalog !== undefined && options.catalogPath !== undefined) {
+    throw new Error('Choose either catalog entries or --catalog FILE, not both.');
+  }
+  const capturedCatalog = options.catalogPath === undefined ? null : await readPublicPhageCatalog(options.catalogPath, [output]);
+  const catalog = capturedCatalog?.document.entries ?? options.catalog ?? PHAGE_CATALOG;
+  // The bundled prediction file is specific to the default catalog. A user-supplied
+  // slug must never inherit another genome's predictions by accident.
+  const tropismPath = options.tropismPath ?? (capturedCatalog || options.catalog ? null : TROPISM_PATH);
   if (!catalog.length || new Set(catalog.map(entry => entry.accession)).size !== catalog.length
     || new Set(catalog.map(entry => entry.slug)).size !== catalog.length) {
     throw new Error('A database build requires a nonempty catalog with unique accessions and slugs.');
@@ -492,8 +551,11 @@ export async function buildDatabase(options: BuildDatabaseOptions = {}): Promise
   let expected: Map<string, SequenceIdentity>;
   try {
     sqlite.exec('PRAGMA foreign_keys=ON');
-    expected = await populateDatabase(sqlite, catalog, options.fetchSequence ?? fetchPhageSequence,
-      options.tropismPath ?? TROPISM_PATH);
+    expected = await populateDatabase(sqlite, catalog, options.fetchSequence ?? fetchPhageSequence, tropismPath);
+    if (capturedCatalog) {
+      sqlite.query('INSERT INTO annotation_meta (key, value, updated_at) VALUES (?, ?, ?)').run(
+        'public_catalog', JSON.stringify(publicCatalogProvenance(capturedCatalog)), Date.now());
+    }
   } finally {
     sqlite.close();
   }
@@ -567,7 +629,7 @@ function validateBuiltDatabase(
 
 async function populateDatabase(
   sqlite: Database, catalog: readonly PhageCatalogEntry[],
-  fetchSequence: (accession: string) => Promise<NCBISequenceResult>, tropismPath: string,
+  fetchSequence: (accession: string) => Promise<NCBISequenceResult>, tropismPath: string | null,
 ): Promise<Map<string, SequenceIdentity>> {
   const db = drizzle(sqlite);
   const expected = new Map<string, SequenceIdentity>();
@@ -1074,7 +1136,7 @@ async function populateDatabase(
   await db.insert(preferences).values({ key: 'show3DModel', value: 'true' });
 
   // Optional: load precomputed tropism predictions (embedding-based) if available
-  if (existsSync(tropismPath)) {
+  if (tropismPath && existsSync(tropismPath)) {
     console.log('\nLoading tropism predictions from', tropismPath);
     try {
       const raw = readFileSync(tropismPath, 'utf8');
@@ -1157,8 +1219,15 @@ async function populateDatabase(
 if (import.meta.main) {
   try {
     const { values } = parseArgs({ args: Bun.argv.slice(2), strict: true, allowPositionals: false,
-      options: { output: { type: 'string', default: DB_PATH }, tropism: { type: 'string', default: TROPISM_PATH } } });
-    await buildDatabase({ output: values.output, tropismPath: values.tropism });
+      options: { output: { type: 'string', default: DB_PATH }, tropism: { type: 'string' },
+        catalog: { type: 'string' }, help: { type: 'boolean' } } });
+    if (values.help) {
+      console.log('bun run build:db [--catalog public-catalog.json] [--output phage.db] [--tropism PATH]\n'
+        + 'Custom catalogs require version 1 phage-explorer-public-catalog JSON and pinned NCBI accession.version entries.\n'
+        + 'Without --catalog, builds the existing curated catalog. Custom catalogs load tropism predictions only with explicit --tropism.');
+    } else {
+      await buildDatabase({ output: values.output, tropismPath: values.tropism, catalogPath: values.catalog });
+    }
   } catch (error) {
     console.error('Database build failed:', error);
     process.exitCode = 1;

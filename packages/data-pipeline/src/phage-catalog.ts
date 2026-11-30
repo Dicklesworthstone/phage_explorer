@@ -359,3 +359,73 @@ export const PHAGE_CATALOG: PhageCatalogEntry[] = [
 export function getPhageEntry(slug: string): PhageCatalogEntry | undefined {
   return PHAGE_CATALOG.find(p => p.slug === slug);
 }
+
+/** Public accession catalogs never accept local bases or caller-supplied fetch URLs. */
+export const PUBLIC_CATALOG_LIMITS = { bytes: 1024 * 1024, entries: 1000 } as const;
+export interface PublicPhageCatalog {
+  format: 'phage-explorer-public-catalog';
+  version: 1;
+  name: string;
+  entries: PhageCatalogEntry[];
+}
+export interface CapturedPublicPhageCatalog {
+  document: PublicPhageCatalog;
+  /** Exact UTF-8 source, including whitespace and an optional leading BOM. */
+  sourceText: string;
+  sha256: string;
+}
+const CATALOG_FIELDS = ['slug', 'name', 'accession', 'family', 'genus', 'host',
+  'morphology', 'lifecycle', 'genomeType', 'baltimoreGroup', 'description'] as const;
+const plainCatalogObject = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === 'object' && !Array.isArray(value);
+const catalogText = (value: unknown, limit = 2000): value is string =>
+  typeof value === 'string' && value.trim().length > 0 && value.length <= limit
+    && !/[\u0000-\u001f\u007f-\u009f]/.test(value);
+
+/** Metadata is supplied by the catalog author; nucleotide records must be fetched
+ * from the fixed NCBI nuccore endpoint and match their pinned accession/version.
+ */
+export function parsePublicPhageCatalog(sourceText: string): PublicPhageCatalog {
+  if (typeof sourceText !== 'string' || new TextEncoder().encode(sourceText).length > PUBLIC_CATALOG_LIMITS.bytes) {
+    throw new Error('Public catalog exceeds the 1 MiB UTF-8 limit.');
+  }
+  let value: unknown;
+  try { value = JSON.parse(sourceText.replace(/^\uFEFF/, '')); }
+  catch (cause) { throw new Error('Public catalog must be valid JSON.', { cause }); }
+  if (!plainCatalogObject(value) || value.format !== 'phage-explorer-public-catalog' || value.version !== 1
+    || Object.keys(value).some(key => !['format', 'version', 'name', 'entries'].includes(key))
+    || !catalogText(value.name) || !Array.isArray(value.entries)
+    || value.entries.length < 1 || value.entries.length > PUBLIC_CATALOG_LIMITS.entries) {
+    throw new Error('Expected a version 1 phage-explorer-public-catalog with a name and 1–1000 entries.');
+  }
+  const accessions = new Set<string>(), slugs = new Set<string>();
+  const entries: PhageCatalogEntry[] = value.entries.map((entry: unknown, index: number) => {
+    if (!plainCatalogObject(entry) || Object.keys(entry).some(key => ![...CATALOG_FIELDS, 'pdbIds'].includes(key))
+      || CATALOG_FIELDS.some(key => !catalogText(entry[key], key === 'description' ? 10000 : 2000))) {
+      throw new Error(`Public catalog entry ${index + 1} requires exactly the documented metadata fields and optional pdbIds; use explicit unknown metadata where needed.`);
+    }
+    const slug = String(entry.slug), accession = String(entry.accession);
+    if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug) || slug.length > 128 || slugs.has(slug)) {
+      throw new Error('Public catalog slugs must be unique lowercase letters/digits separated by hyphens, at most 128 characters.');
+    }
+    if (!/^[A-Z][A-Z0-9_]{0,49}\.[1-9][0-9]{0,8}$/.test(accession) || accessions.has(accession)) {
+      throw new Error('Public catalog accessions must be unique pinned uppercase accession.version identifiers, never URLs or moving accessions.');
+    }
+    if (entry.pdbIds !== undefined && (!Array.isArray(entry.pdbIds) || entry.pdbIds.length > 32
+      || entry.pdbIds.some(id => typeof id !== 'string' || !/^[0-9][A-Z0-9]{3}$/.test(id))
+      || new Set(entry.pdbIds).size !== entry.pdbIds.length)) {
+      throw new Error('Public catalog pdbIds must be at most 32 unique uppercase four-character deposited structure identifiers.');
+    }
+    slugs.add(slug); accessions.add(accession);
+    return { ...entry, ...(Array.isArray(entry.pdbIds) ? { pdbIds: [...entry.pdbIds] } : {}) } as unknown as PhageCatalogEntry;
+  });
+  return { format: 'phage-explorer-public-catalog', version: 1, name: value.name, entries };
+}
+
+/** The definition is an attributed input, not independent validation of its taxonomy. */
+export function publicCatalogProvenance(catalog: CapturedPublicPhageCatalog) {
+  return { format: 'phage-explorer-public-catalog-source', version: 1,
+    source: 'NCBI nuccore EFetch', endpoint: 'https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi',
+    metadataOrigin: 'catalog-author', definitionSha256: catalog.sha256,
+    definition: catalog.document, original: catalog.sourceText };
+}
