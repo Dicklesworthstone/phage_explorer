@@ -141,6 +141,9 @@ export async function replayAnalysisRecord(
   } else if (saved.method.id === 'aligned-dna-neighbor-joining') {
     const { replayAlignedPhylogenyExperiment } = await import('./analysis/aligned-phylogeny');
     fresh = (await replayAlignedPhylogenyExperiment(content)).record;
+  } else if (saved.method.id === 'reference-codon-adaptation') {
+    const { replayReferenceCodonExperiment } = await import('./analysis/codon-reference');
+    fresh = (await replayReferenceCodonExperiment(content)).record;
   } else if (saved.method.id === 'non-b-dna-motifs') {
     const { replayNonBDNARecord, exportNonBDNATsv } = await import('./analysis/non-b-dna');
     fresh = (await replayNonBDNARecord(content)).record;

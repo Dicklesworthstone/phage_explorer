@@ -22,6 +22,9 @@ import { executeTerminalResearchRequest, validateTerminalResearchRequest,
   type TerminalResearchRequest, type TerminalResearchResult } from './research-replay.worker';
 
 import { replayAnalysisRecord } from '../../core/src/analysis-replay';
+import { importLocalGenomes } from '../../core/src/genome-import';
+import { createReferenceCodonExperiment, referenceGenomeFromPhage } from '../../core/src/analysis/codon-reference';
+import { createCodonReferenceCorpus } from '../../core/src/analysis/codon-reference-corpus';
 import { createGenomeComparisonExperiment, type ComparisonGenomeInput } from '../../comparison/src/comparison-experiment';
 import { buildAlignmentPangenome, createAlignmentPangenomeRecord, type PangenomeInput, type AlignmentPangenome } from '../../core/src/analysis/alignment-pangenome';
 import { createAlignedPhylogenyExperiment, createPangenomePhylogenyExperiment } from '../../core/src/analysis/aligned-phylogeny';
@@ -65,6 +68,131 @@ async function measuredAssayRecord(): Promise<AnalysisRecord> {
   return (await createEpistasisAssayExperiment(dataset, { bootstrapSamples: 200, seed: 17 })).record;
 }
 
+
+
+async function standaloneReferenceCodonRecords(): Promise<AnalysisRecord[]> {
+  const records: AnalysisRecord[] = [];
+  for (const geneticCode of [11, 4] as const) {
+    const genbank = (id: string, sequence: string) => ({ name: id + '.gb', text:
+      `LOCUS       ${id} ${sequence.length} bp DNA linear\nACCESSION   ${id}\nFEATURES             Location/Qualifiers\n`
+      + `     CDS             1..${sequence.length}\n                     /transl_table=${geneticCode}\nORIGIN\n        1 ${sequence}\n//\n` });
+    // Standard code: AAA/AAG encode Lys. Table 4: TGG/TGA both encode Trp.
+    const querySequence = geneticCode === 11 ? 'ATGAAAAAGTAA' : 'ATGTGGTGATAA';
+    const sourceSequence = geneticCode === 11 ? 'ATGAAAAAAAAAAAGTAA' : 'ATGTGGTGGTGGTGATAA';
+    const query = (await importLocalGenomes(genbank('QUERY', querySequence))).genomes[0];
+    const reference = JSON.stringify({ format: 'phage-explorer-codon-reference', version: 1,
+      name: 'Hand-counted supplied reference', organism: 'Synthetic', geneticCode,
+      source: { citation: 'Eight major and two minor synonymous codons, not measured expression', version: '1' },
+      counts: geneticCode === 11 ? { AAA: 8, AAG: 2 } : { TGG: 8, TGA: 2 } });
+    const counts = await createReferenceCodonExperiment(referenceGenomeFromPhage(query.phage), query.sequence, reference);
+    assert.equal(counts.analysis.summary.cai, 0.5); // sqrt(1 * 2/8), with Met and the terminal stop excluded.
+    const corpus = await createCodonReferenceCorpus(genbank('SOURCE', sourceSequence), {
+      name: 'Recounted source reference', organism: 'Synthetic', geneticCode, version: '1',
+      citation: 'Three major and one minor synonymous codons, independently counted',
+    });
+    const sourced = await createReferenceCodonExperiment(referenceGenomeFromPhage(query.phage), query.sequence, serializeAnalysisRecord(corpus.record));
+    assert(Math.abs(sourced.analysis.summary.cai! - Math.sqrt(1 / 3)) < 1e-12);
+    records.push(counts.record, sourced.record);
+  }
+  return records;
+}
+
+describe('reference-codon standalone replay', () => {
+  it('recomputes count and source-corpus references under standard and recoded genetic codes in shared and native workers', async () => {
+    const records = await standaloneReferenceCodonRecords();
+    assert.deepEqual(records.map(record => record.method.version), ['1', '2', '3', '4']);
+    for (const record of records) {
+      const content = '\uFEFF\n' + JSON.stringify(record) + '\n';
+      const shared = await replayAnalysisRecord(content);
+      const replay = await runTerminalResearchWorker({ type: 'replay-experiment', content, outputFormat: 'json' }, signal());
+      assert(replay.type === 'experiment-replayed');
+      assert.equal(shared.exportText, serializeAnalysisRecord(record)); assert.equal(replay.exportText, shared.exportText);
+      assert.deepEqual(shared.record, record); assert.deepEqual(shared.formats, ['json']);
+      const hash = createHash('sha256').update(content).digest('hex');
+      assert.equal(shared.inputSha256, hash); assert.equal(replay.report.inputRecordSha256, hash);
+      assert.equal(replay.report.resultId, record.resultId); assert.equal(replay.report.cacheKey, record.cacheKey);
+      assert.deepEqual(replay.report.method, record.method);
+      assert.deepEqual(replay.report.inputs, record.inputs.map(({ id, accession, source, sha256 }) => ({ id, accession, source, sha256 })));
+      assert.equal(replay.report.verified, true); assert.equal(replay.report.headless, true);
+      assert(!JSON.stringify(replay.report).includes('ATGAAAAAGTAA'));
+      assert.equal((await replayAnalysisRecord(content, 'none')).exportText, null);
+    }
+  });
+
+  it('rejects validly rehashed scores, source envelopes, reference counts and unsupported method versions', async () => {
+    const records = await standaloneReferenceCodonRecords();
+    for (const record of records) {
+      for (const change of [
+        (copy: AnalysisRecord) => { copy.fields.pooledCai.value = 0.75; },
+        (copy: AnalysisRecord) => { copy.inputs[0].description += ' substituted source'; },
+        (copy: AnalysisRecord) => { copy.method.version = 'unsupported-test-version'; },
+      ]) {
+        const content = await resign(record, change);
+        await parseAnalysisRecord(content); // Valid checksums do not establish a correct source-relative score.
+        await assert.rejects(replayAnalysisRecord(content));
+        await assert.rejects(runTerminalResearchWorker({ type: 'replay-experiment', content, outputFormat: 'json' }, signal()));
+      }
+    }
+    for (const change of [
+      (copy: AnalysisRecord) => { copy.inputs[0].data = 'ATGAAGAAGTAA'; },
+      (copy: AnalysisRecord) => {
+        const reference = JSON.parse(copy.inputs.find(input => input.id === 'reference')!.data as string);
+        reference.counts.AAG = 8;
+        copy.inputs.find(input => input.id === 'reference')!.data = JSON.stringify(reference);
+      },
+    ]) {
+      const content = await resign(records[0], change);
+      await parseAnalysisRecord(content);
+      await assert.rejects(runTerminalResearchWorker({ type: 'replay-experiment', content, outputFormat: 'json' }, signal()));
+    }
+  });
+
+  it('exports the complete verified codon experiment through the CLI and preserves its original source bytes', async () => {
+    const record = (await standaloneReferenceCodonRecords())[0], dir = await workspace();
+    const input = join(dir, 'reference-codons.json'), output = join(dir, 'verified-codons.json');
+    const content = '\uFEFF\n' + JSON.stringify(record) + '\n'; await writeFile(input, content);
+    const replay = await invoke(['replay-experiment', '--input', input, '--output', output]);
+    assert.equal(replay.code, 0, replay.error); assert.equal(JSON.parse(replay.output).verified, true);
+    assert.equal(await readFile(output, 'utf8'), serializeAnalysisRecord(record));
+    assert.equal((await stat(output)).mode & 0o777, 0o600);
+    assert(!replay.output.includes('ATGAAAAAGTAA')); assert(!replay.output.includes('Hand-counted supplied reference'));
+    assert.notEqual((await invoke(['replay-experiment', '--input', input, '--output', output])).code, 0);
+    assert.notEqual((await invoke(['replay-experiment', '--input', input, '--output', input])).code, 0);
+    assert.equal(await readFile(input, 'utf8'), content); assert.equal(await readFile(output, 'utf8'), serializeAnalysisRecord(record));
+    for (const format of ['tsv', 'fasta']) {
+      const destination = join(dir, 'not-created.' + format);
+      const result = await invoke(['replay-experiment', '--input', input, '--format', format, '--output', destination]);
+      assert.notEqual(result.code, 0); assert.match(result.error, format === 'tsv' ? /TSV export is not defined/ : /FASTA output is defined only/);
+      await absent(destination);
+    }
+  });
+});
+
+describe('complete standalone motif projections', () => {
+  it('exports all non-B candidates through the CLI without overwriting evidence or truncating the table', async () => {
+    const experiment = await executeNonBDNARequest({ sequence: 'GGGGGN'.repeat(65),
+      source: { name: '=Private motif source', accession: null, source: 'local' },
+      options: { ...DEFAULT_NON_B_DNA_OPTIONS, g4Window: 5 } });
+    assert.deepEqual(experiment.analysis.structures.map(row => [row.type, row.start, row.end, row.score]),
+      Array.from({ length: 65 }, (_, i) => ['G4', i * 6, i * 6 + 4, 4]));
+    const dir = await workspace(), input = join(dir, 'non-b.json'), output = join(dir, 'all-motifs.tsv');
+    const content = JSON.stringify(experiment.record) + '\n'; await writeFile(input, content);
+    const replay = await invoke(['replay-experiment', '--input', input, '--format', 'tsv', '--output', output]);
+    assert.equal(replay.code, 0, replay.error); assert.equal(JSON.parse(replay.output).verified, true);
+    const table = await readFile(output, 'utf8'); assert.equal(table, exportNonBDNATsv(experiment.record));
+    const lines = table.trimEnd().split('\n'); assert.equal(lines.length, 66);
+    const header = lines[0].split('\t'), last = lines.at(-1)!.split('\t');
+    assert.equal(last[header.indexOf('start_0based_inclusive')], '384');
+    assert.equal(last[header.indexOf('end_0based_inclusive')], '388');
+    assert.equal(last[header.indexOf('source')], "'=Private motif source");
+    assert.equal(last[header.indexOf('result_id')], experiment.record.resultId);
+    assert.equal((await stat(output)).mode & 0o777, 0o600);
+    assert(!replay.output.includes('GGGGGN')); assert(!replay.output.includes('Private motif source'));
+    assert.notEqual((await invoke(['replay-experiment', '--input', input, '--format', 'tsv', '--output', output])).code, 0);
+    assert.notEqual((await invoke(['replay-experiment', '--input', input, '--output', input])).code, 0);
+    assert.equal(await readFile(input, 'utf8'), content); assert.equal(await readFile(output, 'utf8'), table);
+  });
+});
 
 describe('shared standalone scientific replay', () => {
   async function replayBoth(record: AnalysisRecord, content = serializeAnalysisRecord(record)): Promise<AnalysisRecord> {

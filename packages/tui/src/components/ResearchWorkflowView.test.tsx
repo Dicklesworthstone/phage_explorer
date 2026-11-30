@@ -16,7 +16,7 @@ import { createRestrictionDigestRecord } from '../../../core/src/analysis/restri
 import { replayAlignmentPangenome } from '../../../core/src/analysis/alignment-pangenome';
 import { replayAlignedPhylogenyExperiment } from '../../../core/src/analysis/aligned-phylogeny';
 import { replayRNAStructureRecord } from '../../../core/src/analysis/rna-structure-experiment';
-import { replayNonBDNARecord } from '../../../core/src/analysis/non-b-dna';
+import { replayNonBDNARecord, exportNonBDNATsv } from '../../../core/src/analysis/non-b-dna';
 import { replayGenomeComparisonExperiment } from '../../../comparison/src/comparison-experiment';
 import { replaySyntenyExperiment, SYNTENY_EXPERIMENT_PARAMETERS } from '../../../comparison/src/synteny-experiment';
 import { mosaicResultFromRecord } from '../../../core/src/analysis/recombination-radar';
@@ -227,6 +227,30 @@ describe('Ink research workflow workspace', () => {
       assert.equal(session.getSnapshot().error, null); assert.equal(session.availableResults()?.provenance, 'verified');
       assert.equal(session.availableResults()!.json, archive);
       assert.equal(genomes.getSnapshot().localCount, 1); assert.equal(genomes.getSnapshot().review, null);
+
+      // A plan's own exported result must also work in the standalone workspace.
+      const directory = await mkdtemp(join(tmpdir(), 'phage-ink-non-b-replay-'));
+      const source = join(directory, 'non-b-experiment.json'), destination = join(directory, 'non-b-motifs.tsv');
+      const original = JSON.stringify(session.analysis(1)) + '\n';
+      await writeFile(source, original, { flag: 'wx', mode: 0o600 });
+      const before = session.getSnapshot();
+      await press('o', 'Saved plan, workflow or complete archive path:');
+      test.input(source); await new Promise(resolve => setTimeout(resolve, 30));
+      await press('\r', 'Experiment integrity checked; numerical replay not run');
+      assert.equal(session.getSnapshot().experiment!.verified, null);
+      await press('r', 'Standalone numerical replay verified');
+      assert.equal(session.getSnapshot().experiment!.verified!.record.resultId, fresh.record.resultId);
+      await press('w', 'New verified experiment TSV destination:');
+      test.input(destination); await new Promise(resolve => setTimeout(resolve, 30));
+      await press('\r', 'Saved '); await waitFor(() => session.getSnapshot().busy === null);
+      assert.equal(await readFile(destination, 'utf8'), exportNonBDNATsv(fresh.record));
+      assert.equal(await readFile(source, 'utf8'), original);
+      assert.equal(session.getSnapshot().experiment!.json, original);
+      assert.strictEqual(session.getSnapshot().document, before.document);
+      assert.strictEqual(session.getSnapshot().draft, before.draft);
+      assert.strictEqual(session.getSnapshot().completedRun, before.completedRun);
+      assert.equal(session.availableResults()!.json, archive);
+      assert(!test.output().includes('G'.repeat(25)), 'standalone controls must not print the embedded private sequence');
     } finally { test.ui.unmount(); session.cancel(); await genomes.close(); }
   });
 

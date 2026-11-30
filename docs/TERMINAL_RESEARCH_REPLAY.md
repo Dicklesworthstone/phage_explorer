@@ -101,11 +101,13 @@ the full captured inputs and results.
 The replay engine is shared with `phage-explorer workflow replay-experiment`
 and the browser's standalone experiment workspace. It supports the same methods
 and versions, including complete genome comparisons, alignment pangenomes,
-aligned-DNA phylogenies (including pangenome-backed and masked versions), Non-B DNA
-motifs, circular digests and exact repeats, RNA interval pairing,
+aligned-DNA phylogenies (including pangenome-backed and masked versions),
+reference-backed codon adaptation (count tables or captured source corpora,
+including recoded genetic codes), Non-B DNA motifs, circular digests and exact
+repeats, RNA interval pairing,
 attachment/excision products, supplied measured assays, reference comparisons and
-supported protein evidence. Comparison, pangenome and phylogeny records provide
-complete JSON; Non-B DNA also provides candidate-coordinate TSV. Unsupported
+supported protein evidence. Comparison, pangenome, phylogeny and reference-codon
+records provide complete JSON; Non-B DNA also provides candidate-coordinate TSV. Unsupported
 methods remain inspectable and can be copied as original JSON; they cannot
 be marked numerically verified. Not every method has a TSV or FASTA projection.
 An unsupported export fails before creating a destination.
