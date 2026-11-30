@@ -77,7 +77,9 @@ export class RNAStructureSession {
     if (previous) this.publish({ busy: false, cancelled: true });
   };
   /** Optional saved evidence must match the freshly computed record in full.
-   * It is snapshotted before worker execution and is never rebaselined.
+   * It is snapshotted before worker execution and is never rebaselined. Replays
+   * retain the preceding accepted source until their replacement is verified.
+   * Live interval changes still invalidate the previous view immediately.
    */
   run = async (input: RNAStructureRequest, saved?: AnalysisRecord): Promise<boolean> => {
     if (!this.active) return false;
@@ -87,7 +89,8 @@ export class RNAStructureSession {
     try {
       const request = validateRNAStructureRequest(structuredClone(input));
       const expected = saved === undefined ? null : structuredClone(saved);
-      this.publish({ input, request, accepted: null, busy: true, error: null, cancelled: false });
+      this.publish({ ...(expected === null ? { input, request, accepted: null } : {}),
+        busy: true, error: null, cancelled: false });
       if (!current()) return false;
       const result = await new Promise<RNAStructureWorkResult>((resolve, reject) => {
         let worker: RNAStructureWorker | null = null, done = false, validating = false;
@@ -144,13 +147,13 @@ export class RNAStructureSession {
       });
       if (!current()) return false;
       this.operation = null;
-      this.publish({ accepted: result, busy: false, error: null });
+      this.publish({ input, request, accepted: result, busy: false, error: null });
       return true;
     } catch (cause) {
       if (!current()) return false;
       this.operation = null;
-      this.publish({ input, request: this.snapshot.input === input ? this.snapshot.request : null,
-        accepted: null, busy: false, error: cause instanceof Error ? cause.message : String(cause) });
+      this.publish({ ...(saved === undefined ? { input, request: this.snapshot.input === input ? this.snapshot.request : null, accepted: null } : {}),
+        busy: false, cancelled: false, error: cause instanceof Error ? cause.message : String(cause) });
       return false;
     }
   };

@@ -23,6 +23,7 @@ import { executeGenomeCdsRequest } from '../workers/GenomeCdsSession';
 import proteinReference from '../../../../data/protein-references/lambda-lamb-v1.json';
 import { parseProteinReferenceBundle, parseProteinAlignmentFasta, prepareProteinCoordinateInput } from '../../../core/src/protein-reference';
 import { ProteinEvidenceSession, executeProteinEvidenceRequest, type ProteinEvidenceRequest } from '../workers/ProteinEvidenceSession';
+import { RNAStructureSession, parseRNAStructureRecord, type RNAStructureRequest } from '../workers/RNAStructureSession';
 
 import { readLocalTextFile } from '../utils/fileSystem';
 
@@ -556,6 +557,61 @@ async function savedCollection(rows: Array<{ kind: ResearchSnapshotKind; name: s
 }
 
 describe('portable saved research collections', () => {
+  it('reopens reverse genomic and coding-transcript RNA intervals from a mixed collection without replacing their source or settings', async () => {
+    const requests: RNAStructureRequest[] = [
+      { sequence: 'GGGTTTCCC', source: { name: 'Reverse genomic stem', accession: 'PRIVATE_RNA', source: 'local',
+        coordinateSystem: 'genome-forward', sourceLength: 500, start: 40, end: 49, strand: '-', gene: null },
+        options: { windowSize: 9, stepSize: 9, minLoopSize: 3, allowWobble: false, includeSynonymousStress: false } },
+      { sequence: 'GGGAAACCC', source: { name: 'Extracted joined CDS', accession: null, source: 'local',
+        coordinateSystem: 'cds-transcript', sourceLength: 30, start: 3, end: 12, strand: '+', gene: 'Synthetic joined CDS' },
+        options: { windowSize: 9, stepSize: 3, minLoopSize: 3, allowWobble: true, frame: 0, includeSynonymousStress: true } },
+    ];
+    const results = await Promise.all(requests.map(executeRNAStructureRequest));
+    const protein = await executeProteinEvidenceRequest({ kind: 'analyze-alignment',
+      input: parseProteinAlignmentFasta('>a\nAC\n>b\nAG\n', 'Separate protein source',
+        { kind: 'demo', description: 'Synthetic two-row protein alignment', reference: null }), options: { proteinId: 'a' } });
+    if (protein.kind !== 'alignment-experiment') throw new Error('Expected supplied protein evidence');
+    const collection = await savedCollection([
+      { kind: 'genomes', name: 'Original genome workspace', content },
+      { kind: 'protein-alignment', name: 'Independent protein experiment', content: serializeAnalysisRecord(protein.experiment.record) },
+      ...results.map(result => ({ kind: 'rna' as const, name: result.request.source.name, content: serializeAnalysisRecord(result.record) })),
+    ]);
+    const manifest = await parseResearchCollection(collection);
+    await fixture(async ({ store }) => {
+      const preview = await store.previewCollection(collection); assert.equal(preview.additions, 4);
+      await store.importCollection(preview);
+      const reopened = new ResearchStorage('isolated-test');
+      const session = new RNAStructureSession(() => new Worker(new URL('../workers/rna-structure.worker.ts', import.meta.url), { type: 'module' }));
+      session.activate();
+      const open = async (content: string) => {
+        const parsed = await parseRNAStructureRecord(content);
+        await replaySavedResearch(new AbortController().signal, { run: () => session.run(parsed.request, parsed.record),
+          cancel: session.cancel, error: () => session.getSnapshot().error });
+      };
+      try {
+        for (const original of results) {
+          const entry = manifest.snapshots.find(row => row.kind === 'rna' && row.name === original.request.source.name)!;
+          const saved = await reopened.read(entry.id, 'rna');
+          assert.equal(saved.content, serializeAnalysisRecord(original.record));
+          assert.throws(() => validateResearchSnapshotContent('protein-alignment', saved.content), /match/);
+          await open(saved.content);
+          const accepted = session.getSnapshot().accepted!;
+          assert.deepEqual(accepted.request, original.request);
+          assert.deepEqual(accepted.record, original.record);
+          assert.deepEqual(accepted.analysis.windows[0].pairs, [[0, 8], [1, 7], [2, 6]]);
+          assert.equal(accepted.analysis.codonStress.length, original.request.source.gene ? 3 : 0);
+          const changed = structuredClone(original.record);
+          (changed.inputs[0].data as { sequence: string }).sequence = 'AAAAAAAAA';
+          const forged = await createAnalysisRecord({ ...changed, inputs: changed.inputs.map(({ sha256: _sha, ...input }) => input) });
+          const bad = await reopened.save('rna', 'Changed bases with the old saved structure', serializeAnalysisRecord(forged));
+          await assert.rejects(open((await reopened.read(bad.id, 'rna')).content), /differ from the saved/);
+          assert.equal(session.getSnapshot().accepted, accepted);
+          assert.deepEqual(session.getSnapshot().request, original.request);
+        }
+        for (const row of manifest.snapshots) assert.deepEqual(await reopened.read(row.id, row.kind), row);
+      } finally { session.deactivate(); }
+    });
+  });
   it('transfers all three protein input families and freshly verifies each in its actual worker before accepting a saved result', async () => {
     const source = { kind: 'demo' as const, description: 'Independent protein arithmetic fixtures', reference: 'Literal alignment counts and 3-4-5 geometry' };
     const alignment = parseProteinAlignmentFasta('>target\nA-CXG\n>h1\nA-CYG\n>h2\nC--ZX\n>h3\nXTC-W\n', 'Tiny protein MSA', source);

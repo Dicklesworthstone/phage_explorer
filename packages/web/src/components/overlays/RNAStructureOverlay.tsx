@@ -24,7 +24,6 @@ import {
   serializeAnalysisRecord,
   RNA_STRUCTURE_LIMITS,
   extractGeneSequence,
-  type AnalysisRecord,
   type RNAStructureAnalysis,
   type CodonStress,
   type RegulatoryHypothesis,
@@ -404,8 +403,8 @@ function CodonDetail({ codon, colors }: CodonDetailProps): React.ReactElement {
 /** Saved experiments own a separate source and worker. Reopening never attaches
  * imported results to the current catalogue selection or modifies that genome.
  */
-function RNAReplayPanel({ currentRecord, currentName, currentBusy }: {
-  currentRecord: AnalysisRecord | null; currentName: string; currentBusy: boolean;
+function RNAReplayPanel({ currentResult, currentBusy }: {
+  currentResult: RNAStructureWorkResult | null; currentBusy: boolean;
 }): React.ReactElement {
   const session = useMemo(() => new RNAStructureSession(() =>
     new Worker(new URL('../../workers/rna-structure.worker.ts', import.meta.url), { type: 'module' })), []);
@@ -458,11 +457,12 @@ function RNAReplayPanel({ currentRecord, currentName, currentBusy }: {
   };
   const analysisBusy = pending || snapshot.busy;
   const busy = analysisBusy || storageBusy;
-  const accepted = analysisBusy ? null : verified;
+  // Keep the preceding verified source and exports available during a replacement.
+  const accepted = verified;
   const source = accepted?.request.source ?? null;
-  const captureRecord = captureSource === 'current' ? currentBusy ? null : currentRecord : accepted?.record ?? null;
+  const captured = captureSource === 'current' ? currentBusy ? null : currentResult : accepted;
   const exportResult = (format: 'json' | 'tsv') => {
-    if (!accepted || busy) return;
+    if (!accepted) return;
     try {
       downloadString(format === 'json' ? serializeAnalysisRecord(accepted.record) : exportRNAStructureTsv(accepted.record),
         'verified-rna-analysis.' + format, format === 'json' ? 'application/json' : 'text/tab-separated-values');
@@ -472,11 +472,14 @@ function RNAReplayPanel({ currentRecord, currentName, currentBusy }: {
     <section aria-label="RNA experiment library" style={{ display: 'grid', gap: '.5rem' }}>
       <label>RNA snapshot source <select value={captureSource} disabled={busy}
         onChange={event => setCaptureSource(event.target.value as 'current' | 'replayed')}>
-        <option value="current" disabled={!currentRecord || currentBusy}>Current interval analysis · {currentName}</option>
+        <option value="current" disabled={!currentResult || currentBusy}>Current interval analysis · {currentResult?.request.source.name ?? 'RNA interval'}</option>
         <option value="replayed" disabled={!accepted}>Verified reopened experiment{source ? ` · ${source.name}` : ''}</option>
       </select></label>
-      <SavedResearchPanel kind="rna" suggestedName={`${captureSource === 'current' ? currentName : source?.name ?? 'Reopened interval'} · RNA`}
-        capture={captureRecord ? () => serializeAnalysisRecord(captureRecord) : null}
+      <p aria-label="RNA snapshot contents">{captured ? 'Snapshot will contain ' + captured.request.source.name + ', ' + captured.request.source.coordinateSystem +
+        ' positions ' + (captured.request.source.start + 1) + '–' + captured.request.source.end + ', strand ' + captured.request.source.strand +
+        ', and its accepted settings and results.' : 'No completed result is available for the selected snapshot source.'}</p>
+      <SavedResearchPanel kind="rna" suggestedName={(captured?.request.source.name ?? 'RNA interval') + ' · RNA'}
+        capture={captured ? () => serializeAnalysisRecord(captured.record) : null}
         disabled={analysisBusy} onActivityChange={setStorageBusy} restore={restoreContent} />
       <p>Choose the completed interval to save. Opening a snapshot recomputes its original source and settings in the separate replay panel below.</p>
     </section>
@@ -490,6 +493,7 @@ function RNAReplayPanel({ currentRecord, currentName, currentBusy }: {
         onChange={event => { const file = event.target.files?.[0]; event.target.value = ''; if (file) void restore(file); }} /></label>
       <button type="button" disabled={!analysisBusy} onClick={cancel}>Cancel RNA replay</button>
       <div role="status">{analysisBusy ? 'Reading and recomputing the saved RNA experiment…'
+        : storageBusy ? 'Working with saved RNA snapshots…'
         : accepted ? 'Verified saved RNA experiment: every field matches fresh computation.' : 'Choose an exported RNA analysis to verify.'}</div>
       {error && <div role="alert">{error}</div>}
       {accepted && source && <section aria-label="Verified saved RNA result" data-result-id={accepted.record.resultId}>
@@ -659,7 +663,7 @@ export function RNAStructureOverlay({
         Each window is folded independently; their structures need not combine into one whole-transcript fold.
         Scores count pairs; they are not free energies or calibrated functional predictions.
       </p>
-      <RNAReplayPanel currentRecord={accepted?.record ?? null} currentName={source?.name ?? currentPhage?.name ?? 'RNA interval'} currentBusy={busy} />
+      <RNAReplayPanel currentResult={accepted} currentBusy={busy} />
       <div style={{ display: 'flex', gap: '1rem', alignItems: 'center', flexWrap: 'wrap' }}>
         <label>View: <select value={viewMode} onChange={event => setViewMode(event.target.value as 'genome' | 'gene')} style={fieldStyle}>
           <option value="genome">Genome interval</option><option value="gene">Single Gene</option>

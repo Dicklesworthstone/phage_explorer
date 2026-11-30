@@ -340,9 +340,18 @@ test('saved RNA experiments reopen with their own source and reject forged or ca
   page.on('request', request => { const body = request.postData(); if (body) requests.push(body); });
   try {
     await expect(overlay.getByTestId('rna-accepted-interval')).toContainText('Analyzed 1–600 of 900 genomic bases.');
-    await overlay.getByText('Reopen an exported RNA experiment', { exact: true }).click();
+    const research = overlay.getByRole('region', { name: 'RNA experiment library', exact: true });
     const replay = overlay.getByRole('region', { name: 'RNA experiment replay', exact: true });
     const file = replay.getByLabel('RNA analysis JSON (up to 10 MiB)', { exact: true });
+    const library = research.locator('details[aria-label="Saved RNA interval experiments"]');
+    await expect(research.getByLabel('RNA snapshot source', { exact: true })).toHaveValue('current');
+    await expect(research.getByLabel('RNA snapshot contents', { exact: true })).toContainText('positions 1–600, strand +');
+    await library.locator('summary').click();
+    await library.getByLabel('Snapshot name', { exact: true }).fill('Current explorer RNA interval');
+    await library.getByRole('button', { name: 'Save snapshot locally', exact: true }).click();
+    await expect(library.getByRole('status')).toContainText('Saved an immutable');
+    const currentSnapshotId = await library.getByLabel('Saved snapshot', { exact: true }).inputValue();
+    await overlay.getByText('Reopen an exported RNA experiment', { exact: true }).click();
     const request = { sequence: 'GGGTTTCCC',
       source: { name: 'Saved local stem α', accession: 'RNA_PRIVATE', source: 'local' as const, coordinateSystem: 'genome-forward' as const,
         sourceLength: 500, start: 40, end: 49, strand: '-' as const, gene: null },
@@ -357,6 +366,30 @@ test('saved RNA experiments reopen with their own source and reject forged or ca
     await expect(rows).toHaveCount(1);
     await expect(rows.first()).toContainText('(((...)))');
     await expect(rows.first().getByRole('cell').nth(1)).toHaveText('3');
+    await expect(research.getByLabel('RNA snapshot source', { exact: true })).toHaveValue('replayed');
+    await expect(research.getByLabel('RNA snapshot contents', { exact: true })).toContainText('positions 41–49, strand -');
+    await library.getByLabel('Snapshot name', { exact: true }).fill('Reopened reverse RNA interval');
+    await library.getByRole('button', { name: 'Save snapshot locally', exact: true }).click();
+    await expect(library.getByRole('status')).toContainText('Saved an immutable');
+    const reopenedSnapshotId = await library.getByLabel('Saved snapshot', { exact: true }).inputValue();
+    expect(reopenedSnapshotId).not.toBe(currentSnapshotId);
+
+    await page.reload();
+    await expect(overlay.getByTestId('rna-accepted-interval')).toContainText('Analyzed 1–600 of 900 genomic bases.');
+    await expect(saved).toHaveCount(0);
+    await library.locator('summary').click();
+    await expect(library.getByLabel('Saved snapshot', { exact: true }).locator('option')).toHaveCount(3);
+    await library.getByLabel('Saved snapshot', { exact: true }).selectOption(currentSnapshotId);
+    await library.getByRole('button', { name: 'Open saved snapshot', exact: true }).click();
+    await expect(library.getByRole('status')).toContainText('recomputed and verified');
+    await expect(replay).toBeVisible();
+    await expect(saved).toContainText('1–600 of 900 bases, strand +');
+    await expect(saved).not.toHaveAttribute('data-result-id', record.resultId);
+    await library.getByLabel('Saved snapshot', { exact: true }).selectOption(reopenedSnapshotId);
+    await library.getByRole('button', { name: 'Open saved snapshot', exact: true }).click();
+    await expect(library.getByRole('status')).toContainText('recomputed and verified');
+    await expect(saved).toHaveAttribute('data-result-id', record.resultId);
+    await expect(saved).toContainText('41–49 of 500 bases, strand -');
 
     await page.evaluate(() => window.geneAnalysisIdentityFixture.select('b'));
     await expect(saved).toHaveAttribute('data-result-id', record.resultId);

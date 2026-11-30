@@ -1,6 +1,7 @@
 import { describe, it } from 'bun:test';
 import assert from 'node:assert/strict';
 import { createAnalysisRecord, parseAnalysisRecord, serializeAnalysisRecord, type AnalysisRecord } from '../../../core/src/analysis-result';
+import { replaySavedResearch } from '../db/research-storage';
 import { RNAStructureSession, executeRNAStructureRequest, parseRNAInterval, mapRNAInterval,
   parseRNAStructureRecord, replayRNAStructureRecord, exportRNAStructureTsv, readRNAExperimentFile,
   type RNAStructureRequest, type RNAStructureMessage, type RNAStructureWorker } from './RNAStructureSession';
@@ -282,13 +283,15 @@ describe('reopening complete RNA experiments', () => {
     workers[0].reply({ kind: 'result', result: await executeRNAStructureRequest(workers[0].sent[0]) });
     assert.equal(await pending, true);
     assert.equal(session.getSnapshot().accepted?.record.resultId, original.resultId);
+    const accepted = session.getSnapshot().accepted, acceptedRequest = session.getSnapshot().request;
 
     const wrong = structuredClone(original);
     (wrong.fields.analysis.value as { windows: Array<{ pairCount: number }> }).windows[0].pairCount = 999;
     const rejected = session.run(fixture(), await resignRNA(wrong));
     workers[1].reply({ kind: 'result', result: await executeRNAStructureRequest(workers[1].sent[0]) });
     assert.equal(await rejected, false);
-    assert.equal(session.getSnapshot().accepted, null);
+    assert.equal(session.getSnapshot().accepted, accepted);
+    assert.equal(session.getSnapshot().request, acceptedRequest);
     assert.match(session.getSnapshot().error!, /differ from the saved/);
     session.deactivate();
   });
@@ -300,9 +303,53 @@ describe('reopening complete RNA experiments', () => {
       const original = await executeRNAStructureRequest(fixture());
       const parsed = await parseRNAStructureRecord(serializeAnalysisRecord(original.record));
       assert.equal(await session.run(parsed.request, parsed.record), true);
+      const accepted = session.getSnapshot().accepted;
       const forged = structuredClone(original.record);
       (forged.fields.analysis.value as { windows: Array<{ structure: string }> }).windows[0].structure = '.........';
       assert.equal(await session.run(parsed.request, await resignRNA(forged)), false);
+      assert.equal(session.getSnapshot().accepted, accepted);
+      assert.equal(serializeAnalysisRecord(session.getSnapshot().accepted!.record), serializeAnalysisRecord(original.record));
+    } finally { session.deactivate(); }
+  });
+  it('keeps a verified interval through cancellation and invalid replacement, while live source changes still clear it', async () => {
+    const { session, workers } = setup();
+    try {
+      const original = await executeRNAStructureRequest(fixture());
+      const first = session.run(original.request, original.record);
+      workers[0].reply({ kind: 'result', result: original }); assert.equal(await first, true);
+      const accepted = session.getSnapshot().accepted!, source = session.getSnapshot().request;
+      const replacement = await executeRNAStructureRequest({ ...fixture(), sequence: 'AAAAAAAAA',
+        source: { ...fixture().source, name: 'Different saved interval', strand: '-' } });
+      const controller = new AbortController();
+      const pending = replaySavedResearch(controller.signal, {
+        run: () => session.run(replacement.request, replacement.record), cancel: session.cancel,
+        error: () => session.getSnapshot().error,
+      });
+      await Promise.resolve();
+      const late = workers[1].onmessage!;
+      assert.equal(session.getSnapshot().accepted, accepted);
+      assert.equal(session.getSnapshot().request, source);
+      controller.abort(); await assert.rejects(pending, { name: 'AbortError' });
+      assert.equal(workers[1].terminated, 1);
+      late({ data: { kind: 'result', result: replacement } } as MessageEvent<RNAStructureMessage>);
+      assert.equal(session.getSnapshot().accepted, accepted);
+      assert.equal(session.getSnapshot().cancelled, true);
+
+      const invalid = structuredClone(replacement.request); invalid.source.end++;
+      assert.equal(await session.run(invalid, replacement.record), false);
+      assert.match(session.getSnapshot().error!, /declared length/);
+      assert.equal(session.getSnapshot().accepted, accepted);
+      assert.equal(session.getSnapshot().request, source);
+      assert.equal(workers.length, 2);
+
+      const replay = session.run(replacement.request, replacement.record);
+      workers[2].reply({ kind: 'result', result: replacement }); assert.equal(await replay, true);
+      assert.equal(session.getSnapshot().accepted!.record.resultId, replacement.record.resultId);
+      assert.equal(session.getSnapshot().request!.source.name, 'Different saved interval');
+      const live = session.run(fixture());
+      assert.equal(session.getSnapshot().accepted, null);
+      assert.equal(session.getSnapshot().request!.source.name, 'Local interval');
+      session.cancel(); assert.equal(await live, false);
       assert.equal(session.getSnapshot().accepted, null);
     } finally { session.deactivate(); }
   });

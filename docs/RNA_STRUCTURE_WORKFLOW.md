@@ -128,7 +128,8 @@ The reopened result is labeled with its **saved source**, coordinate system,
 interval and strand. It does not adopt the current explorer genome's name or
 change that genome's selection. Closing the RNA overlay or choosing **Cancel RNA replay**
 interrupts both file reading and computation; a cancelled file or late worker
-reply cannot install a new result. This path also accepts exports from the RNA
+reply cannot install a new result. A failed or cancelled replacement preserves
+the preceding verified interval, its source labels and its exports. This path also accepts exports from the RNA
 Signals view, including reverse-strand genomic intervals. Unsupported method
 versions are refused rather than recalculated using new defaults.
 
@@ -154,11 +155,28 @@ The existing command's exclusive-create output, timeout and cancellation rules
 apply. These commands do not update an installed older binary. Original numerical
 work limits remain in force, and missing source data are never fetched.
 
+Use **RNA snapshot source** in the always-visible library section to choose either
+the **Current interval analysis** or the **Verified reopened experiment**. The panel states exactly which source,
+coordinates and strand will be saved; the current interval is the initial choice,
+and a successfully reopened experiment selects its own verified interval. Expand
+**Saved RNA interval experiments on this device**, name the snapshot and choose
+**Save snapshot locally**. Only that accepted result is captured, including its
+original nucleotide sequence and complete settings. Unapplied control edits and
+the other displayed result are not part of the snapshot.
+
+After a reload, open the RNA explorer and this section, select the saved snapshot,
+then choose **Open saved snapshot**. Reopening uses the same fresh computation and
+full-result verification as file imports. It does not change the current genome
+or automatically run at startup. RNA snapshots also travel in the shared portable
+research collection alongside genomes, proteins and other saved experiments;
+collection import retains their original JSON and requires explicit reopening.
+See [local research storage](LOCAL_RESEARCH_LIBRARY.md) for quotas, storage
+durability and backup controls.
+
 Replay verifies numerical reproducibility against the supplied source and
 assumptions. It does not authenticate the source annotation or establish biological
-validity. Exported JSON and TSV contain sequence data. Standalone RNA imports are
-session-only; automatic persistence and standalone saved-library reopening remain
-outside this interface.
+validity. Exported JSON and TSV contain sequence data. Unsaved RNA work remains
+session-only; persistence requires the explicit save action.
 
 ## Record RNA as part of a research workflow
 
