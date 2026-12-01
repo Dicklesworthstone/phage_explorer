@@ -14,6 +14,7 @@
 #
 # Flags:
 #   --version vX.Y.Z  Pin specific version
+#   --release-dir DIR Install verified local release assets offline
 #   --revision SHA    Build an exact Git commit from source
 #   --dest DIR        Install directory
 #   --system          Install to /usr/local/bin
@@ -40,6 +41,7 @@ BINARY="${BINARY:-phage-explorer}"
 DEST="${DEST:-$HOME/.local/bin}"
 VERSION="${VERSION:-}"
 SOURCE_REVISION=""
+RELEASE_DIR=""
 FROM_SOURCE=0
 DATABASE_MODE=missing
 EASY_MODE=0
@@ -100,6 +102,7 @@ ${BOLD}Usage:${NC}
 
 ${BOLD}Options:${NC}
   --version vX.Y.Z   Pin specific version (default: latest release)
+  --release-dir DIR  Install offline from a directory of release assets and checksums
   --revision SHA     Build a specific 40-character Git commit with its locked dependencies
   --dest DIR         Install directory (default: ~/.local/bin)
   --system           Install to /usr/local/bin (may require sudo)
@@ -148,6 +151,11 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --version)
       VERSION="$2"
+      shift 2
+      ;;
+    --release-dir)
+      [[ -n "${2:-}" && -d "$2" ]] || die "--release-dir requires an existing release directory"
+      RELEASE_DIR="$(CDPATH= cd -- "$2" && pwd -P)" || die "Cannot access release directory: $2"
       shift 2
       ;;
     --revision)
@@ -200,6 +208,11 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+if [[ -n "$RELEASE_DIR" ]]; then
+  [[ "$FROM_SOURCE" == 0 && -z "$VERSION" ]] || die "--release-dir selects local assets and cannot be combined with --from-source, --revision or a release version"
+  [[ "$SKIP_CHECKSUMS" == 0 ]] || die "--release-dir requires verified assets"
+fi
 
 if [[ -n "$SOURCE_REVISION" && -n "$VERSION" ]]; then
   die "Choose one install target: --revision or a release version (--version or VERSION)"
@@ -351,6 +364,20 @@ sha256_of() {
   printf '%s\n' "$sum"
 }
 
+# Read a named release asset into a staging file, or to stdout for a sidecar.
+# Every caller supplies a fixed asset name derived from the supported platforms.
+read_release_asset() {
+  local name="$1" output="${2:-}"
+  if [[ -n "$RELEASE_DIR" ]]; then
+    [[ -f "$RELEASE_DIR/$name" ]] || return 1
+    if [[ -n "$output" ]]; then cat "$RELEASE_DIR/$name" >"$output"; else cat "$RELEASE_DIR/$name"; fi
+  elif [[ -n "$output" ]]; then
+    curl -fsSL "$RELEASE_URL/$name" -o "$output"
+  else
+    curl -fsSL "$RELEASE_URL/$name"
+  fi
+}
+
 # Print the one SHA-256 that sha256.txt (or the asset's own .sha256 sidecar)
 # publishes for an exact asset name. Fails when there is none, or more than one.
 expected_sha256() {
@@ -363,7 +390,7 @@ expected_sha256() {
       return 0
     fi
   fi
-  sidecar="$(curl -fsSL "$RELEASE_URL/$name.sha256" 2>/dev/null || true)"
+  sidecar="$(read_release_asset "$name.sha256" 2>/dev/null)" || return 1
   sums="$(printf '%s\n' "$sidecar" | awk -v n="$name" 'length($1) == 64 && $1 ~ /^[0-9a-fA-F]+$/ && ($2 == n || $2 == "*" n || $2 == "") {print tolower($1)}' | sort -u)"
   [[ -n "$sums" && "$(printf '%s\n' "$sums" | wc -l | tr -d ' ')" == "1" ]] || return 1
   printf '%s\n' "$sums"
@@ -448,7 +475,9 @@ log "Asset: $ASSET_NAME"
 
 log_step 2 "Resolving version..."
 
-if [[ -z "$VERSION" && -z "$SOURCE_REVISION" ]]; then
+if [[ -n "$RELEASE_DIR" ]]; then
+  log "Using release assets from $RELEASE_DIR"
+elif [[ -z "$VERSION" && -z "$SOURCE_REVISION" ]]; then
   log "Fetching latest release tag..."
   VERSION=$(curl -fsSL "https://api.github.com/repos/$OWNER/$REPO/releases/latest" \
     | grep -o '"tag_name": *"[^"]*"' \
@@ -514,7 +543,7 @@ fetch_release_checksums() {
     || die "Cannot create a temporary file for sha256.txt; $NOT_CHANGED"
   # A missing sha256.txt is not fatal by itself: expected_sha256 then tries
   # the asset's .sha256 sidecar, and fails if that is missing too.
-  curl -fsSL "$RELEASE_URL/sha256.txt" -o "$CHECKSUMS_FILE" 2>/dev/null || : >"$CHECKSUMS_FILE"
+  read_release_asset sha256.txt "$CHECKSUMS_FILE" 2>/dev/null || : >"$CHECKSUMS_FILE"
 }
 
 # Read-only lookup, safe inside $(...); fetch_release_checksums must already
@@ -597,14 +626,16 @@ select_existing_catalog() {
   log_warn "  curl -fsSL https://raw.githubusercontent.com/$OWNER/$REPO/main/install.sh | bash -s -- --with-database"
 }
 
-if [[ $FROM_SOURCE -eq 0 && -n "$VERSION" ]]; then
+if [[ $FROM_SOURCE -eq 0 && ( -n "$VERSION" || -n "$RELEASE_DIR" ) ]]; then
   STAGED_BIN="$(new_staging_file "$DEST" "$BINARY")"
-  log "Downloading $ASSET_NAME..."
-  if curl -fsSL "$RELEASE_URL/$ASSET_NAME" -o "$STAGED_BIN" 2>/dev/null; then
+  log "Staging $ASSET_NAME..."
+  if read_release_asset "$ASSET_NAME" "$STAGED_BIN" 2>/dev/null; then
     fetch_release_checksums
     verify_sha256 "$STAGED_BIN" "$(release_sha256 "$ASSET_NAME")" "$ASSET_NAME" \
       || die "Refusing to install $ASSET_NAME; $NOT_CHANGED"
     chmod 755 "$STAGED_BIN"
+  elif [[ -n "$RELEASE_DIR" ]]; then
+    die "Cannot read $ASSET_NAME from $RELEASE_DIR; $NOT_CHANGED"
   else
     rm -f "$STAGED_BIN"
     STAGED_BIN=""
@@ -697,18 +728,18 @@ elif [[ "$DATABASE_MODE" != skip ]]; then
     cp "$SRC_DB" "$STAGED_DB" || die "Cannot stage the database; $NOT_CHANGED"
     verify_sha256 "$STAGED_DB" "$EXPECTED_DB" "phage.db (source tree, per phage.db.manifest.json)" \
       || die "Refusing to install the database; $NOT_CHANGED"
-  elif [[ -n "$VERSION" ]]; then
+  elif [[ -n "$VERSION" || -n "$RELEASE_DIR" ]]; then
     # Whatever the transport, the installed bytes must be the phage.db the
     # release publishes a checksum for.
     fetch_release_checksums
     if [[ -z "$EXPECTED_DB" ]]; then EXPECTED_DB="$(release_sha256 phage.db)"; fi
     [[ $SKIP_CHECKSUMS -eq 1 || -n "$EXPECTED_DB" ]] \
-      || die "Release $VERSION publishes no SHA-256 for phage.db; refusing to install an unverified database; $NOT_CHANGED"
+      || die "Release ${VERSION:-directory} publishes no SHA-256 for phage.db; refusing to install an unverified database; $NOT_CHANGED"
 
     DB_STAGED_OK=0
     if command -v gunzip &>/dev/null; then
       DB_DOWNLOAD="$(new_staging_file "$DATA_DIR" "phage.db.gz")"
-      if curl -fsSL "$RELEASE_URL/phage.db.gz" -o "$DB_DOWNLOAD" 2>/dev/null; then
+      if read_release_asset phage.db.gz "$DB_DOWNLOAD" 2>/dev/null; then
         if gunzip -c "$DB_DOWNLOAD" >"$STAGED_DB" \
           && verify_sha256 "$STAGED_DB" "$EXPECTED_DB" "phage.db (from phage.db.gz)"; then
           DB_STAGED_OK=1
@@ -720,8 +751,10 @@ elif [[ "$DATABASE_MODE" != skip ]]; then
       fi
     fi
     if [[ $DB_STAGED_OK -eq 0 ]]; then
-      curl -fsSL "$RELEASE_URL/phage.db" -o "$STAGED_DB" 2>/dev/null \
-        || die "Could not download the database from release $VERSION; $NOT_CHANGED"
+      if ! read_release_asset phage.db "$STAGED_DB" 2>/dev/null; then
+        [[ -z "$RELEASE_DIR" ]] || die "Cannot read phage.db from $RELEASE_DIR; $NOT_CHANGED"
+        die "Could not download the database from release $VERSION; $NOT_CHANGED"
+      fi
       verify_sha256 "$STAGED_DB" "$EXPECTED_DB" "phage.db" \
         || die "Refusing to install the database; $NOT_CHANGED"
     fi

@@ -432,6 +432,9 @@ curl -fsSL .../install.sh | bash -s -- --system
 # Install specific version
 curl -fsSL .../install.sh | bash -s -- --version v1.0.0
 
+# Install previously downloaded release assets offline
+bash ./install.sh --release-dir "/path/to/release assets"
+
 # Build from source instead of downloading binary
 curl -fsSL .../install.sh | bash -s -- --from-source
 
@@ -448,6 +451,12 @@ curl -fsSL .../install.sh | bash -s -- --without-database
 # Auto-add to PATH
 curl -fsSL .../install.sh | bash -s -- --easy-mode
 ```
+
+For an offline install, copy `install.sh`, the executable for your platform, the
+release’s `sha256.txt`, and either `phage.db.gz` or `phage.db` from a trusted
+release to the machine. Pass the asset directory to `--release-dir`. The checksum
+for `phage.db` covers the decompressed catalog. Use `--without-database` for a
+binary-only install, or `--with-database` to replace an existing catalog.
 
 Save the full commit SHA to repeat a source install. With `--revision`, both the
 build and the catalog come from that commit. The installer uses its frozen Bun

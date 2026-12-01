@@ -276,6 +276,64 @@ function expectUnchanged(run: Run) {
 }
 
 describe.skipIf(!supported)('install.sh on a stock shell without flock', () => {
+  function stagedRelease(release: Release, opts: InstallOptions = {}) {
+    const prepared = prepareInstall(release, { ...opts, version: '' });
+    const directory = resolve(prepared.tmp, '../staged release');
+    renameSync(resolve(prepared.tmp, '../release'), directory);
+    prepared.argv.push('--release-dir', directory);
+    for (const name of ['curl', 'git']) {
+      writeFileSync(join(prepared.env.PATH, name), '#!/bin/sh\n: > "$TMPDIR/network-attempt"\nexit 1\n', { mode: 0o755 });
+    }
+    return { prepared, directory };
+  }
+
+  test.each(['raw', 'gzip', 'raw fallback'])('installs a staged %s catalog without contacting a release service', (mode) => {
+    const { prepared } = stagedRelease({
+      binary: GOOD_BINARY, db: GOOD_DB, plainDb: mode !== 'gzip',
+      gz: mode === 'raw' ? undefined : gzipSync(mode === 'gzip' ? GOOD_DB : OLD_DB),
+    }, { databaseMode: 'default', destName: 'local bin', homeName: 'home dir' });
+    const run = runPrepared(prepared);
+    expect(run.code).toBe(0);
+    expect(installedBinary(run)).toEqual(Buffer.from(GOOD_BINARY));
+    expect(installedDb(run)).toEqual(Buffer.from(GOOD_DB));
+    expect(existsSync(join(run.tmp, 'network-attempt'))).toBe(false);
+    expect(leftovers(run)).toEqual([]);
+  });
+
+  test.each(['missing executable', 'bad checksum', 'bad catalog', 'no checksum'])('rejects a local release with %s before replacing either file', (failure) => {
+    const { prepared, directory } = stagedRelease({
+      binary: failure === 'bad checksum' ? flipped(GOOD_BINARY) : GOOD_BINARY,
+      db: failure === 'bad catalog' ? flipped(GOOD_DB) : GOOD_DB,
+      sums: failure === 'no checksum' ? null : undefined,
+    }, { previous: true, databaseMode: 'replace' });
+    if (failure === 'missing executable') renameSync(join(directory, ASSET), join(directory, 'other-platform'));
+    const run = runPrepared(prepared);
+    expect(run.code).not.toBe(0);
+    expectUnchanged(run);
+    expect(existsSync(join(run.tmp, 'network-attempt'))).toBe(false);
+  });
+
+  test('accepts a local executable checksum sidecar while preserving a user catalog', () => {
+    const { prepared } = stagedRelease({ binary: GOOD_BINARY, db: GOOD_DB, plainDb: false,
+      sums: null, sidecar: sha256(GOOD_BINARY) }, { databaseMode: 'default', previous: true });
+    const run = runPrepared(prepared);
+    expect(run.code).toBe(0);
+    expect(installedBinary(run)).toEqual(Buffer.from(GOOD_BINARY));
+    expect(installedDb(run)).toEqual(Buffer.from(OLD_DB));
+    expect(existsSync(join(run.tmp, 'network-attempt'))).toBe(false);
+  });
+
+  test.each([['--from-source'], ['--insecure-skip-checksums'], ['--version', VERSION], ['--revision', 'a'.repeat(40)]])(
+    'rejects conflicting local release option %s', (...args) => {
+      const { prepared } = stagedRelease({ binary: GOOD_BINARY, db: GOOD_DB }, { args, previous: true });
+      const run = runPrepared(prepared);
+      expect(run.code).not.toBe(0);
+      expect(run.stderr).toContain('--release-dir');
+      expectUnchanged(run);
+      expect(existsSync(join(run.tmp, 'network-attempt'))).toBe(false);
+    }
+  );
+
   test('installs the verified binary and database and leaves no lock or staging files', () => {
     const run = runInstaller({ binary: GOOD_BINARY, db: GOOD_DB });
     expect(run.stderr).not.toContain('Another installation');
