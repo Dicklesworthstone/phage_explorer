@@ -8,6 +8,7 @@ import type { PhageRepository } from '../../db-runtime/src/types';
 import { TerminalGenomeSession, loadTerminalGenomeFile, terminalGenomeLabel, type TerminalGenomeAccepted } from './local-genome-session';
 import { readTerminalGenomeFile } from './local-genome-import.worker';
 import { createHash } from 'node:crypto';
+import { gzipSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { BunSqliteRepository } from '../../db-runtime/src/bun-repository';
 import { ActionIds } from '../../web/src/keyboard/actionRegistry';
@@ -166,6 +167,36 @@ describe('interactive terminal local genome sessions', () => {
     assert.equal(await installed!.repository.getSequenceWindow(installed!.selected.id, 12, 18), 'TTTCAT');
     assert.equal(session.getSnapshot().localCount, 1);
     await session.close();
+  });
+  it('imports compressed GenBank and concatenated FASTA in real workers and preserves accepted data on gzip failure', async () => {
+    const { directory } = await fixture();
+    const compressed = join(directory, 'private source.gb.gz');
+    await writeFile(compressed, gzipSync(genbank));
+    const session = new TerminalGenomeSession(null);
+    try {
+      await session.prepare(compressed);
+      assert.equal(session.getSnapshot().error, null);
+      const review = session.getSnapshot().review!;
+      assert.equal(review.genomes[0].original.name, 'private source.gb.gz');
+      assert.equal(review.genomes[0].original.text, genbank);
+      assert.equal(review.genomes[0].phage.genes[0].name, 'reverse_join');
+      assert.equal(await session.accept(false, () => {}), true);
+      const accepted = session.getSnapshot().repository;
+      const restored = await importLocalGenomes({ name: 'bundle.json', text: session.exportBundle() });
+      assert.deepEqual(restored.genomes, review.genomes);
+
+      const multi = join(directory, 'multiple.fa.gz');
+      await writeFile(multi, Buffer.concat([gzipSync('>one\nACGT\n'), gzipSync('>two\nTGCA\n')]));
+      assert.deepEqual((await loadTerminalGenomeFile(multi, new AbortController().signal)).genomes.map(genome => genome.sequence), ['ACGT', 'TGCA']);
+      const broken = gzipSync(genbank); broken[broken.length - 8] ^= 1;
+      const bad = join(directory, 'broken.gb.gz'); await writeFile(bad, broken);
+      await session.prepare(bad);
+      assert.match(session.getSnapshot().error!, /gzip/);
+      assert.equal(session.getSnapshot().review, null);
+      assert.strictEqual(session.getSnapshot().repository, accepted);
+      assert.equal(session.getSnapshot().localCount, 1);
+      assert.deepEqual((await importLocalGenomes({ name: 'bundle.json', text: session.exportBundle() })).genomes, restored.genomes);
+    } finally { await session.close(); }
   });
   it('requires an explicit collision decision and never replaces a catalog or earlier private record', async () => {
     const imported = await parsed();

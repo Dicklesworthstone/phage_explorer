@@ -2,13 +2,13 @@ import { parentPort, workerData } from 'node:worker_threads';
 import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { basename } from 'node:path';
-import { importLocalGenomes, GENOME_IMPORT_LIMITS, type GenomeImportResult } from '../../core/src/genome-import';
+import { decodeGenomeFile, importLocalGenomes, GENOME_IMPORT_LIMITS, type GenomeInput, type GenomeImportResult } from '../../core/src/genome-import';
 
 /** No shell expansion or catalog access. A growing file cannot exceed the byte limit. */
 export async function readTerminalGenomeFile(path: string): Promise<GenomeImportResult> {
   if (typeof path !== 'string' || !path || /[\u0000-\u001f\u007f-\u009f]/.test(path)) throw new Error('Provide a local file path without control characters.');
   const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK);
-  let text: string;
+  let input: GenomeInput;
   try {
     const stat = await file.stat();
     if (!stat.isFile()) throw new Error('Genome input must be a regular file, not a directory, pipe or device.');
@@ -21,9 +21,9 @@ export async function readTerminalGenomeFile(path: string): Promise<GenomeImport
       offset += bytesRead;
     }
     if (offset > GENOME_IMPORT_LIMITS.bytes) throw new Error('Genome input exceeds 10 MiB.');
-    text = new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, offset));
+    input = await decodeGenomeFile(bytes.subarray(0, offset), basename(path));
   } finally { await file.close(); }
-  return importLocalGenomes({ name: basename(path), text });
+  return importLocalGenomes(input);
 }
 
 /** Workflow sources are already in memory; never interpret them as file paths. */

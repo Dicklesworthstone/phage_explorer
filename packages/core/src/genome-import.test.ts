@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { readCatalogGenomeTopology, resolveGenomeTopology, exportCatalogGenomeSnapshot, exportLocalGenomeBundle, getGeneMapSegments, importLocalGenomes, parseGenBankFeatures, parseLocalFeatureLocation, type CatalogGenomeSnapshot } from './genome-import';
+import { gzipSync } from 'node:zlib';
+import { decodeGenomeFile, GENOME_IMPORT_LIMITS, readCatalogGenomeTopology, resolveGenomeTopology, exportCatalogGenomeSnapshot, exportLocalGenomeBundle, getGeneMapSegments, importLocalGenomes, parseGenBankFeatures, parseLocalFeatureLocation, type CatalogGenomeSnapshot } from './genome-import';
 import { prepareSelectedCds, selectedCdsExport } from './selected-cds';
 import type { PhageFull } from './types';
 
@@ -38,6 +39,85 @@ function codingInput(qualifiers: string[], location = '1..9') {
     'ORIGIN', '        1 atgaaataa', '//', '',
   ].join('\n') };
 }
+
+describe('bounded local gzip genome decoding', () => {
+  // Node's zlib creates independent gzip fixtures, including legal optional headers.
+  function commentedMember(text: string, commentBytes: number): Buffer {
+    const compressed = gzipSync(text), header = Buffer.from(compressed.subarray(0, 10));
+    header[3] |= 0x10;
+    return Buffer.concat([header, Buffer.alloc(commentBytes, 65), Buffer.from([0]), compressed.subarray(10)]);
+  }
+
+  test('preserves exact UTF-8 source, BOM and line endings for plain or gzip FASTA and GenBank', async () => {
+    for (const text of ['\uFEFF>local α [topology=circular]\r\nACGTRYSW\r\n', genbank]) {
+      const plain = await decodeGenomeFile(new TextEncoder().encode(text), 'source.txt');
+      const compressed = await decodeGenomeFile(gzipSync(text), 'source.txt.gz');
+      expect(plain.text).toBe(text);
+      expect(compressed).toEqual({ name: 'source.txt.gz', text });
+      const imported = await importLocalGenomes(compressed);
+      const restored = await importLocalGenomes({ name: 'saved.json', text: exportLocalGenomeBundle(imported.genomes) });
+      expect(restored.genomes).toEqual(imported.genomes);
+      expect(restored.genomes[0].original.text).toBe(text);
+    }
+    expect((await decodeGenomeFile(gzipSync('>renamed\nACGT\n'), 'extensionless')).text).toBe('>renamed\nACGT\n');
+  });
+
+  test('decodes every concatenated member across input boundaries and split UTF-8 characters', async () => {
+    const firstText = '>first\nACGT\n';
+    const first = commentedMember(firstText, 64 * 1024 - gzipSync(firstText).length - 1);
+    expect(first.length).toBe(64 * 1024);
+    const input = Buffer.concat([first, gzipSync(Buffer.from('>second ')), gzipSync(Buffer.from([0xce])),
+      gzipSync(Buffer.from([0xb1])), gzipSync('\nTGCA\n'), gzipSync('')]);
+    const source = await decodeGenomeFile(input, 'concatenated.fa.gz');
+    expect(source.text).toBe(firstText + '>second α\nTGCA\n');
+    expect((await importLocalGenomes(source)).genomes.map(genome => genome.sequence)).toEqual(['ACGT', 'TGCA']);
+  });
+
+  test('rejects every truncation, damaged checksum/size, later invalid member and trailing data', async () => {
+    const valid = gzipSync('>local\nACGT\n');
+    for (let length = 0; length < valid.length; length++) {
+      await expect(decodeGenomeFile(valid.subarray(0, length), 'truncated.fa.gz')).rejects.toThrow(/gzip/);
+    }
+    for (const position of [2, valid.length - 8, valid.length - 4]) {
+      const corrupt = Buffer.from(valid); corrupt[position] ^= 1;
+      await expect(decodeGenomeFile(corrupt, 'corrupt.gz')).rejects.toThrow(/gzip/);
+      await expect(decodeGenomeFile(Buffer.concat([valid, corrupt]), 'second.gz')).rejects.toThrow(/gzip/);
+    }
+    for (const tail of [Buffer.from([0]), Buffer.from([0x1f]), Buffer.from([0x1f, 0x8b]),
+      Buffer.from('hidden data'), Buffer.concat([Buffer.from([0]), valid])]) {
+      await expect(decodeGenomeFile(Buffer.concat([valid, tail]), 'tail.gz')).rejects.toThrow(/gzip/);
+    }
+    await expect(decodeGenomeFile(Buffer.from('>plain\nACGT'), 'not-gzip.gz')).rejects.toThrow(/gzip/);
+  });
+
+  test('rejects invalid UTF-8 and enforces compressed and expanded byte limits', async () => {
+    for (const bytes of [Buffer.from([0xff]), Buffer.from([0xce])]) {
+      await expect(decodeGenomeFile(bytes, 'invalid.fa')).rejects.toThrow();
+      await expect(decodeGenomeFile(gzipSync(bytes), 'invalid.fa.gz')).rejects.toThrow();
+    }
+    const exact = Buffer.alloc(GENOME_IMPORT_LIMITS.bytes, 65);
+    expect((await decodeGenomeFile(gzipSync(exact), 'limit.gz')).text.length).toBe(GENOME_IMPORT_LIMITS.bytes);
+    const oversized = Buffer.alloc(GENOME_IMPORT_LIMITS.bytes + 1, 65);
+    await expect(decodeGenomeFile(oversized, 'oversized.fa')).rejects.toThrow(/10 MiB/);
+    await expect(decodeGenomeFile(gzipSync(oversized), 'expansion.gz')).rejects.toThrow(/Expanded.*10 MiB/);
+    await expect(decodeGenomeFile(Buffer.concat([gzipSync(exact), gzipSync('A')]), 'members.gz')).rejects.toThrow(/Expanded.*10 MiB/);
+  });
+
+  test('owns input bytes before asynchronous work and services cancellation for expansion and headers', async () => {
+    const original = gzipSync('>source\nACGT\n'), working = Buffer.from(original);
+    const pending = decodeGenomeFile(working, 'source.gz'); working.fill(0);
+    expect((await pending).text).toBe('>source\nACGT\n');
+    const preaborted = new AbortController(); preaborted.abort();
+    await expect(decodeGenomeFile(original, 'source.gz', preaborted.signal)).rejects.toMatchObject({ name: 'AbortError' });
+    for (const bytes of [gzipSync('A'.repeat(2 * 1024 * 1024)), commentedMember('>header\nACGT\n', 1024 * 1024)]) {
+      const controller = new AbortController();
+      const decode = decodeGenomeFile(bytes, 'cancel.gz', controller.signal);
+      const timer = setTimeout(() => controller.abort(), 0);
+      try { await expect(decode).rejects.toMatchObject({ name: 'AbortError' }); }
+      finally { clearTimeout(timer); }
+    }
+  });
+});
 
 describe('private genome import', () => {
   test('multiple FASTA records preserve bases, ambiguity, metadata, exact input and independent SHA', async () => {

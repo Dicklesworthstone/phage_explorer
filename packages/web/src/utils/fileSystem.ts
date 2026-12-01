@@ -21,21 +21,17 @@ export interface OpenFileOptions {
   }>;
 }
 
-/** Read private input with bounded bytes and strict UTF-8 decoding. File.text()
- * silently replaces malformed bytes, changing the identifiers and source text
- * that later become part of a saved experiment. Cancellation settles promptly
- * even when the browser's underlying read cannot be interrupted. Opt into
- * preserving a leading BOM when an export must retain the original UTF-8 bytes.
+/** Read exact bounded bytes before decoding or transferring them to a worker.
+ * Cancellation settles promptly even when the underlying read cannot be stopped.
  */
-export function readLocalTextFile(
+export function readLocalFileBytes(
   file: Pick<Blob, 'size' | 'arrayBuffer'>,
   maximumBytes: number,
   signal: AbortSignal,
-  preserveByteOrderMark = false,
-): Promise<string> {
+): Promise<ArrayBuffer> {
   return new Promise((resolve, reject) => {
     let settled = false;
-    const finish = (content?: string, error?: unknown) => {
+    const finish = (content?: ArrayBuffer, error?: unknown) => {
       if (settled) return;
       settled = true;
       signal.removeEventListener('abort', cancel);
@@ -54,12 +50,24 @@ export function readLocalTextFile(
     void Promise.resolve().then(() => { if (!settled) return file.arrayBuffer(); }).then(bytes => {
       if (settled) return;
       if (!bytes || bytes.byteLength !== size) throw new Error('The local file read was incomplete or its size changed. Choose the file again.');
-      let content: string;
-      try { content = new TextDecoder('utf-8', { fatal: true, ignoreBOM: preserveByteOrderMark }).decode(bytes); }
-      catch { throw new Error('The selected file contains invalid UTF-8. Re-export it as UTF-8 before importing.'); }
-      finish(content);
+      finish(bytes);
     }).catch(error => finish(undefined, error instanceof Error ? error : new Error(String(error))));
   });
+}
+
+/** Strict decoding avoids silently replacing malformed metadata and changing
+ * source identities. Opt into retaining a leading BOM for exact source exports.
+ */
+export async function readLocalTextFile(
+  file: Pick<Blob, 'size' | 'arrayBuffer'>,
+  maximumBytes: number,
+  signal: AbortSignal,
+  preserveByteOrderMark = false,
+): Promise<string> {
+  const bytes = await readLocalFileBytes(file, maximumBytes, signal);
+  if (signal.aborted) throw new DOMException('Local file read cancelled.', 'AbortError');
+  try { return new TextDecoder('utf-8', { fatal: true, ignoreBOM: preserveByteOrderMark }).decode(bytes); }
+  catch { throw new Error('The selected file contains invalid UTF-8. Re-export it as UTF-8 before importing.'); }
 }
 
 /**

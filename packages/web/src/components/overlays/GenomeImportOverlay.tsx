@@ -1,11 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { exportLocalGenomeBundle, GENOME_IMPORT_LIMITS, type GenomeImportResult, type LocalGenomeView,
+import { exportLocalGenomeBundle, GENOME_IMPORT_LIMITS, type GenomeImportResult, type GenomeInput, type LocalGenomeView,
   type PhageFull } from '@phage-explorer/core';
 import { usePhageStore } from '@phage-explorer/state';
 import { prepareCatalogGenomeSnapshot, useLocalGenomes } from '../../db/local-genomes';
 import type { PhageRepository } from '../../db';
 import { useFileSystem } from '../../hooks/useFileSystem';
-import { readLocalTextFile } from '../../utils/fileSystem';
+import { readLocalFileBytes } from '../../utils/fileSystem';
+import type { GenomeImportMessage } from '../../workers/genome-import.worker';
 import { Overlay } from './Overlay';
 import { useOverlay } from './OverlayProvider';
 import { ResearchWorkflowPanel, runResearchWorker } from './ResearchWorkflowPanel';
@@ -124,7 +125,7 @@ export function GenomeImportOverlay({ repository = null, onSelectPhage }: {
     workerRef.current = worker;
     setBusy(true);
     setStatus('Parsing local records…');
-    worker.onmessage = (event: MessageEvent) => {
+    worker.onmessage = (event: MessageEvent<GenomeImportMessage>) => {
       if (generation.current !== current) return;
       const message = event.data;
       if (message.type === 'progress') { setStatus(`Parsed ${message.completed} of ${message.total} records`); return; }
@@ -141,7 +142,7 @@ export function GenomeImportOverlay({ repository = null, onSelectPhage }: {
       setBusy(false);
       setError('The import worker failed. Your catalog is unchanged; retry with a smaller input.');
     };
-    worker.postMessage({ name, text });
+    worker.postMessage({ type: 'parse', input: { name, text } });
   };
   const chooseFile = async (file: File | undefined) => {
     if (!file) return;
@@ -153,11 +154,45 @@ export function GenomeImportOverlay({ repository = null, onSelectPhage }: {
     setBusy(true);
     setStatus('Reading local file…');
     try {
-      const content = await readLocalTextFile(file, GENOME_IMPORT_LIMITS.bytes, controller.signal);
+      const bytes = await readLocalFileBytes(file, GENOME_IMPORT_LIMITS.bytes, controller.signal);
       if (generation.current !== current || controller.signal.aborted) return;
-      setText(content); setFilePreview(content.length > 2000); setName(file.name); setStatus('File loaded locally. Select Parse records to continue.');
+      setStatus('Decoding local file…');
+      const input = await new Promise<GenomeInput>((resolve, reject) => {
+        let worker: Worker;
+        try { worker = new Worker(new URL('../../workers/genome-import.worker.ts', import.meta.url), { type: 'module' }); }
+        catch { reject(new Error('This browser could not start the local file decoder. No records were added.')); return; }
+        workerRef.current = worker;
+        let settled = false;
+        const finish = (value?: GenomeInput, cause?: unknown) => {
+          if (settled) return;
+          settled = true;
+          controller.signal.removeEventListener('abort', abort);
+          worker.onmessage = null; worker.onerror = null; worker.onmessageerror = null;
+          worker.terminate();
+          if (workerRef.current === worker) workerRef.current = null;
+          if (cause !== undefined) reject(cause); else resolve(value!);
+        };
+        const abort = () => finish(undefined, new DOMException('Genome file decoding cancelled.', 'AbortError'));
+        controller.signal.addEventListener('abort', abort, { once: true });
+        if (controller.signal.aborted) { abort(); return; }
+        worker.onmessage = (event: MessageEvent<GenomeImportMessage>) => {
+          const message = event.data;
+          if (message.type === 'decoded') finish(message.input);
+          else if (message.type === 'error') finish(undefined, new Error(message.message));
+          else finish(undefined, new Error('The genome decoder returned an unexpected response. No records were added.'));
+        };
+        worker.onerror = worker.onmessageerror = () => finish(undefined, new Error('The genome file decoder failed. No records were added.'));
+        try { worker.postMessage({ type: 'decode', name: file.name, bytes }, [bytes]); }
+        catch (cause) { finish(undefined, cause instanceof Error ? cause : new Error('Could not send the local file for decoding.')); }
+      });
+      if (generation.current !== current || controller.signal.aborted) return;
+      setText(input.text); setFilePreview(input.text.length > 2000); setName(input.name);
+      setStatus('File loaded locally. Select Parse records to continue.');
     } catch (reason) {
-      if (generation.current === current && !controller.signal.aborted) setError(reason instanceof Error ? reason.message : 'Could not read the file.');
+      if (generation.current === current && !controller.signal.aborted) {
+        setError(reason instanceof Error ? reason.message : 'Could not read the file.');
+        setStatus('No records were added. Choose a valid file to retry.');
+      }
     } finally {
       if (savedImport.current === controller) savedImport.current = null;
       if (generation.current === current) setBusy(false);
@@ -219,8 +254,8 @@ export function GenomeImportOverlay({ repository = null, onSelectPhage }: {
           {currentPhage && !currentPhage.localGenome && <p>Selected: {currentPhage.name} · {currentPhage.accession}</p>}
           {currentPhage?.localGenome && <p>This selected record is already available in local research workflows. Select a catalog genome to capture another.</p>}
         </section>
-        <p>FASTA, GenBank, a catalog snapshot or a local genome bundle; up to 10 MiB, 100 records and 5,000,000 bases. IUPAC ambiguity codes are retained. FASTA topology is unknown unless the header contains [topology=circular] or [topology=linear].</p>
-        <label>Choose genome file <input aria-label="Choose genome file" type="file" accept=".fa,.fasta,.fna,.gb,.gbk,.genbank,.json,.txt" disabled={busy} onChange={event => void chooseFile(event.target.files?.[0])} /></label>
+        <p>FASTA, GenBank, a catalog snapshot or a local genome bundle, including gzip (.gz) files. Both the compressed file and its expanded UTF-8 text must fit within 10 MiB; at most 100 records and 5,000,000 bases. Gzip files are expanded locally, and exports retain their exact decoded source text. IUPAC ambiguity codes are retained. FASTA topology is unknown unless the header contains [topology=circular] or [topology=linear].</p>
+        <label>Choose genome file <input aria-label="Choose genome file" type="file" accept=".fa,.fasta,.fna,.gb,.gbk,.genbank,.json,.txt,.gz" disabled={busy} onChange={event => void chooseFile(event.target.files?.[0])} /></label>
         {filePreview ? <>
           <p>{name}: preview of the first 2,000 characters. Parsing and export use the complete file.</p>
           <pre role="region" aria-label="Genome file preview" style={{ maxHeight: '10rem', overflow: 'auto', whiteSpace: 'pre-wrap', margin: 0 }}>{text.slice(0, 2000)}</pre>

@@ -17,6 +17,81 @@ export interface LocalGenomeView {
 }
 export interface GenomeImportResult { genomes: LocalGenome[]; view?: LocalGenomeView }
 
+/** Decode a local file without uploading it or trusting a gzip size trailer.
+ * The complete decompressed UTF-8 source (including a BOM) owns subsequent
+ * import/export identities. Both compressed and expanded bytes are bounded.
+ */
+export async function decodeGenomeFile(bytes: Uint8Array, name: string, signal?: AbortSignal): Promise<GenomeInput> {
+  const check = () => { if (signal?.aborted) throw new DOMException('Genome decoding cancelled.', 'AbortError'); };
+  check();
+  if (!(bytes instanceof Uint8Array) || typeof name !== 'string' || name.length > 2000) {
+    throw new Error('Genome decoding requires file bytes and a filename of at most 2,000 characters.');
+  }
+  if (bytes.byteLength > GENOME_IMPORT_LIMITS.bytes) throw new Error('Genome input exceeds the 10 MiB limit.');
+  // Own the bytes before importing the decoder or yielding to another task.
+  const input = new Uint8Array(bytes);
+  const gzip = input[0] === 0x1f && input[1] === 0x8b;
+  if (!gzip && /\.gz$/i.test(name)) throw new Error('Invalid gzip genome file header.');
+  const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+  const decode = (chunk?: Uint8Array, streaming = false) => {
+    try { return decoder.decode(chunk, { stream: streaming }); }
+    catch { throw new Error('Genome input contains invalid UTF-8 encoded data. Re-export the source as UTF-8 before importing.'); }
+  };
+  if (!gzip) return { name, text: decode(input) };
+
+  const { ZStream, zlibInflateInit2, zlibInflate, zlibInflateReset, zlibInflateEnd,
+    Z_NO_FLUSH, Z_OK, Z_STREAM_END, Z_BUF_ERROR } = await import('pako');
+  check();
+  const stream = new ZStream();
+  // 31 admits gzip only and verifies each member's header, CRC32 and ISIZE.
+  if (zlibInflateInit2(stream, 31) !== Z_OK) throw new Error('Could not initialize the gzip genome decoder.');
+  const chunkSize = 64 * 1024, output = new Uint8Array(chunkSize), chunks: string[] = [];
+  stream.input = input;
+  let supplied = 0, expanded = 0, yieldedInput = 0, yieldedOutput = 0, steps = 0;
+  try {
+    for (;;) {
+      check();
+      if (stream.avail_in === 0 && supplied < input.length) {
+        stream.avail_in = Math.min(chunkSize, input.length - supplied);
+        supplied += stream.avail_in;
+      }
+      stream.output = output;
+      stream.next_out = 0;
+      // At the limit allow one detection byte, never a whole unbounded expansion.
+      stream.avail_out = Math.min(chunkSize, GENOME_IMPORT_LIMITS.bytes - expanded + 1);
+      const before = stream.next_in;
+      const status = zlibInflate(stream, Z_NO_FLUSH);
+      expanded += stream.next_out;
+      if (expanded > GENOME_IMPORT_LIMITS.bytes) throw new Error('Expanded genome input exceeds the 10 MiB limit.');
+      if (status !== Z_OK && status !== Z_STREAM_END && status !== Z_BUF_ERROR) {
+        throw new Error(`Invalid gzip genome file: ${stream.msg || 'decompression failed'}.`);
+      }
+      if (stream.next_out) chunks.push(decode(output.subarray(0, stream.next_out), true));
+      if (status === Z_STREAM_END) {
+        if (stream.next_in === input.length) break;
+        // A concatenated gzip is one logical file. Do not drop a member at an
+        // input-chunk boundary or silently ignore padding/hidden trailing data.
+        if (input[stream.next_in] !== 0x1f || input[stream.next_in + 1] !== 0x8b) {
+          throw new Error('Invalid gzip genome file: trailing data or a truncated member header.');
+        }
+        if (zlibInflateReset(stream) !== Z_OK) throw new Error('Could not decode the next gzip member.');
+      } else if (stream.next_in === before && stream.next_out === 0) {
+        throw new Error('Invalid gzip genome file: truncated or incomplete member.');
+      }
+      // Bound time between cancellation opportunities even for headers and
+      // empty members that consume input without producing sequence bytes.
+      if (++steps >= 128 || stream.next_in - yieldedInput >= 256 * 1024 || expanded - yieldedOutput >= 256 * 1024) {
+        await new Promise<void>(resolve => setTimeout(resolve, 0));
+        check();
+        steps = 0; yieldedInput = stream.next_in; yieldedOutput = expanded;
+      }
+    }
+    chunks.push(decode());
+    check();
+    return { name, text: chunks.join('') };
+  } finally { zlibInflateEnd(stream); }
+}
+
 /** Local input topology belongs to its content identity and takes precedence over catalog metadata. */
 export function resolveGenomeTopology(phage: Pick<PhageFull, 'localGenome' | 'topology'> | null | undefined): GenomeTopology {
   const topology = phage?.localGenome ? phage.localGenome.topology : phage?.topology;

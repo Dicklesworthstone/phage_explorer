@@ -193,11 +193,22 @@ probabilities or evidence of host switching. CDS without an unambiguous adjacent
 sense-codon pair, or with a declared translation table other than 1 or 11, are
 excluded. Missing sequence or CDS produces no inferred host scores.
 
+Local-file import also accepts gzip-compressed FASTA, GenBank, catalog snapshots
+and genome bundles in both browser and terminal. Gzip members are decoded in order
+with checksum validation; damaged archives, incomplete members and trailing data
+are rejected before any records are added. The 10 MiB limit applies separately to
+the compressed file and its expanded bytes. Decoding stays local and can be
+cancelled. Bundles preserve the exact decompressed UTF-8 source, including line
+endings and a source BOM, rather than gzip headers or compression settings.
+
 The **current source TUI** uses the same parser and portable bundle:
 
 ```bash
 # Add local records alongside the curated catalog; save to a new file on exit.
 bun run dev --import my-phage.gb --export-bundle my-session.json
+
+# Open a compressed genome directly; no manual decompression is needed.
+bun run dev --import my-phage.gb.gz --no-catalog --export-bundle compressed-session.json
 
 # Reopen the exact inputs and selected view, without requiring a catalog database.
 bun run dev --import my-session.json --no-catalog --export-bundle next-session.json

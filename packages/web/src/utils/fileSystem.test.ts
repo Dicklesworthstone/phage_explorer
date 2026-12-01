@@ -7,11 +7,20 @@ import {
   saveFile,
   openFile,
   fallbackSaveFile,
+  readLocalFileBytes,
   readLocalTextFile,
 } from './fileSystem';
 
 describe('private input file integrity', () => {
   const maximumBytes = 10 * 1024 * 1024;
+
+  it('reads exact binary bytes for transfer without attempting UTF-8 decoding', async () => {
+    const bytes = new Uint8Array([0x1f, 0x8b, 0x08, 0x00, 0xff, 0x00]);
+    const input = new File([bytes], 'private.fa.gz');
+    const read = await readLocalFileBytes(input, maximumBytes, new AbortController().signal);
+    expect(new Uint8Array(read)).toEqual(bytes);
+    await expect(readLocalTextFile(input, maximumBytes, new AbortController().signal)).rejects.toThrow('invalid UTF-8');
+  });
 
   it('preserves Unicode and line endings through reading and a portable genome round trip', async () => {
     const text = '>PRIVATE_β exact α metadata\r\nACGTRYN\r\n';

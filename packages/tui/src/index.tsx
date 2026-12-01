@@ -289,7 +289,8 @@ export async function main(args: readonly string[] = process.argv.slice(2)): Pro
       'phage-explorer --version prints the release version without opening a catalog.\n' +
       'phage-explorer --catalog-info prints the selected SQLite path, logical content version and counts as JSON.\n' +
       'PHAGE_EXPLORER_DB_PATH selects an exact catalog file. --no-catalog bypasses catalog selection.\n\n' +
-      'Import DNA FASTA, GenBank or a version 1 local genome bundle (up to 10 MiB).\n' +
+      'Import DNA FASTA, GenBank or a version 1 local genome bundle, plain or gzip-compressed.\n' +
+      'Compressed and expanded inputs each have a 10 MiB limit; damaged gzip members are rejected.\n' +
       'Local records stay in session memory; the curated database is read-only during import.\n' +
       '--no-catalog opens a private workspace, even without a startup --import file.\n' +
       'Open Ctrl+P and choose Local genomes to import, restore or export without restarting.\n' +

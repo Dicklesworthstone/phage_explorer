@@ -1,5 +1,6 @@
 import { test, expect, type Page, type Locator } from '@playwright/test';
 import { createHash } from 'node:crypto';
+import { gzipSync } from 'node:zlib';
 import { parseAnalysisRecord } from '../../core/src/analysis-result';
 import { parseCommandTape, serializeCommandTape } from '../../core/src/command-session';
 import { importLocalGenomes } from '../../core/src/genome-import';
@@ -334,6 +335,61 @@ test.describe('catalog snapshots', () => {
   });
 });
 
+test('gzip genome files remain local, preserve exact sources, reject damaged inputs and cancel decoding', async ({ page }, info) => {
+  const { pageErrors, finalize } = setupTestHarness(page, info);
+  const requests: string[] = [];
+  page.on('request', request => requests.push(request.url() + ' ' + (request.postData() ?? '')));
+  let releaseWorker: (() => void) | undefined;
+  const workerUrl = /genome-import\.worker(?:-[^/]+\.js|\.ts)/;
+  try {
+    await page.goto('/?phage=lambda&model=0');
+    await expectExplorerIdentity(page, info);
+    const welcome = page.getByRole('dialog', { name: 'Welcome to Phage Explorer' });
+    if (await welcome.isVisible()) await welcome.getByRole('button', { name: 'Skip', exact: true }).click();
+    let overlay = await importPanel(page);
+    const original = '\ufeff' + GENBANK.replaceAll('\n', '\r\n');
+    const compressed = gzipSync(original);
+    await expect(overlay.getByLabel('Choose genome file')).toHaveAttribute('accept', /\.gz/);
+    const damaged = Buffer.from(compressed);
+    damaged[damaged.length - 8] ^= 0xff;
+    for (const buffer of [compressed.subarray(0, compressed.length - 5), damaged]) {
+      await overlay.getByLabel('Choose genome file').setInputFiles({ name: 'damaged.gb.gz', mimeType: 'application/gzip', buffer });
+      await expect(overlay.getByRole('alert')).toContainText(/gzip/i);
+      await expect(overlay.getByRole('button', { name: 'Add records to explorer' })).toHaveCount(0);
+      await expect(page.locator('[data-testid^="phage-list-item"]')).toHaveCount(24);
+    }
+
+    let requested = false;
+    const gate = new Promise<void>(resolve => { releaseWorker = resolve; });
+    await page.route(workerUrl, async route => { requested = true; await gate; await route.continue().catch(() => {}); });
+    await overlay.getByLabel('Choose genome file').setInputFiles({ name: 'cancelled.gb.gz', mimeType: 'application/gzip', buffer: compressed });
+    await expect.poll(() => requested).toBe(true);
+    await overlay.getByRole('button', { name: 'Cancel import', exact: true }).click();
+    await expect(overlay.getByRole('status')).toContainText('Import cancelled');
+    releaseWorker!();
+    await page.unroute(workerUrl);
+    await expect(overlay.getByRole('button', { name: 'Parse records', exact: true })).toBeDisabled();
+    await expect(overlay.getByRole('button', { name: 'Add records to explorer' })).toHaveCount(0);
+
+    await overlay.getByLabel('Choose genome file').setInputFiles({ name: 'private.gb.gz', mimeType: 'application/gzip', buffer: compressed });
+    await expect(overlay.getByRole('status')).toContainText('File loaded locally');
+    await expect(overlay.getByRole('button', { name: 'Add records to explorer' })).toHaveCount(0);
+    await expect(page.locator('[data-testid^="phage-list-item"]')).toHaveCount(24);
+    await overlay.getByRole('button', { name: 'Parse records', exact: true }).click();
+    await expect(overlay).toContainText('24 bases, 2 mapped features, circular');
+    await overlay.getByRole('button', { name: 'Add records to explorer', exact: true }).click();
+    await expect(page.getByTestId('phage-list-item-selected')).toContainText('Private α genome.');
+    overlay = await importPanel(page);
+    const saved = await downloadText(page, () => overlay.getByRole('button', { name: 'Export local genome bundle', exact: true }).click());
+    expect(JSON.parse(saved).inputs).toEqual([{ name: 'private.gb.gz', text: original }]);
+    const reopened = await importLocalGenomes({ name: 'export.json', text: saved });
+    expect(reopened.genomes[0].sequence).toBe('ATGAAACCCGGGTTTAAACCCTAG');
+    expect(reopened.genomes[0].phage.genes).toHaveLength(2);
+    expect(requests.some(request => request.includes('Private α genome') || request.includes('atgaaacccgggtttaaaccctag'))).toBe(false);
+    expect(pageErrors).toEqual([]);
+  } finally { releaseWorker?.(); await page.unroute(workerUrl); await finalize(); }
+});
+
 test('private GenBank reaches sequence, gene map, analysis and a portable reimported view', async ({ page }, info) => {
   const { pageErrors, finalize } = setupTestHarness(page, info);
   const requests: { url: string; body: string | null }[] = [];
@@ -544,6 +600,7 @@ test('cancel a large input while its actual parser worker is pending', async ({ 
     const input = `>large\n${'ACGT'.repeat(1_000_000)}`;
     await overlay.getByLabel('Choose genome file').setInputFiles({ name: 'large.fa', mimeType: 'text/plain', buffer: Buffer.from(input) });
     await expect(overlay.getByRole('status')).toContainText('File loaded locally');
+    workerRequested = false; // File decoding now also uses this worker; await the actual parser below.
     expect((await overlay.getByRole('region', { name: 'Genome file preview' }).textContent())?.length).toBe(2000);
     await expect(overlay).toContainText('Parsing and export use the complete file');
     await overlay.getByRole('button', { name: 'Parse records', exact: true }).click();
