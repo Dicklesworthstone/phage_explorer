@@ -102,8 +102,9 @@ export function TerminalGenomeView({ session, onReturn, onWorkflow }: {
   const catalog = usePhageStore(state => !state.isLoadingPhage && !state.currentPhage?.localGenome
     && state.phages[state.currentPhageIndex]?.id === state.currentPhage?.id ? state.currentPhage : null);
   const state = useSyncExternalStore(session.subscribe, session.getSnapshot, session.getSnapshot);
-  const [mode, setMode] = useState<'menu' | 'import' | 'export'>('menu');
+  const [mode, setMode] = useState<'menu' | 'import' | 'pair-annotation' | 'pair-sequence' | 'export'>('menu');
   const [path, setPath] = useState('');
+  const [annotationPath, setAnnotationPath] = useState('');
   const [allowCollisions, setAllowCollisions] = useState(false);
   const [page, setPage] = useState(0);
   const [formError, setFormError] = useState<string | null>(null);
@@ -125,9 +126,13 @@ export function TerminalGenomeView({ session, onReturn, onWorkflow }: {
     try {
       const selectedPath = terminalGenomePath(path);
       setFormError(null);
-      if (mode === 'import') {
+      if (mode === 'pair-annotation') {
+        setAnnotationPath(selectedPath); setPath(''); setMode('pair-sequence');
+      } else if (mode === 'import' || mode === 'pair-sequence') {
         setAllowCollisions(false); setPage(0); setMode('menu');
-        void session.prepare(selectedPath).catch(cause => {
+        const loading = mode === 'pair-sequence' ? session.prepare(annotationPath, selectedPath) : session.prepare(selectedPath);
+        setAnnotationPath('');
+        void loading.catch(cause => {
           if (mounted.current) setFormError(terminalGenomeLabel(String(cause)));
         });
       } else if (mode === 'export') {
@@ -143,11 +148,12 @@ export function TerminalGenomeView({ session, onReturn, onWorkflow }: {
     // must not submit or accept a second operation.
     if (session.getSnapshot().busy) { if (key.escape) session.cancel(); return; }
     if (mode !== 'menu') {
-      if (key.escape) { setMode('menu'); setFormError(null); }
+      if (key.escape) { setMode('menu'); setPath(''); setAnnotationPath(''); setFormError(null); }
       return; // TextInput exclusively owns filename editing and Enter.
     }
     if (key.escape || input === 'q') { leave(); return; }
     if (input.toLowerCase() === 'i') { session.discardReview(); setMode('import'); setPath(''); setFormError(null); return; }
+    if (input.toLowerCase() === 'g') { session.discardReview(); setMode('pair-annotation'); setPath(''); setAnnotationPath(''); setFormError(null); return; }
     if (input.toLowerCase() === 'k') {
       setFormError(null); setAllowCollisions(false); setPage(0);
       try {
@@ -179,7 +185,11 @@ export function TerminalGenomeView({ session, onReturn, onWorkflow }: {
       <Text>Working: {state.busy}. Press Esc to cancel.</Text>
       {state.busy === 'saving' && <Text color={colors.textDim}>An interrupted disk write can leave a partial new file. Existing files are never overwritten.</Text>}
     </> : mode !== 'menu' ? <>
-      <Text bold>{mode === 'import' ? 'FASTA, GenBank, GFF3 or portable bundle path:' : 'New portable bundle destination:'}</Text>
+      <Text bold>{mode === 'import' ? 'FASTA, GenBank, GFF3 or portable bundle path:'
+        : mode === 'pair-annotation' ? 'Separate GFF3 annotation path (plain or gzip):'
+          : mode === 'pair-sequence' ? 'Matching genomic FASTA path (plain or gzip):' : 'New portable bundle destination:'}</Text>
+      {mode === 'pair-sequence' && <Text wrap="truncate-end">Annotations: {terminalGenomeLabel(annotationPath)}</Text>}
+      {(mode === 'pair-annotation' || mode === 'pair-sequence') && <Text color={colors.textDim}>Both files are retained. Sequence IDs must match; the GFF3 must not also embed FASTA.</Text>}
       <TextInput value={path} onChange={setPath} onSubmit={submitPath} />
       <Text color={colors.textDim}>Enter submits · Esc returns · Paths are literal (~/ is supported; do not add shell quotes).</Text>
     </> : review ? <>
@@ -193,9 +203,10 @@ export function TerminalGenomeView({ session, onReturn, onWorkflow }: {
       <Text>{review.view ? `Restore saved ${review.view.viewMode} view, frame ${review.view.readingFrame}, position ${review.view.scrollPosition}.` : 'Select the first imported record in DNA view.'}</Text>
       {state.reviewGeneId !== null && <Text>Restore selected feature {state.reviewGeneId} from the replayed annotation snapshot.</Text>}
       <Text>[C] Keep different records with matching accessions: {allowCollisions ? 'YES — keep both' : 'NO — reject collisions'}</Text>
-      <Text bold>Enter: add reviewed records and return · I: choose another file · Esc: discard</Text>
+      <Text bold>Enter: add reviewed records and return · I: another file · G: GFF3 + FASTA · Esc: discard</Text>
     </> : <>
       <Text>[I] Import or restore a local file</Text>
+      <Text>[G] Import separate GFF3 annotations and genomic FASTA</Text>
       <Text dimColor={!catalog} wrap="truncate-end">[K] Capture selected catalog genome for research{catalog ? ': ' + terminalGenomeLabel(catalog.name) : ''}</Text>
       <Text color={colors.textDim} wrap="truncate-end">Catalog captures preserve bases, annotations and this view; external references remain separate.</Text>
       <Text dimColor={!state.localCount}>[E] Export ALL accepted original inputs and the current local view</Text>

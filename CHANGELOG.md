@@ -23,6 +23,7 @@ All notable changes to [Phage Explorer](https://github.com/Dicklesworthstone/pha
 - Verify analytical sphere/cap areas, partner-group occlusion, complete/partial
   coverage, normal prepare/inspect routes and numerical replay with independent
   controls. [Usage and limits](README.md#measure-solvent-accessible-and-buried-surface-area).
+  [Surface-analysis commit](https://github.com/Dicklesworthstone/phage_explorer/commit/962687493dd33d53f1db2e1185e7ab62b34bb970).
 
 ### Paired GFF3 annotations and original FASTA sequences
 
@@ -33,9 +34,15 @@ All notable changes to [Phage Explorer](https://github.com/Dicklesworthstone/pha
   sequence-ID and coordinate checks, cancellable file loading, and new-file-only
   output. The prepared source feeds existing CDS/protein export, coding
   consequences, annotated pangenomes and source-backed codon analyses.
+- Import the pair directly through separate browser file controls, the terminal
+  local-genome manager's two-path review form, or startup `--import-gff3` plus
+  `--import-fasta`. Replacing or cancelling a source clears stale reviews while
+  preserving accepted genomes. Verify actual terminal startup and bundle export
+  with gzip files and no catalog.
 - Reject conflicting embedded/external sequences, missing or duplicate sequence
-  IDs, invalid bounds, nested bundles and oversized inputs. Report unannotated
-  FASTA contigs explicitly; keep existing source identities unchanged.
+  IDs, invalid sequence-region declarations, nested bundles and oversized inputs.
+  Preserve unsupported feature rows with explicit exclusion warnings, and report
+  unannotated FASTA contigs; keep existing source identities unchanged.
   [Paired-source preparation and import](README.md#option-3-web-app).
   [Core and native preparation commit](https://github.com/Dicklesworthstone/phage_explorer/commit/939018dba2bf300752552186c63e8348d6694334).
 

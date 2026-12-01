@@ -6,6 +6,7 @@ import { PassThrough, Writable } from 'node:stream';
 import { mkdtemp, writeFile, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { gzipSync } from 'node:zlib';
 import { usePhageStore } from '@phage-explorer/state';
 import { importLocalGenomes, exportLocalGenomeBundle, type GenomeImportResult } from '../../../core/src/genome-import';
 import { TerminalGenomeSession } from '../local-genome-session';
@@ -157,6 +158,62 @@ describe('native Ink private-genome input and review', () => {
       const reopened = await importLocalGenomes({ name: 'saved.json', text: await readFile(outputPath, 'utf8') });
       assert.deepEqual(reopened.genomes, parsed.genomes); assert.deepEqual(reopened.view, view);
     } finally { test.ui.unmount(); await session.close(); usePhageStore.setState(prior); }
+  });
+  it('imports a separate gzip GFF3 and FASTA pair through the real two-path form, review and acceptance', async () => {
+    const previous = usePhageStore.getState(), directory = await mkdtemp(join(tmpdir(), 'phage-ink-pair-'));
+    const annotation = '\ufeff##gff-version 3\r\nPAIR\ttool\tCDS\t1\t9\t.\t-\t0\tID=reverse;transl_table=11\r\n';
+    const sequence = '\ufeff>PAIR quite private sequence\r\nTTATTTCAT\r\n';
+    const gff = join(directory, 'quite private α.gff3.gz'), fasta = join(directory, 'genomic β.fna.gz');
+    await writeFile(gff, gzipSync(annotation)); await writeFile(fasta, gzipSync(sequence));
+    usePhageStore.setState({ phages: [], currentPhage: null, currentPhageIndex: 0 });
+    const session = new TerminalGenomeSession(null);
+    let returned = 0;
+    const test = terminal(session, () => { returned++; });
+    try {
+      await waitFor(test.ready);
+      test.input('g'); await waitFor(() => test.output().includes('Separate GFF3 annotation path'));
+      test.input(gff); await new Promise(resolve => setTimeout(resolve, 30)); test.input('\r');
+      await waitFor(() => test.output().includes('Matching genomic FASTA path'));
+      assert.equal(session.getSnapshot().busy, null, 'annotation path alone does not start parsing or directory lookup');
+      assert.equal(session.getSnapshot().review, null);
+      test.input(fasta); await new Promise(resolve => setTimeout(resolve, 30)); test.input('\r');
+      await waitFor(() => !!session.getSnapshot().review && !session.getSnapshot().busy);
+      assert.equal(returned, 0, 'literal path characters never activate menu shortcuts');
+      assert.equal(usePhageStore.getState().phages.length, 0);
+      assert.match(test.output(), /1 mapped CDS/);
+      const source = session.getSnapshot().review!.genomes[0].original;
+      assert.deepEqual(JSON.parse(source.text), { format: 'phage-explorer-gff3-source', version: 1,
+        annotation: { name: 'quite private α.gff3.gz', text: annotation }, sequence: { name: 'genomic β.fna.gz', text: sequence } });
+      test.input('\r'); await waitFor(() => returned === 1);
+      assert.equal(usePhageStore.getState().currentPhage?.localGenome?.format, 'gff3');
+      assert.equal(usePhageStore.getState().currentPhage?.genes[0].strand, '-');
+      assert.equal(session.getSnapshot().localCount, 1);
+      const restored = await importLocalGenomes({ name: 'saved.json', text: session.exportBundle() });
+      assert.deepEqual(restored.genomes[0].original, source);
+      assert.equal(restored.genomes[0].sequence, 'TTATTTCAT');
+    } finally { test.ui.unmount(); await session.close(); usePhageStore.setState(previous); }
+  });
+  it('discards an incomplete pair on Escape without reading either path or changing accepted records', async () => {
+    const previous = usePhageStore.getState();
+    const accepted = await importLocalGenomes({ name: 'accepted.fa', text: '>accepted\nACGTACGT\n' });
+    const session = new TerminalGenomeSession(null, accepted.genomes,
+      async () => { assert.fail('incomplete pair must not invoke single-file import'); },
+      async () => { assert.fail('incomplete pair must not invoke paired import'); });
+    usePhageStore.setState({ phages: accepted.genomes.map(genome => genome.phage), currentPhage: accepted.genomes[0].phage, currentPhageIndex: 0 });
+    let returned = 0;
+    const test = terminal(session, () => { returned++; });
+    try {
+      await waitFor(test.ready);
+      test.input('g'); await waitFor(() => test.output().includes('Separate GFF3 annotation path'));
+      test.input('/unread/annotations.gff3'); await new Promise(resolve => setTimeout(resolve, 30)); test.input('\r');
+      await waitFor(() => test.output().includes('Matching genomic FASTA path'));
+      test.input('\u001b'); await new Promise(resolve => setTimeout(resolve, 30));
+      assert.equal(session.getSnapshot().busy, null); assert.equal(session.getSnapshot().review, null);
+      assert.equal(session.getSnapshot().localCount, 1); assert.equal(returned, 0);
+      test.input('i'); await waitFor(() => test.output().includes('FASTA, GenBank, GFF3 or portable bundle path'));
+      assert.equal(session.getSnapshot().busy, null);
+      assert.strictEqual(usePhageStore.getState().currentPhage, accepted.genomes[0].phage);
+    } finally { test.ui.unmount(); await session.close(); usePhageStore.setState(previous); }
   });
   it('Escape cancels a pending import and discards review without navigating the accepted session', async () => {
     const prior = usePhageStore.getState();

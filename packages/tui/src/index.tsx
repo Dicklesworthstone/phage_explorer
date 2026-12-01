@@ -277,6 +277,8 @@ export async function main(args: readonly string[] = process.argv.slice(2)): Pro
   }
   const { values } = parseArgs({ args: [...args], strict: true, allowPositionals: false, options: {
     import: { type: 'string' },
+    'import-gff3': { type: 'string' },
+    'import-fasta': { type: 'string' },
     'allow-accession-collisions': { type: 'boolean', default: false },
     'no-catalog': { type: 'boolean', default: false },
     'export-bundle': { type: 'string' },
@@ -285,12 +287,16 @@ export async function main(args: readonly string[] = process.argv.slice(2)): Pro
   if (values.help) {
     process.stdout.write('Phage Explorer\n\n' +
       'Usage: phage-explorer [--import FILE] [--no-catalog]\n' +
+      '                      [--import-gff3 ANNOTATIONS --import-fasta GENOMIC_FASTA]\n' +
       '                      [--allow-accession-collisions] [--export-bundle NEW_FILE]\n\n' +
       'phage-explorer --version prints the release version without opening a catalog.\n' +
       'phage-explorer --catalog-info prints the selected SQLite path, logical content version and counts as JSON.\n' +
       'PHAGE_EXPLORER_DB_PATH selects an exact catalog file. --no-catalog bypasses catalog selection.\n\n' +
-      'Import DNA FASTA, GenBank, embedded-FASTA GFF3 or a version 1 local genome bundle, plain or gzip-compressed.\n' +
+      'Import DNA FASTA, GenBank, embedded-FASTA GFF3, a paired GFF3 source or a version 1 local genome bundle, plain or gzip-compressed.\n' +
+      'Use --import-gff3 and --import-fasta together for separate files, instead of --import.\n' +
+      'Sequence IDs must match; GFF3 must not also embed FASTA. Both named originals are retained.\n' +
       'Compressed and expanded inputs each have a 10 MiB limit; damaged gzip members are rejected.\n' +
+      'For paired files, combined decoded inputs and the saved paired source must also fit within 10 MiB.\n' +
       'Local records stay in session memory; the curated database is read-only during import.\n' +
       '--no-catalog opens a private workspace, even without a startup --import file.\n' +
       'Open Ctrl+P and choose Local genomes to import, restore or export without restarting.\n' +
@@ -300,7 +306,7 @@ export async function main(args: readonly string[] = process.argv.slice(2)): Pro
       'The destination must not exist. Input/view bundles are separate from command recordings.\n\n' +
       'Database-free research commands (also work without an installed Bun or source checkout in a compiled build):\n' +
       '  phage-explorer comparison inspect|run|regions|replay ...\n' +
-      '  phage-explorer genome-cds inspect|export|replay ...\n' +
+      '  phage-explorer genome-cds inspect|prepare|export|replay ...\n' +
       '  phage-explorer alignment-compatibility prepare|inspect|analyze|replay ...\n' +
       '  phage-explorer pangenome inspect|inspect-annotations|build|annotate|verify|export ...\n' +
       '  phage-explorer codon-reference inspect|analyze|verify ...\n' +
@@ -320,8 +326,18 @@ export async function main(args: readonly string[] = process.argv.slice(2)): Pro
       'See phage-explorer host-metabolism --help for published references and offline replay.\n');
     return;
   }
-  if (!values.import && values['allow-accession-collisions']) {
-    throw new Error('--allow-accession-collisions requires --import FILE; in-app imports have their own explicit decision.');
+  const annotationPath = values['import-gff3'], sequencePath = values['import-fasta'];
+  if ((annotationPath !== undefined) !== (sequencePath !== undefined)) {
+    throw new Error('--import-gff3 and --import-fasta must be supplied together.');
+  }
+  if (values.import !== undefined && annotationPath !== undefined) {
+    throw new Error('Choose --import FILE or a separate --import-gff3/--import-fasta pair, not both.');
+  }
+  if ([values.import, annotationPath, sequencePath].some(value => value !== undefined && !value.trim())) {
+    throw new Error('Genome import file paths must not be empty.');
+  }
+  if (values.import === undefined && annotationPath === undefined && values['allow-accession-collisions']) {
+    throw new Error('--allow-accession-collisions requires --import FILE or a --import-gff3/--import-fasta pair; in-app imports have their own explicit decision.');
   }
   const exportPath = values['export-bundle'] ? path.resolve(values['export-bundle']) : undefined;
   if (exportPath) {
@@ -331,12 +347,14 @@ export async function main(args: readonly string[] = process.argv.slice(2)): Pro
     });
     if (existing) throw new Error(`Export destination already exists; refusing to overwrite ${exportPath}`);
   }
-  const { TerminalGenomeSession, loadTerminalGenomeFile } = await import('./local-genome-session');
+  const { TerminalGenomeSession, loadTerminalGenomeFile, loadTerminalGenomePair } = await import('./local-genome-session');
   const { mergeLocalGenomes } = await import('@phage-explorer/db-runtime/local-genomes');
   const { usePhageStore } = await import('@phage-explorer/state');
   const imported = values.import
     ? await loadTerminalGenomeFile(path.resolve(values.import), new AbortController().signal)
-    : null;
+    : annotationPath !== undefined
+      ? await loadTerminalGenomePair(path.resolve(annotationPath), path.resolve(sequencePath!), new AbortController().signal)
+      : null;
   const dbPath = values['no-catalog'] ? null : await resolveDbPath();
   if (dbPath) await warnIfShadowedDatabase(dbPath);
   if (!dbPath && !imported && !values['no-catalog']) {

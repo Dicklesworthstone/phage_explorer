@@ -81,6 +81,40 @@ describe('local genome file worker', () => {
     expect(reopened.genomes).toEqual(parsed.result.genomes);
   });
 
+  it('binds separate gzip GFF3 and FASTA only on explicit paired parse and preserves both original files', async () => {
+    const annotation = '\ufeff##gff-version 3\r\n'
+      + 'REF\ttool\tCDS\t1\t4\t.\t+\t0\tID=joined;transl_table=11\r\n'
+      + 'REF\ttool\tCDS\t9\t13\t.\t+\t2\tID=joined;transl_table=11\r\n';
+    const sequence = '\ufeff>REF complete source\r\nATGAGGGGAATAA\r\n';
+    const gff = await decode(new File([gzipSync(annotation)], 'annotations α.gff3.gz'));
+    const fasta = await decode(new File([gzipSync(sequence)], 'genomic β.fna.gz'));
+    if (gff.type !== 'decoded' || fasta.type !== 'decoded') throw new Error('Expected separate decoded inputs');
+    expect(gff.input.text).toBe(annotation); expect(fasta.input.text).toBe(sequence);
+    await expect(executeGenomeImportRequest({ type: 'parse', input: gff.input })).rejects.toThrow(/explicitly paired FASTA/);
+    const progress: number[][] = [];
+    const paired = await executeGenomeImportRequest({ type: 'parse-pair', annotation: gff.input, sequence: fasta.input },
+      (completed, total) => progress.push([completed, total]));
+    if (paired.type !== 'result') throw new Error('Expected parsed pair');
+    const genome = paired.result.genomes[0];
+    expect(genome.phage.localGenome?.format).toBe('gff3');
+    expect(genome.phage.genes).toHaveLength(1);
+    expect(extractGeneSequence(genome.phage.genes[0], genome.sequence)).toBe('ATGAAATAA');
+    expect(JSON.parse(genome.original.text)).toEqual({ format: 'phage-explorer-gff3-source', version: 1,
+      annotation: { name: 'annotations α.gff3.gz', text: annotation }, sequence: { name: 'genomic β.fna.gz', text: sequence } });
+    expect(progress).toEqual([[1, 1]]);
+    const reopened = await executeGenomeImportRequest({ type: 'parse', input: {
+      name: 'portable.json', text: exportLocalGenomeBundle(paired.result.genomes),
+    } });
+    expect(reopened).toEqual(paired);
+    await expect(executeGenomeImportRequest({ type: 'parse-pair', annotation: gff.input,
+      sequence: { name: 'wrong.fna', text: '>different\nATGAGGGGAATAA\n' } })).rejects.toThrow(/no paired FASTA/);
+    await expect(executeGenomeImportRequest({ type: 'parse-pair', annotation: {
+      name: 'already-complete.gff3', text: annotation + '##FASTA\r\n' + sequence.slice(1),
+    }, sequence: fasta.input })).rejects.toThrow(/must not also contain/);
+    const recovered = await executeGenomeImportRequest({ type: 'parse-pair', annotation: gff.input, sequence: fasta.input });
+    expect(recovered).toEqual(paired);
+  });
+
   it('refuses damaged, oversized and malformed-UTF-8 gzip sources and can recover with a valid file', async () => {
     const valid = gzipSync('>PRIVATE_GZIP\nACGT\n');
     const corrupt = new Uint8Array(valid);

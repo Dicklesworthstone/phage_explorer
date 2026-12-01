@@ -390,6 +390,79 @@ test('gzip genome files remain local, preserve exact sources, reject damaged inp
   } finally { releaseWorker?.(); await page.unroute(workerUrl); await finalize(); }
 });
 
+test('separate GFF3 and FASTA files preserve originals, invalidate stale pairs and reach CDS export', async ({ page }, info) => {
+  const { pageErrors, finalize } = setupTestHarness(page, info);
+  const requests: string[] = [];
+  page.on('request', request => requests.push(request.url() + ' ' + (request.postData() ?? '')));
+  const annotation = '\ufeff##gff-version 3\r\n'
+    + 'PAIR\ttool\tCDS\t1\t4\t.\t+\t0\tID=joined;transl_table=11\r\n'
+    + 'PAIR\ttool\tCDS\t9\t13\t.\t+\t2\tID=joined;transl_table=11\r\n';
+  const sequence = '\ufeff>PAIR private paired genome\r\nATGAGGGGAATAA\r\n';
+  const gff = { name: 'annotations α.gff3.gz', mimeType: 'application/gzip', buffer: gzipSync(annotation) };
+  const fasta = { name: 'genomic β.fna.gz', mimeType: 'application/gzip', buffer: gzipSync(sequence) };
+  const workerUrl = /genome-import\.worker(?:-[^/]+\.js|\.ts)/;
+  let releaseWorker: (() => void) | undefined;
+  try {
+    await page.goto('/?phage=lambda&model=0');
+    await expectExplorerIdentity(page, info);
+    const welcome = page.getByRole('dialog', { name: 'Welcome to Phage Explorer' });
+    if (await welcome.isVisible()) await welcome.getByRole('button', { name: 'Skip', exact: true }).click();
+    let overlay = await importPanel(page);
+    await overlay.getByRole('radio', { name: 'Separate GFF3 and FASTA files' }).check();
+    await overlay.getByLabel('Choose GFF3 annotations').setInputFiles(gff);
+    await expect(overlay.getByRole('status').filter({ hasText: 'GFF3 ready:' })).toContainText(gff.name);
+    await expect(overlay.getByRole('button', { name: 'Parse records', exact: true })).toBeDisabled();
+    await overlay.getByLabel('Choose genomic FASTA').setInputFiles({ name: 'wrong.fna', mimeType: 'text/plain', buffer: Buffer.from('>wrong\nATGAGGGGAATAA\n') });
+    await overlay.getByRole('button', { name: 'Parse records', exact: true }).click();
+    await expect(overlay.getByRole('alert')).toContainText('has no paired FASTA sequence');
+    await expect(overlay.getByRole('button', { name: 'Add records to explorer' })).toHaveCount(0);
+
+    await overlay.getByLabel('Choose genomic FASTA').setInputFiles(fasta);
+    await overlay.getByRole('button', { name: 'Parse records', exact: true }).click();
+    await expect(overlay).toContainText('13 bases, 1 mapped features');
+    const broken = Buffer.from(gff.buffer); broken[broken.length - 8] ^= 1;
+    await overlay.getByLabel('Choose GFF3 annotations').setInputFiles({ ...gff, buffer: broken });
+    await expect(overlay.getByRole('alert')).toContainText(/gzip/i);
+    await expect(overlay.getByRole('button', { name: 'Add records to explorer' })).toHaveCount(0);
+    await expect(overlay.getByRole('button', { name: 'Parse records', exact: true })).toBeDisabled();
+    await expect(page.locator('[data-testid^="phage-list-item"]')).toHaveCount(24);
+
+    let requested = false;
+    const gate = new Promise<void>(resolve => { releaseWorker = resolve; });
+    await page.route(workerUrl, async route => { requested = true; await gate; await route.continue().catch(() => {}); });
+    await overlay.getByLabel('Choose GFF3 annotations').setInputFiles(gff);
+    await expect.poll(() => requested).toBe(true);
+    await overlay.getByRole('radio', { name: 'One file or pasted data' }).check();
+    releaseWorker!(); await page.unroute(workerUrl);
+    await expect(overlay.getByRole('textbox', { name: 'Paste genome data' })).toHaveValue('');
+    await expect(overlay.getByRole('button', { name: 'Parse records', exact: true })).toBeDisabled();
+    await overlay.getByRole('radio', { name: 'Separate GFF3 and FASTA files' }).check();
+    await expect(overlay.getByRole('button', { name: 'Parse records', exact: true })).toBeDisabled();
+    await overlay.getByLabel('Choose GFF3 annotations').setInputFiles(gff);
+    await expect(overlay.getByRole('status').filter({ hasText: 'GFF3 ready:' })).toBeVisible();
+    await overlay.getByLabel('Choose genomic FASTA').setInputFiles(fasta);
+    await overlay.getByRole('button', { name: 'Parse records', exact: true }).click();
+    await overlay.getByRole('button', { name: 'Add records to explorer' }).click();
+    await expect(page.getByTestId('phage-list-item-selected')).toContainText('private paired genome');
+    overlay = await importPanel(page);
+    const bundle = await downloadText(page, () => overlay.getByRole('button', { name: 'Export local genome bundle' }).click());
+    const reopened = await importLocalGenomes({ name: 'portable.json', text: bundle });
+    const original = reopened.genomes[0].original;
+    expect(JSON.parse(original.text)).toEqual({ format: 'phage-explorer-gff3-source', version: 1,
+      annotation: { name: gff.name, text: annotation }, sequence: { name: fasta.name, text: sequence } });
+    const cds = overlay.getByRole('region', { name: 'Annotated CDS and proteome export', exact: true });
+    await cds.getByRole('button', { name: 'Prepare CDS and protein export' }).click();
+    await expect(cds.getByTestId('genome-cds-result')).toBeVisible();
+    const proteins = await downloadText(page, () => cds.getByRole('button', { name: 'Export protein FASTA' }).click());
+    expect(proteins).toMatch(/\nMK\*\n$/);
+    await parseInput(overlay, bundle);
+    await overlay.getByRole('button', { name: 'Add records to explorer' }).click();
+    await expect(page.locator('[data-testid^="phage-list-item"]')).toHaveCount(25);
+    expect(requests.some(request => request.includes('ATGAGGGGAATAA') || request.includes('private paired genome'))).toBe(false);
+    expect(pageErrors).toEqual([]);
+  } finally { releaseWorker?.(); await page.unroute(workerUrl); await finalize(); }
+});
+
 test('private GenBank reaches sequence, gene map, analysis and a portable reimported view', async ({ page }, info) => {
   const { pageErrors, finalize } = setupTestHarness(page, info);
   const requests: { url: string; body: string | null }[] = [];

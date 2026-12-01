@@ -6,7 +6,7 @@ import { prepareCatalogGenomeSnapshot, useLocalGenomes } from '../../db/local-ge
 import type { PhageRepository } from '../../db';
 import { useFileSystem } from '../../hooks/useFileSystem';
 import { readLocalFileBytes } from '../../utils/fileSystem';
-import type { GenomeImportMessage } from '../../workers/genome-import.worker';
+import type { GenomeImportMessage, GenomeImportRequest } from '../../workers/genome-import.worker';
 import { Overlay } from './Overlay';
 import { useOverlay } from './OverlayProvider';
 import { ResearchWorkflowPanel, runResearchWorker } from './ResearchWorkflowPanel';
@@ -26,6 +26,9 @@ export function GenomeImportOverlay({ repository = null, onSelectPhage }: {
   const currentPhage = usePhageStore(state => state.currentPhage);
   const loadingPhage = usePhageStore(state => state.isLoadingPhage);
   const [text, setText] = useState('');
+  const [sourceMode, setSourceMode] = useState<'single' | 'pair'>('single');
+  const [annotationSource, setAnnotationSource] = useState<GenomeInput | null>(null);
+  const [sequenceSource, setSequenceSource] = useState<GenomeInput | null>(null);
   const [filePreview, setFilePreview] = useState(false);
   const [name, setName] = useState('pasted-genomes.txt');
   const [result, setResult] = useState<GenomeImportResult | null>(null);
@@ -64,6 +67,13 @@ export function GenomeImportOverlay({ repository = null, onSelectPhage }: {
     setStatus('Import cancelled. No records were added.');
     setResult(null);
   };
+  const changeSourceMode = (next: 'single' | 'pair') => {
+    if (next === sourceMode) return;
+    cancel();
+    setSourceMode(next); setAnnotationSource(null); setSequenceSource(null);
+    setText(''); setName('pasted-genomes.txt'); setFilePreview(false); setAllowCollisions(false); setError(null);
+    setStatus(next === 'pair' ? 'Choose both the GFF3 annotations and their genomic FASTA sequences.' : 'Paste genome data or choose a file.');
+  };
   const captureCatalog = async () => {
     const state = usePhageStore.getState(), selectedPhage = state.currentPhage;
     if (!repository || !selectedPhage || selectedPhage.localGenome || state.isLoadingPhage) {
@@ -94,6 +104,7 @@ export function GenomeImportOverlay({ repository = null, onSelectPhage }: {
       const genome = parsed.genomes[0];
       setResult({ ...parsed, view: { ...selectedView, contentId: genome.phage.localGenome!.contentId,
         scrollPosition: Math.min(Math.max(0, selectedView.scrollPosition), genome.sequence.length - 1) } });
+      setSourceMode('single'); setAnnotationSource(null); setSequenceSource(null);
       setText(genome.original.text); setName(genome.original.name); setFilePreview(genome.original.text.length > 2000);
       setStatus('Catalog snapshot prepared. Review it and allow the matching accession to keep a separate session copy.');
     } catch (cause) {
@@ -110,8 +121,15 @@ export function GenomeImportOverlay({ repository = null, onSelectPhage }: {
   const parse = () => {
     setError(null);
     setResult(null);
-    if (!text.trim()) { setError('Paste or choose a genome file first.'); return; }
-    if (new TextEncoder().encode(text).length > GENOME_IMPORT_LIMITS.bytes) { setError('Input exceeds the 10 MiB limit.'); return; }
+    let request: GenomeImportRequest;
+    if (sourceMode === 'pair') {
+      if (!annotationSource || !sequenceSource) { setError('Choose both a GFF3 annotation file and its genomic FASTA file.'); return; }
+      request = { type: 'parse-pair', annotation: annotationSource, sequence: sequenceSource };
+    } else {
+      if (!text.trim()) { setError('Paste or choose a genome file first.'); return; }
+      if (new TextEncoder().encode(text).length > GENOME_IMPORT_LIMITS.bytes) { setError('Input exceeds the 10 MiB limit.'); return; }
+      request = { type: 'parse', input: { name, text } };
+    }
     workerRef.current?.terminate();
     const current = ++generation.current;
     let worker: Worker;
@@ -142,12 +160,16 @@ export function GenomeImportOverlay({ repository = null, onSelectPhage }: {
       setBusy(false);
       setError('The import worker failed. Your catalog is unchanged; retry with a smaller input.');
     };
-    worker.postMessage({ type: 'parse', input: { name, text } });
+    worker.postMessage(request);
   };
-  const chooseFile = async (file: File | undefined) => {
+  const chooseFile = async (file: File | undefined, role?: 'annotation' | 'sequence') => {
     if (!file) return;
     cancel();
-    setError(null);
+    setError(null); setAllowCollisions(false);
+    // A failed replacement must never silently reuse an older file in the pair.
+    if (role === 'annotation') setAnnotationSource(null);
+    else if (role === 'sequence') setSequenceSource(null);
+    else { setText(''); setFilePreview(false); setName('pasted-genomes.txt'); }
     if (file.size > GENOME_IMPORT_LIMITS.bytes) { setError('Input exceeds the 10 MiB limit.'); return; }
     const controller = new AbortController(), current = ++generation.current;
     savedImport.current = controller;
@@ -186,8 +208,16 @@ export function GenomeImportOverlay({ repository = null, onSelectPhage }: {
         catch (cause) { finish(undefined, cause instanceof Error ? cause : new Error('Could not send the local file for decoding.')); }
       });
       if (generation.current !== current || controller.signal.aborted) return;
-      setText(input.text); setFilePreview(input.text.length > 2000); setName(input.name);
-      setStatus('File loaded locally. Select Parse records to continue.');
+      if (role === 'annotation') {
+        setAnnotationSource(input);
+        setStatus(sequenceSource ? 'Both files loaded locally. Select Parse records to validate their sequence IDs and annotations.' : 'GFF3 loaded locally. Choose its genomic FASTA file to continue.');
+      } else if (role === 'sequence') {
+        setSequenceSource(input);
+        setStatus(annotationSource ? 'Both files loaded locally. Select Parse records to validate their sequence IDs and annotations.' : 'FASTA loaded locally. Choose its GFF3 annotation file to continue.');
+      } else {
+        setText(input.text); setFilePreview(input.text.length > 2000); setName(input.name);
+        setStatus('File loaded locally. Select Parse records to continue.');
+      }
     } catch (reason) {
       if (generation.current === current && !controller.signal.aborted) {
         setError(reason instanceof Error ? reason.message : 'Could not read the file.');
@@ -224,6 +254,7 @@ export function GenomeImportOverlay({ repository = null, onSelectPhage }: {
       const response = await runResearchWorker({ type: 'parse', input: { name: 'saved-local-genomes.json', text: content } }, controller.signal);
       if (controller.signal.aborted || generation.current !== current) throw new DOMException('Cancelled', 'AbortError');
       if (response.type !== 'parsed') throw new Error('Expected parsed saved genomes.');
+      setSourceMode('single'); setAnnotationSource(null); setSequenceSource(null);
       setText(content); setFilePreview(content.length > 2000); setName('saved-local-genomes.json');
       setAllowCollisions(false); setResult(response.result); setStatus('Saved workspace parsed. Review the records before adding them.');
     } finally {
@@ -254,18 +285,37 @@ export function GenomeImportOverlay({ repository = null, onSelectPhage }: {
           {currentPhage && !currentPhage.localGenome && <p>Selected: {currentPhage.name} · {currentPhage.accession}</p>}
           {currentPhage?.localGenome && <p>This selected record is already available in local research workflows. Select a catalog genome to capture another.</p>}
         </section>
-        <p>FASTA, GenBank, GFF3 with embedded FASTA, a catalog snapshot or a local genome bundle, including gzip (.gz) files. Both the compressed file and its expanded UTF-8 text must fit within 10 MiB; at most 100 records and 5,000,000 bases. Gzip files are expanded locally, and exports retain their exact decoded source text. IUPAC ambiguity codes are retained. GFF3 annotations must include their sequences after a ##FASTA directive; a separate FASTA file is not read. FASTA topology is unknown unless the header contains [topology=circular] or [topology=linear].</p>
-        <label>Choose genome file <input aria-label="Choose genome file" type="file" accept=".fa,.fasta,.fna,.gb,.gbk,.genbank,.gff,.gff3,.json,.txt,.gz" disabled={busy} onChange={event => void chooseFile(event.target.files?.[0])} /></label>
-        {filePreview ? <>
-          <p>{name}: preview of the first 2,000 characters. Parsing and export use the complete file.</p>
-          <pre role="region" aria-label="Genome file preview" style={{ maxHeight: '10rem', overflow: 'auto', whiteSpace: 'pre-wrap', margin: 0 }}>{text.slice(0, 2000)}</pre>
-          <button type="button" className="btn" disabled={busy} onClick={() => { setFilePreview(false); setText(''); setName('pasted-genomes.txt'); setResult(null); setError(null); setStatus('Paste genome data or choose another file.'); }}>Use pasted input instead</button>
-        </> : <>
-          <label htmlFor="local-genome-input">Paste genome data</label>
-          <textarea id="local-genome-input" rows={7} value={text} disabled={busy} spellCheck={false} onChange={event => { setText(event.target.value); setName('pasted-genomes.txt'); setResult(null); setError(null); }} style={{ width: '100%', fontFamily: 'var(--font-mono)' }} />
+        <p>FASTA, GenBank, GFF3 with embedded or separately supplied FASTA, a catalog snapshot or a local genome bundle, including gzip (.gz) files. Each compressed file, the combined decoded sources and their saved source must fit within 10 MiB; at most 100 records and 5,000,000 bases. Gzip files are expanded locally, and exports retain original filenames and exact decoded source text. IUPAC ambiguity codes are retained. FASTA topology is unknown unless the header contains [topology=circular] or [topology=linear].</p>
+        <fieldset disabled={libraryBusy}>
+          <legend>Genome source</legend>
+          <label><input type="radio" name="local-genome-source-mode" checked={sourceMode === 'single'} onChange={() => changeSourceMode('single')} /> One file or pasted data</label>{' '}
+          <label><input type="radio" name="local-genome-source-mode" checked={sourceMode === 'pair'} onChange={() => changeSourceMode('pair')} /> Separate GFF3 and FASTA files</label>
+        </fieldset>
+        {sourceMode === 'pair' ? <section aria-label="Paired GFF3 and FASTA sources">
+          <p>Choose the annotation file and the genomic DNA FASTA it describes. GFF3 sequence IDs must match FASTA record IDs. Do not also embed a ##FASTA section in the annotation file. Both originals are retained together in exported bundles and analysis records.</p>
+          <label>Choose GFF3 annotations <input aria-label="Choose GFF3 annotations" type="file" accept=".gff,.gff3,.txt,.gz" disabled={busy} onChange={event => {
+            const file = event.target.files?.[0]; event.target.value = ''; void chooseFile(file, 'annotation');
+          }} /></label>
+          {annotationSource && <p role="status">GFF3 ready: {annotationSource.name} · {annotationSource.text.length.toLocaleString()} characters.</p>}
+          <label>Choose genomic FASTA <input aria-label="Choose genomic FASTA" type="file" accept=".fa,.fasta,.fna,.txt,.gz" disabled={busy} onChange={event => {
+            const file = event.target.files?.[0]; event.target.value = ''; void chooseFile(file, 'sequence');
+          }} /></label>
+          {sequenceSource && <p role="status">FASTA ready: {sequenceSource.name} · {sequenceSource.text.length.toLocaleString()} characters.</p>}
+        </section> : <>
+          <label>Choose genome file <input aria-label="Choose genome file" type="file" accept=".fa,.fasta,.fna,.gb,.gbk,.genbank,.gff,.gff3,.json,.txt,.gz" disabled={busy} onChange={event => {
+            const file = event.target.files?.[0]; event.target.value = ''; void chooseFile(file);
+          }} /></label>
+          {filePreview ? <>
+            <p>{name}: preview of the first 2,000 characters. Parsing and export use the complete file.</p>
+            <pre role="region" aria-label="Genome file preview" style={{ maxHeight: '10rem', overflow: 'auto', whiteSpace: 'pre-wrap', margin: 0 }}>{text.slice(0, 2000)}</pre>
+            <button type="button" className="btn" disabled={busy} onClick={() => { setFilePreview(false); setText(''); setName('pasted-genomes.txt'); setResult(null); setError(null); setStatus('Paste genome data or choose another file.'); }}>Use pasted input instead</button>
+          </> : <>
+            <label htmlFor="local-genome-input">Paste genome data</label>
+            <textarea id="local-genome-input" rows={7} value={text} disabled={busy} spellCheck={false} onChange={event => { setText(event.target.value); setName('pasted-genomes.txt'); setResult(null); setError(null); }} style={{ width: '100%', fontFamily: 'var(--font-mono)' }} />
+          </>}
         </>}
         <div style={{ display: 'flex', gap: 'var(--space-2)', flexWrap: 'wrap' }}>
-          <button type="button" className="btn btn-primary" disabled={busy || !text.trim()} onClick={parse}>Parse records</button>
+          <button type="button" className="btn btn-primary" disabled={busy || (sourceMode === 'pair' ? !annotationSource || !sequenceSource : !text.trim())} onClick={parse}>Parse records</button>
           {importBusy && <button type="button" className="btn" onClick={cancel}>Cancel import</button>}
           {genomes.length > 0 && <button type="button" className="btn" disabled={busy} onClick={() => void exportBundle()}>Export local genome bundle</button>}
         </div>

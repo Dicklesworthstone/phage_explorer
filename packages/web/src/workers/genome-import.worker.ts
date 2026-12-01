@@ -1,7 +1,8 @@
-import { decodeGenomeFile, importLocalGenomes, type GenomeInput, type GenomeImportResult } from '../../../core/src/genome-import';
+import { createGff3GenomeInput, decodeGenomeFile, importLocalGenomes, type GenomeInput, type GenomeImportResult } from '../../../core/src/genome-import';
 
 export type GenomeImportRequest = { type: 'decode'; name: string; bytes: ArrayBuffer }
-  | { type: 'parse'; input: GenomeInput };
+  | { type: 'parse'; input: GenomeInput }
+  | { type: 'parse-pair'; annotation: GenomeInput; sequence: GenomeInput };
 export type GenomeImportResponse = { type: 'decoded'; input: GenomeInput }
   | { type: 'result'; result: GenomeImportResult };
 export type GenomeImportMessage = GenomeImportResponse | { type: 'progress'; completed: number; total: number }
@@ -14,6 +15,10 @@ export async function executeGenomeImportRequest(request: GenomeImportRequest,
   progress?: (completed: number, total: number) => void): Promise<GenomeImportResponse> {
   if (request.type === 'decode') return { type: 'decoded', input: await decodeGenomeFile(new Uint8Array(request.bytes), request.name) };
   if (request.type === 'parse') return { type: 'result', result: await importLocalGenomes(request.input, progress) };
+  if (request.type === 'parse-pair') {
+    const input = createGff3GenomeInput(request.annotation, request.sequence);
+    return { type: 'result', result: await importLocalGenomes(input, progress) };
+  }
   throw new Error('Unsupported genome import operation.');
 }
 

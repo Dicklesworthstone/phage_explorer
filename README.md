@@ -170,7 +170,8 @@ The full web experience is live at **https://phage-explorer.org**. It includes:
 
 **Local genomes in the current source build:** Open the command palette and choose
 **Local genomes: import or export**. Paste or select DNA FASTA, GenBank, GFF3
-files with an embedded `##FASTA` section, or a prepared paired GFF3 source JSON,
+files with an embedded `##FASTA` section, or a prepared paired GFF3 source JSON;
+choose **Separate GFF3 and FASTA files** to select the annotation and DNA files directly,
 review their records and annotation warnings, then add them to the existing
 sequence viewer, gene map, comparison tools and sequence analyses. Different
 records with the same accession require an explicit choice; curated records are
@@ -183,8 +184,10 @@ strand. The first phase sets the reading offset once; later phases must agree
 with the joined frame. Invalid or unsupported annotations are rejected or reported
 as excluded, and no genes are inferred from bare FASTA. For separately supplied
 GFF3 annotations and DNA FASTA, `genome-cds prepare` creates a portable source
-containing both original filenames and exact decoded texts. Sequence identifiers
-must match the annotation rows and declared coordinate bounds. An annotation
+containing both original filenames and exact decoded texts. Referenced sequence
+identifiers must exist and declared `##sequence-region` bounds must fit the supplied
+sequences. Unsupported feature coordinates retain the existing exclusion-warning
+policy, with original rows preserved. An annotation
 file cannot also embed a second FASTA source. Unannotated contigs remain available
 with explicit warnings. Imported GFF3 CDS can be inspected and exported,
 counted into source-backed codon references, and used for exact-reference coding
@@ -229,6 +232,10 @@ bun run dev --import my-phage.gb.gz --no-catalog --export-bundle compressed-sess
 # Import supplied GFF3 annotations and their embedded sequences.
 bun run dev --import annotated-phage.gff3.gz --no-catalog --export-bundle annotated-session.json
 
+# Open a separate annotation/sequence pair directly in the explorer.
+bun run dev --import-gff3 genomic.gff.gz --import-fasta genomic.fna.gz \
+  --no-catalog --export-bundle paired-session.json
+
 # Prepare separately supplied annotations and DNA, including gzip files.
 phage-explorer genome-cds prepare genomic.gff.gz --fasta genomic.fna.gz \
   --output paired-source.json
@@ -246,6 +253,11 @@ their gaps in the terminal gene map. Local records without supplied structure or
 fold references show unavailable states. The command palette (`:` or Ctrl+P) also
 offers in-app local-file import/review/export and research workflow authoring;
 broader analysis and replay coverage remains tracked in the bridge plan.
+In the local-genome manager, **G** opens the separate GFF3/FASTA two-path form.
+Both paths are required before reading; review the records before adding them.
+Replacing either browser file or cancelling a read clears that pending review
+without changing accepted genomes. Startup paired-file flags are mutually
+exclusive with `--import`.
 
 The **Research workflows: create, record and replay** workspace also opens a
 standalone experiment JSON exported by the browser or CLI. Press **O** to open
