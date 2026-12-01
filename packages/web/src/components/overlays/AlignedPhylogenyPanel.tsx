@@ -71,6 +71,7 @@ export function AlignedPhylogenyPanel({ onTemporalRoot, onAncestralRoot }: {
   const [pangenomeFile, setPangenomeFile] = useState<File | null>(null), [pangenomeContent, setPangenomeContent] = useState('');
   const [distance, setDistance] = useState<PhylogenyOptions['distance']>('p-distance');
   const [bootstrap, setBootstrap] = useState('0'), [seed, setSeed] = useState('1');
+  const [blockSize, setBlockSize] = useState('1');
   const [excludedRegions, setExcludedRegions] = useState('');
   const [confirmed, setConfirmed] = useState(false), [localError, setLocalError] = useState<string | null>(null);
   const [distancePage, setDistancePage] = useState(0), [showDistances, setShowDistances] = useState(false);
@@ -84,6 +85,7 @@ export function AlignedPhylogenyPanel({ onTemporalRoot, onAncestralRoot }: {
     setPangenomeContent(accepted.pangenome?.source.experiment ?? '');
     setExcludedRegions(accepted.options.excludedRegions?.map(region => `${region.start}:${region.end}`).join(',') ?? '');
     setBootstrap(String(accepted.options.bootstrap)); setSeed(String(accepted.options.seed)); setConfirmed(true); setDistancePage(0);
+    setBlockSize(String(accepted.options.bootstrapBlockSize ?? 1));
     const rooting = accepted.rooting?.result.rooting;
     setOutgroup(rooting?.outgroup ?? []); setRootFraction(rooting ? String(rooting.fractionFromOutgroup) : '');
     setRootEvidence(rooting?.evidence ?? ''); setRootDateIndependent(rooting?.dateIndependent ?? false);
@@ -99,8 +101,9 @@ export function AlignedPhylogenyPanel({ onTemporalRoot, onAncestralRoot }: {
       if (!confirmed) throw new Error(inputMode === 'pangenome'
         ? 'Confirm the reference-backbone column policy and the supplied homology provenance.'
         : 'Confirm that these are homologous, already aligned DNA columns.');
-      if (!/^\d+$/.test(bootstrap) || !/^\d+$/.test(seed)) throw new Error('Bootstrap count and seed must be explicit nonnegative decimal integers.');
+      if (!/^\d+$/.test(bootstrap) || !/^\d+$/.test(seed) || !/^\d+$/.test(blockSize)) throw new Error('Bootstrap count, block size and seed must be explicit decimal integers.');
       const options = resolvePhylogenyOptions({ distance, deletion: 'complete', bootstrap: Number(bootstrap), seed: Number(seed),
+        bootstrapBlockSize: Number(blockSize),
         excludedRegions: parsePhylogenyExcludedRegions(excludedRegions) });
       if (inputMode === 'pangenome') {
         const captured = { name: source.name, reference: source.reference, experiment: pangenomeContent }, submittedFile = pangenomeFile;
@@ -179,8 +182,14 @@ export function AlignedPhylogenyPanel({ onTemporalRoot, onAncestralRoot }: {
           <option value="p-distance">Observed p-distance</option><option value="jc69">JC69 correction (rejects saturation)</option><option value="k80">K80 transition/transversion correction (rejects saturation)</option>
           <option value="tn93">TN93 unequal base frequencies and two transition classes</option></select></label>
         <label style={label}>Site-bootstrap replicates (0 or 20–200)<input style={control} type="number" required min={0} max={200} step={1} value={bootstrap} onChange={e => { invalidate(); setBootstrap(e.target.value); }} /></label>
+        <label style={label}>Bootstrap block size (1 = individual sites)<input style={control} type="number" required min={1} max={PHYLOGENY_LIMITS.sites} step={1}
+          value={blockSize} aria-describedby={`${id}-block-help`} onChange={event => { invalidate(); setBlockSize(event.target.value); }} /></label>
         <label style={label}>Phylogeny seed (0–4294967295)<input style={control} type="number" required min={0} max={0xffffffff} step={1} value={seed} onChange={e => { invalidate(); setSeed(e.target.value); }} /></label>
       </div>
+      <p id={`${id}-block-help`}>Keep 1 for independent-site resampling. Larger blocks require 20–200 replicates and sample consecutive original alignment columns within each retained run.
+        Blocks wrap within a run and never cross excluded, missing or reference-gap columns; each run keeps its observed site count.
+        The last block is shortened when needed. A block covering every run cannot provide varying samples and is rejected.
+        Choose the block size from your scientific assumptions: this control does not detect or correct recombination or estimate block-size uncertainty.</p>
       {distance === 'tn93' && <p>TN93 estimates each pair's pooled A/C/G/T composition on retained sites, with separate A↔G and C↔T transitions.
         It assumes stationary composition and equal rates among sites. Nonidentical pairs need all four nucleotides and nonsaturated logarithms;
         missing composition is an explicit failure, without pseudocounts or a substitute model.</p>}
@@ -212,7 +221,7 @@ export function AlignedPhylogenyPanel({ onTemporalRoot, onAncestralRoot }: {
         : 'I confirm these are homologous, already aligned DNA columns, not unaligned genomes.'}</label>
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: '.5rem' }}>
         <button type="submit" style={control} disabled={busy}>Infer unrooted tree</button>
-        <button type="button" style={control} onClick={() => { invalidate(); setInputMode('alignment'); setPangenomeFile(null); setPangenomeContent(''); setSource({ ...example }); setFile(null); setDistance('p-distance'); setExcludedRegions(''); setBootstrap('20'); setSeed('0'); setConfirmed(true); }}>Load synthetic quartet</button>
+        <button type="button" style={control} onClick={() => { invalidate(); setInputMode('alignment'); setPangenomeFile(null); setPangenomeContent(''); setSource({ ...example }); setFile(null); setDistance('p-distance'); setExcludedRegions(''); setBootstrap('20'); setBlockSize('1'); setSeed('0'); setConfirmed(true); }}>Load synthetic quartet</button>
         <button type="button" style={control} disabled={!busy} onClick={session.cancel}>Cancel tree computation</button>
       </div>
       </fieldset>
@@ -266,7 +275,16 @@ export function AlignedPhylogenyPanel({ onTemporalRoot, onAncestralRoot }: {
         </details>
       </section>}
       <Topology result={result} />
-      <p>Site resampling: {result.bootstrap.completed}/{result.bootstrap.requested} completed; {result.bootstrap.saturated} saturated.
+      {result.blockResampling && <section aria-label="Block bootstrap sampling policy">
+        <h4>Stratified circular block bootstrap</h4>
+        <p>Requested block size: {result.blockResampling.requestedBlockSize} columns; {result.blockResampling.runs.length} retained source-alignment runs;
+          {' '}{result.blockResampling.blocksPerReplicate} block draws per replicate, including {result.blockResampling.truncatedBlocksPerReplicate} shortened final blocks.</p>
+        <p>{result.blockResampling.fixedRuns} short runs ({result.blockResampling.fixedSites} sites) retain fixed weights; the other runs resample.
+          Each run retains its observed length. Circular wrapping is a sampling convention, not evidence of a circular genome.</p>
+        <p>Exact zero-based, half-open original-column runs and their effective block sizes are retained in the experiment JSON and distance/split TSV exports.
+          Gaps and exclusions split runs before sampling, including reference-gap columns omitted from a pangenome backbone.</p>
+      </section>}
+      <p>{result.blockResampling ? 'Block resampling' : 'Site resampling'}: {result.bootstrap.completed}/{result.bootstrap.requested} completed; {result.bootstrap.saturated} saturated.
         {result.bootstrap.missingComposition !== undefined && <> {result.bootstrap.missingComposition} missing TN93 composition.</>}
         {' '}{result.bootstrap.supportAvailable ? 'Reported support is a resampling proportion, not the probability a split is true.' : 'Split support is unavailable (disabled or at least one bootstrap could not be estimated).'}</p>
       <div style={{ overflowX: 'auto' }}><table aria-label="Positive-length unrooted splits"><thead><tr><th>Split side</th><th>Complement</th><th>Length</th><th>Bootstrap count</th><th>Proportion</th></tr></thead>

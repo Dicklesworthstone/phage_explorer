@@ -24,6 +24,44 @@ async function run(args: string[]) {
   const code = await phylogenyMain(args, text => { stdout += text; }, text => { stderr += text; });
   return { code, stdout, stderr };
 }
+test('native block bootstrap exchanges exact versioned records with the browser worker and rooted replay', async () => {
+  const f = await fixture();
+  assert.deepEqual(parsePhylogenyCommand([...f.args, '--bootstrap-block-size', '1']), parsePhylogenyCommand(f.args));
+  const inferred = launch(['phylogeny', ...f.args, '--bootstrap-block-size', '3'], f.dir);
+  assert.equal(inferred.status, 0, inferred.stderr);
+  const content = await readFile(f.output, 'utf8');
+  const accepted = await executeAlignedPhylogenyRequest({ kind: 'replay', content });
+  assert.equal(accepted.record.method.version, '5.0.0');
+  assert.equal(accepted.options.bootstrapBlockSize, 3);
+  assert.deepEqual(accepted.result.blockResampling!.runs, [{ start: 0, end: 8, blockSize: 3 }]);
+  assert.deepEqual(JSON.parse(inferred.stdout).blockResampling, accepted.result.blockResampling);
+  const copy = join(f.dir, 'block-verified.json');
+  const replay = launch(['phylogeny', 'replay', '--experiment', f.output, '--output', copy], f.dir);
+  assert.equal(replay.status, 0, replay.stderr);
+  assert.equal(await readFile(copy, 'utf8'), content);
+  for (const format of ['distances', 'distances-tsv', 'splits-tsv']) {
+    const tsv = join(f.dir, `block-${format}.tsv`);
+    const exported = launch(['phylogeny', 'export', '--experiment', copy, '--format', format, '--output', tsv], f.dir);
+    assert.equal(exported.status, 0, exported.stderr);
+    assert.match(await readFile(tsv, 'utf8'), /# bootstrap_block_size\t3\n/);
+  }
+  const rootedPath = join(f.dir, 'block-rooted.json');
+  const rooted = launch(['phylogeny', ...rootArgs(f.output, rootedPath)], f.dir);
+  assert.equal(rooted.status, 0, rooted.stderr);
+  assert.equal(JSON.parse(await readFile(rootedPath, 'utf8')).method.version, '5.0.0');
+  const restored = launch(['phylogeny', 'replay', '--experiment', rootedPath], f.dir);
+  assert.equal(restored.status, 0, restored.stderr);
+  assert.equal(JSON.parse(restored.stdout).resultId, JSON.parse(rooted.stdout).resultId);
+});
+
+test('native block bootstrap rejects an entirely fixed design without writing an experiment', async () => {
+  const f = await fixture();
+  const rejected = launch(['phylogeny', ...f.args, '--bootstrap-block-size', '8'], f.dir);
+  assert.notEqual(rejected.status, 0);
+  assert.match(rejected.stderr, /cannot vary site counts/);
+  await assert.rejects(readFile(f.output), /ENOENT/);
+});
+
 test('strict parser requires explicit input/source/output and forbids replay overrides', () => {
   for (const args of [[], ['unknown'], ['infer', '--alignment', 'a.fa'], ['replay', '--experiment', 'x', '--seed', '0'],
     ['infer', '--seed', '-1'], ['infer', '--seed', '0x10'], ['inspect', '--alignment', 'a', '--alignment', 'b'],

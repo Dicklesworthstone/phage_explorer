@@ -26,7 +26,7 @@ import { SPACER_METHOD, SPACER_LIMITS, parseSpacerLibrary, validateSpacerLibrary
 import { RESTRICTION_ENZYMES } from '../../../../core/src/data/restriction-enzymes';
 import { parseCdsGeneIds } from '../../../../core/src/analysis/cds-consequences';
 import type { AlignmentGraphOptions } from '../../../../core/src/analysis/alignment-pangenome';
-import { PANGENOME_PHYLOGENY_METHOD, MASKED_PANGENOME_PHYLOGENY_METHOD, parsePhylogenyExcludedRegions, type PhylogenyOptions, type AlignedPhylogenyResult,
+import { PANGENOME_PHYLOGENY_METHOD, MASKED_PANGENOME_PHYLOGENY_METHOD, BLOCK_PANGENOME_PHYLOGENY_METHOD, parsePhylogenyExcludedRegions, type PhylogenyOptions, type AlignedPhylogenyResult,
   type PangenomePhylogenyOrigin, type PangenomePhylogenySource } from '../../../../core/src/analysis/aligned-phylogeny';
 import { runPangenomeWorker } from '../../workers/PangenomeSession';
 import { interruptsResearchNavigation, type ResearchNavigationTarget } from '../../keyboard/ResearchNavigation';
@@ -511,7 +511,7 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
     } catch (cause) { return { parameters: null, error: cause instanceof Error ? cause.message : String(cause) }; }
   }, [graphDraft, treeName, treeReference, treeDistance, treeBootstrap, treeSeed, treeExcludedRegions]);
   const treeResult = acceptedAnalysis?.method.id === PANGENOME_PHYLOGENY_METHOD.id
-    && ([PANGENOME_PHYLOGENY_METHOD.version, MASKED_PANGENOME_PHYLOGENY_METHOD.version] as string[]).includes(acceptedAnalysis.method.version)
+    && ([PANGENOME_PHYLOGENY_METHOD.version, MASKED_PANGENOME_PHYLOGENY_METHOD.version, BLOCK_PANGENOME_PHYLOGENY_METHOD.version] as string[]).includes(acceptedAnalysis.method.version)
     ? { record: acceptedAnalysis, result: acceptedAnalysis.fields.phylogeny.value as unknown as AlignedPhylogenyResult,
       origin: acceptedAnalysis.fields.pangenome.value as unknown as Omit<PangenomePhylogenyOrigin, 'source'>,
       source: acceptedAnalysis.inputs[0].data as unknown as PangenomePhylogenySource } : null;

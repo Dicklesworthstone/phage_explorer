@@ -18,6 +18,10 @@ export const MASKED_ALIGNED_PHYLOGENY_METHOD = { id: ALIGNED_PHYLOGENY_METHOD.id
   implementation: 'typescript; explicit source-alignment region exclusions before complete deletion and neighbor joining' } as const;
 export const MASKED_PANGENOME_PHYLOGENY_METHOD = { id: ALIGNED_PHYLOGENY_METHOD.id, version: '4.0.0',
   implementation: 'typescript; freshly reconstructed pangenome; source-alignment region exclusions projected onto its reference backbone before complete deletion and neighbor joining' } as const;
+export const BLOCK_ALIGNED_PHYLOGENY_METHOD = { id: ALIGNED_PHYLOGENY_METHOD.id, version: '5.0.0',
+  implementation: 'typescript; stratified circular block bootstrap within consecutive retained source-alignment runs; complete deletion and neighbor joining' } as const;
+export const BLOCK_PANGENOME_PHYLOGENY_METHOD = { id: ALIGNED_PHYLOGENY_METHOD.id, version: '6.0.0',
+  implementation: 'typescript; freshly reconstructed pangenome reference backbone; stratified circular block bootstrap within consecutive retained original alignment runs; neighbor joining' } as const;
 export const PHYLOGENY_LIMITS = { bytes: 2 * 1024 * 1024, taxa: 64, sites: 100000, bootstrap: 200, work: 100000000, excludedRegions: 256 } as const;
 export interface AlignedTaxon { id: string; sequence: string }
 export interface PhylogenySource { name: string; fasta: string; kind: 'local' | 'demo'; reference: string }
@@ -27,8 +31,11 @@ export interface PhylogenyOptions {
   distance: 'p-distance' | 'jc69' | 'k80' | 'tn93'; deletion: 'complete'; bootstrap: number; seed: number;
   /** Omitted/empty preserves the original unmasked contract. Coordinates precede pangenome projection. */
   excludedRegions?: PhylogenyExcludedRegion[];
+  /** Omitted/1 means the original IID site bootstrap. Larger blocks require bootstrap replicates. */
+  bootstrapBlockSize?: number;
 }
 export function phylogenyMethod(options: PhylogenyOptions, pangenome = false) {
+  if (options.bootstrapBlockSize) return pangenome ? BLOCK_PANGENOME_PHYLOGENY_METHOD : BLOCK_ALIGNED_PHYLOGENY_METHOD;
   return options.excludedRegions?.length
     ? pangenome ? MASKED_PANGENOME_PHYLOGENY_METHOD : MASKED_ALIGNED_PHYLOGENY_METHOD
     : pangenome ? PANGENOME_PHYLOGENY_METHOD : ALIGNED_PHYLOGENY_METHOD;
@@ -48,6 +55,17 @@ export interface TN93PairComparison {
   pooledBaseCounts: { A: number; C: number; G: number; T: number };
   pooledBaseFrequencies: { A: number; C: number; G: number; T: number };
 }
+export interface PhylogenyBlockResampling {
+  method: 'stratified-circular-block';
+  coordinates: 'source-alignment';
+  requestedBlockSize: number;
+  /** Zero-based, half-open ORIGINAL alignment columns, including before pangenome projection. */
+  runs: Array<{ start: number; end: number; blockSize: number }>;
+  blocksPerReplicate: number;
+  truncatedBlocksPerReplicate: number;
+  fixedRuns: number;
+  fixedSites: number;
+}
 export interface AlignedPhylogenyResult {
   taxa: string[]; alignmentSites: number; usedSites: number; excludedColumns: number[]; variableSites: number;
   /** Present for a nonempty mask projected into this inference alignment. Missing columns remain in excludedColumns. */
@@ -60,6 +78,8 @@ export interface AlignedPhylogenyResult {
   bootstrap: { requested: number; completed: number; saturated: number; supportAvailable: boolean;
     /** TN93 only: a nonidentical pair lacked at least one nucleotide in its resampled composition. */
     missingComposition?: number };
+  /** Present only for explicitly requested blocks; legacy IID results retain their exact shape. */
+  blockResampling?: PhylogenyBlockResampling;
   negativeEdges: number; zeroEdges: number; distanceResidualRMSE: number; warnings: string[];
 }
 export interface PangenomePhylogenySource { name: string; experiment: string; reference: string }
@@ -137,15 +157,18 @@ function intervalsFor(columns: number[]): PhylogenyExcludedRegion[] {
   return intervals;
 }
 export function resolvePhylogenyOptions(input: Partial<PhylogenyOptions> = {}): PhylogenyOptions {
-  if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).some(key => !['distance', 'deletion', 'bootstrap', 'seed', 'excludedRegions'].includes(key))) throw new Error('Unsupported phylogeny options.');
-  const { excludedRegions: requested, ...base } = input, regions = excludedRegions(requested);
+  if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).some(key => !['distance', 'deletion', 'bootstrap', 'seed', 'excludedRegions', 'bootstrapBlockSize'].includes(key))) throw new Error('Unsupported phylogeny options.');
+  const { excludedRegions: requested, bootstrapBlockSize, ...base } = input, regions = excludedRegions(requested);
+  if (bootstrapBlockSize !== undefined) integer(bootstrapBlockSize, 1, PHYLOGENY_LIMITS.sites, 'Bootstrap block size');
   const options = { distance: 'p-distance', deletion: 'complete', bootstrap: 0, seed: 1, ...base,
-    ...(regions.length ? { excludedRegions: regions } : {}) } as PhylogenyOptions;
+    ...(regions.length ? { excludedRegions: regions } : {}),
+    ...(bootstrapBlockSize !== undefined && bootstrapBlockSize > 1 ? { bootstrapBlockSize } : {}) } as PhylogenyOptions;
   if (options.distance !== 'p-distance' && options.distance !== 'jc69' && options.distance !== 'k80'
     && options.distance !== 'tn93') throw new Error('Choose p-distance, jc69, k80 or tn93.');
   if (options.deletion !== 'complete') throw new Error('Only explicit complete-column deletion is supported.');
   integer(options.bootstrap, 0, PHYLOGENY_LIMITS.bootstrap, 'Bootstrap count');
   if (options.bootstrap > 0 && options.bootstrap < 20) throw new Error('Use at least 20 bootstrap replicates, or 0 to disable support.');
+  if (options.bootstrapBlockSize && !options.bootstrap) throw new Error('Block resampling requires 20–200 bootstrap replicates.');
   integer(options.seed, 0, 0xffffffff, 'Seed');
   return options;
 }
@@ -385,20 +408,55 @@ function treeResidual(tree: NeighborJoiningTree, distances: number[][]): number 
   }
   return Math.sqrt(sse / count);
 }
+/** Fixed strata preserve each uninterrupted observed run's contribution. The
+ * circular-block sampling follows Seqboot; splitting at excluded columns and
+ * fixing each run's sample length are explicit additional conditioning choices.
+ */
+function blockResamplingFor(length: number, excludedColumns: number[], blockSize: number,
+  sourceColumns?: readonly number[]): PhylogenyBlockResampling {
+  const excluded = new Set(excludedColumns);
+  const runs: PhylogenyBlockResampling['runs'] = [];
+  for (let column = 0; column < length; column++) {
+    if (excluded.has(column)) continue;
+    const original = sourceColumns?.[column] ?? column, last = runs[runs.length - 1];
+    if (last && original === last.end) last.end++;
+    else runs.push({ start: original, end: original + 1, blockSize });
+  }
+  let blocksPerReplicate = 0, truncatedBlocksPerReplicate = 0, fixedRuns = 0, fixedSites = 0;
+  for (const run of runs) {
+    const size = run.end - run.start;
+    run.blockSize = Math.min(blockSize, size);
+    blocksPerReplicate += Math.ceil(size / run.blockSize);
+    if (size % run.blockSize) truncatedBlocksPerReplicate++;
+    if (size === run.blockSize) { fixedRuns++; fixedSites += size; }
+  }
+  if (fixedRuns === runs.length) throw new Error('The block size covers every retained contiguous run, so circular resampling cannot vary site counts. Choose a smaller block size or more consecutive usable columns.');
+  return { method: 'stratified-circular-block', coordinates: 'source-alignment', requestedBlockSize: blockSize,
+    runs, blocksPerReplicate, truncatedBlocksPerReplicate, fixedRuns, fixedSites };
+}
+
 export function inferAlignedPhylogeny(fasta: string, supplied: Partial<PhylogenyOptions> = {}, signal?: AbortSignal): AlignedPhylogenyResult {
+  return inferPhylogenyColumns(fasta, supplied, signal);
+}
+/** sourceColumns is produced only by the verified pangenome projection. */
+function inferPhylogenyColumns(fasta: string, supplied: Partial<PhylogenyOptions>, signal?: AbortSignal,
+  sourceColumns?: readonly number[]): AlignedPhylogenyResult {
   abort(signal);
   const taxa = parseAlignedDNA(fasta), options = resolvePhylogenyOptions(supplied), length = taxa[0].sequence.length;
   const userExcludedColumns = regionColumns(options.excludedRegions, length);
   const { patterns, multiplicities, siteToPattern, excludedColumns, variableSites } = compressAlignment(taxa, new Set(userExcludedColumns), signal);
   const usedSites = siteToPattern.length;
   if (!usedSites) throw new Error('No complete A/C/G/T alignment columns remain after explicit exclusions. Missing or ambiguous bases are not matches.');
+  const blockResampling = options.bootstrapBlockSize
+    ? blockResamplingFor(length, excludedColumns, options.bootstrapBlockSize, sourceColumns) : undefined;
   const pairs = taxa.length * (taxa.length - 1) / 2;
   // Charge column construction/hash lookup, all original-site bootstrap draws,
   // weight clearing, every pair/pattern evaluation and every NJ reduction.
   // The work cap is unchanged; only identical site evaluations are shared.
   const work = 2 * length * taxa.length
     + options.bootstrap * (usedSites + patterns.length)
-    + (options.bootstrap + 1) * (patterns.length * pairs * (options.distance === 'tn93' ? 3 : 1) + taxa.length ** 3);
+    + (options.bootstrap + 1) * (patterns.length * pairs * (options.distance === 'tn93' ? 3 : 1) + taxa.length ** 3)
+    + (blockResampling ? 2 * length + options.bootstrap * blockResampling.blocksPerReplicate : 0);
   if (work > PHYLOGENY_LIMITS.work) throw new Error('Requested alignment/bootstrap exceeds the computation budget; reduce taxa, sites or bootstrap count explicitly.');
   const k80Comparisons = options.distance === 'k80' ? [] as K80PairComparison[] : undefined;
   const tn93Comparisons = options.distance === 'tn93' ? [] as TN93PairComparison[] : undefined;
@@ -409,9 +467,23 @@ export function inferAlignedPhylogeny(fasta: string, supplied: Partial<Phylogeny
   for (let replicate = 0; replicate < options.bootstrap; replicate++) {
     abort(signal);
     weights.fill(0);
-    // Draw from the original retained columns, NOT uniformly from patterns.
-    // This preserves the exact seed stream and each old bootstrap replicate.
-    for (let draw = 0; draw < usedSites; draw++) weights[siteToPattern[Math.floor(random() * usedSites)]]++;
+    if (blockResampling) {
+      let retainedStart = 0;
+      for (const run of blockResampling.runs) {
+        const size = run.end - run.start;
+        for (let copied = 0; copied < size; copied += run.blockSize) {
+          const start = Math.floor(random() * size), count = Math.min(run.blockSize, size - copied);
+          for (let offset = 0; offset < count; offset++) {
+            weights[siteToPattern[retainedStart + (start + offset) % size]]++;
+          }
+        }
+        retainedStart += size;
+      }
+    } else {
+      // Draw from the original retained columns, NOT uniformly from patterns.
+      // This preserves the exact seed stream and each old bootstrap replicate.
+      for (let draw = 0; draw < usedSites; draw++) weights[siteToPattern[Math.floor(random() * usedSites)]]++;
+    }
     try {
       const bootDistances = distanceMatrix(taxa, patterns, usedSites, options, weights);
       const found = treeSplits(neighborJoining(ids, bootDistances), epsilonFor(bootDistances));
@@ -432,12 +504,18 @@ export function inferAlignedPhylogeny(fasta: string, supplied: Partial<Phylogeny
     'Neighbor joining gives an unrooted distance tree. Its serialization root is arbitrary, not an ancestor, outgroup or collection date.',
     'No molecular clock, transmission history, host range, immune escape or population-size estimate is inferred.',
     'Common complete deletion removes every column with a gap, missing value or ambiguous DNA in any taxon. Indels contribute no distance.',
-    'Bootstrap proportions resample retained alignment columns and count positive-length unrooted bipartitions, not probabilities that a clade is true. Linked sites and recombination can invalidate independent-site interpretation.',
+    blockResampling
+      ? 'Bootstrap proportions resample circular blocks within each consecutive retained source-alignment run and count positive-length unrooted bipartitions, not probabilities that a clade is true. The chosen block size is not estimated or biologically validated; block resampling does not detect or correct recombination.'
+      : 'Bootstrap proportions resample retained alignment columns and count positive-length unrooted bipartitions, not probabilities that a clade is true. Linked sites and recombination can invalidate independent-site interpretation.',
     options.distance === 'jc69' ? 'JC69 assumes equal base frequencies and substitution rates; saturated distances cannot be estimated.'
       : options.distance === 'k80' ? 'K80 (Kimura two-parameter) distinguishes A↔G/C↔T transitions from transversions, with equal equilibrium base frequencies and homogeneous independent sites. Distances are conditional expected substitutions/site, not a test of model adequacy; either saturated logarithm is unavailable.'
       : options.distance === 'tn93' ? 'TN93 (Tamura–Nei) uses separate A↔G and C↔T transition classes and unequal equilibrium base frequencies estimated by pooling each pair over retained columns. Frequencies are re-estimated in each bootstrap sample. Homogeneous independent sites and a stationary reversible process are assumed; lineage composition changes and among-site rate variation are not modeled. A nonidentical pair missing any nucleotide or having a nonpositive corrected logarithm is unavailable; no pseudocounts or fallback model are used. Identical pairs return zero without identifying substitution parameters. Distances are conditional expected substitutions/site, not a test of model adequacy.'
       : 'p-distance is the observed difference fraction; multiple substitutions at a site are not corrected.',
   ];
+  if (blockResampling) {
+    warnings.push('Runs break at every excluded, missing, ambiguous or reference-gap column in the original source alignment. Each run keeps its observed site count. Uniform block starts wrap within that run, with only its final draw shortened; this artificial sampling boundary is not circular-genome evidence. Between-run variation and block-size uncertainty are not estimated.');
+    if (blockResampling.fixedRuns) warnings.push(`${blockResampling.fixedRuns} short runs (${blockResampling.fixedSites} sites) fit entirely inside one block and retain identical site weights in every replicate. Other runs still resample.`);
+  }
   if (options.excludedRegions) warnings.push('Explicit user-selected regions were excluded before distances and site resampling. This selection is a supplied hypothesis, not automatic detection or correction of recombination; selection uncertainty is not estimated.');
   if (excludedColumns.length) warnings.push(`${excludedColumns.length} columns were excluded (0-based positions are retained in the result).`);
   if (!variableSites) warnings.push('No variable usable sites: all taxa are unresolved; zero-length binary resolutions have no supported splits.');
@@ -450,6 +528,7 @@ export function inferAlignedPhylogeny(fasta: string, supplied: Partial<Phylogeny
   return { taxa: ids, alignmentSites: length, usedSites, excludedColumns, variableSites, distances, tree, splits, newick: newickFor(tree),
     bootstrap: { requested: options.bootstrap, completed, saturated, supportAvailable,
       ...(options.distance === 'tn93' ? { missingComposition } : {}) }, negativeEdges, zeroEdges, distanceResidualRMSE: treeResidual(tree, distances), warnings,
+    ...(blockResampling ? { blockResampling } : {}),
     ...(k80Comparisons ? { k80Comparisons } : {}),
     ...(tn93Comparisons ? { tn93Comparisons } : {}),
     ...(options.excludedRegions ? { columnSelection: { excludedRegions: options.excludedRegions, userExcludedColumns,
@@ -462,12 +541,18 @@ function validateSource(input: PhylogenySource): PhylogenySource {
   return { name: input.name, fasta: input.fasta, kind: input.kind, reference: input.reference };
 }
 export async function createAlignedPhylogenyExperiment(input: PhylogenySource, supplied: Partial<PhylogenyOptions> = {}, signal?: AbortSignal): Promise<AlignedPhylogenyExperiment> {
-  const source = validateSource(input), options = resolvePhylogenyOptions(supplied), result = inferAlignedPhylogeny(source.fasta, options, signal);
+  return createPhylogenyExperiment(input, supplied, signal);
+}
+async function createPhylogenyExperiment(input: PhylogenySource, supplied: Partial<PhylogenyOptions>, signal?: AbortSignal,
+  sourceColumns?: readonly number[]): Promise<AlignedPhylogenyExperiment> {
+  const source = validateSource(input), options = resolvePhylogenyOptions(supplied), result = inferPhylogenyColumns(source.fasta, options, signal, sourceColumns);
   const record = await createAnalysisRecord({ method: phylogenyMethod(options),
     inputs: [{ id: 'alignment', accession: null, source: source.kind, description: 'Original aligned DNA FASTA and submitted provenance', data: analysisJson(source) }],
     parameters: analysisJson(options) as AnalysisRecord['parameters'], seed: options.seed,
     references: [{ id: '10.1093/oxfordjournals.molbev.a040454', version: '1987', description: 'Saitou and Nei: neighbor joining' },
       { id: '10.1111/j.1558-5646.1985.tb00420.x', version: '1985', description: 'Felsenstein: site bootstrap for phylogenies' },
+      ...(options.bootstrapBlockSize ? [{ id: 'https://phylipweb.github.io/phylip/doc/seqboot.html', version: '3.69',
+        description: 'Seqboot circular block resampling; this implementation additionally stratifies by consecutive retained original-column runs, fixes each run length and truncates its last block. It does not claim identical Seqboot sampling or automatic block-size selection.' }] : []),
       ...(options.distance === 'k80' ? [{ id: '10.1007/BF01731581', version: '1980', description: 'Kimura: two-parameter distance, Eq. 10; transition and transversion fractions over the retained homologous sites' }] : []),
       ...(options.distance === 'tn93' ? [{ id: '10.1093/oxfordjournals.molbev.a040023', version: '1993', description: 'Tamura and Nei: homogeneous-site distance (MEGA Eq. 4.26); separate purine/pyrimidine transitions and pairwise pooled base frequencies over retained homologous sites' }] : [])],
     fields: { phylogeny: { kind: 'sequence-score', label: 'Alignment-derived unrooted distance tree and split resampling frequencies', units: 'dimensionless',
@@ -509,7 +594,7 @@ export async function createPangenomePhylogenyExperiment(input: PangenomePhyloge
   // Requested regions name the FULL parent alignment. Project once before the
   // ordinary inference API, whose coordinates name its supplied backbone FASTA.
   const projectedOptions = resolvePhylogenyOptions({ ...options, excludedRegions: intervalsFor(backboneExcludedColumns) });
-  const inferred = await createAlignedPhylogenyExperiment(source, projectedOptions, signal);
+  const inferred = await createPhylogenyExperiment(source, projectedOptions, signal, options.bootstrapBlockSize ? backboneColumns : undefined);
   const excluded = new Set(inferred.result.excludedColumns);
   const pangenome: PangenomePhylogenyOrigin = {
     source: captured, parentResultId: parent.record.resultId, referenceId: reference.id,
@@ -551,11 +636,13 @@ export async function replayAlignedPhylogenyExperiment(content: string, signal?:
   // Select only a supported format before hashing potentially incompatible inputs;
   // the full parser still verifies its schema, method and every content checksum.
   const version = (JSON.parse(content) as { method?: { version?: unknown } } | null)?.method?.version;
-  if (typeof version !== 'string' || !['1.0.0', '2.0.0', '3.0.0', '4.0.0'].includes(version)) throw new Error('Saved aligned-phylogeny method version is incompatible.');
+  if (typeof version !== 'string' || !['1.0.0', '2.0.0', '3.0.0', '4.0.0', '5.0.0', '6.0.0'].includes(version)) throw new Error('Saved aligned-phylogeny method version is incompatible.');
   const saved = await parseAnalysisRecord(content, { methodId: ALIGNED_PHYLOGENY_METHOD.id, methodVersion: version });
-  const masked = saved.method.version === '3.0.0' || saved.method.version === '4.0.0';
-  const linked = saved.method.version === '2.0.0' || saved.method.version === '4.0.0';
-  const explicitOptions = ['bootstrap', 'deletion', 'distance', 'seed', ...(masked ? ['excludedRegions'] : [])];
+  const blocked = saved.method.version === '5.0.0' || saved.method.version === '6.0.0';
+  const masked = saved.method.version === '3.0.0' || saved.method.version === '4.0.0'
+    || blocked && Object.hasOwn(saved.parameters, 'excludedRegions');
+  const linked = saved.method.version === '2.0.0' || saved.method.version === '4.0.0' || saved.method.version === '6.0.0';
+  const explicitOptions = ['bootstrap', 'deletion', 'distance', 'seed', ...(masked ? ['excludedRegions'] : []), ...(blocked ? ['bootstrapBlockSize'] : [])];
   abort(signal);
   if (linked) {
     if (saved.inputs.length !== 1 || saved.inputs[0].id !== 'pangenome'

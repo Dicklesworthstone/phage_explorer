@@ -22,12 +22,12 @@ bun run phylogeny inspect --input aligned.fa
 bun run phylogeny infer --input aligned.fa --alignment provided
   --name NAME --reference ALIGNMENT_PROVENANCE --output NEW_EXPERIMENT.json
   [--source local|demo] [--distance p-distance|jc69|k80|tn93] [--bootstrap 0|20..200]
-  [--seed 1] [--exclude-regions 0:10,25:30] [--timeout-ms 300000]
+  [--seed 1] [--exclude-regions 0:10,25:30] [--bootstrap-block-size 1] [--timeout-ms 300000]
 bun run phylogeny infer-pangenome --experiment pangenome.json
   --column-policy reference-backbone-complete --name NAME
   --reference HOMOLOGY_PROVENANCE --output NEW_EXPERIMENT.json
   [--distance p-distance|jc69|k80|tn93] [--bootstrap 0|20..200] [--seed 1]
-  [--exclude-regions 0:10,25:30] [--timeout-ms 300000]
+  [--exclude-regions 0:10,25:30] [--bootstrap-block-size 1] [--timeout-ms 300000]
 bun run phylogeny root --experiment unrooted.json --rooting decision.json
   --output NEW_ROOTED_EXPERIMENT.json [--timeout-ms 300000]
 bun run phylogeny ancestral --experiment rooted.json --license ALIGNMENT_LICENSE
@@ -59,6 +59,16 @@ assumptions; lineage composition changes and gamma site rates are not modeled.
 Defaults are observed p-distance, no bootstrap, and seed 1. Bootstrap resamples
 retained columns; any unavailable replicate withholds ALL support, not just that
 replicate. Linked sites and recombination limit its interpretation.
+
+--bootstrap-block-size 1 (default) preserves IID site resampling. Larger values
+select circular blocks within consecutive retained ORIGINAL alignment-column runs.
+Each run keeps its observed length; blocks wrap within that run, never across
+excluded/missing/reference-gap columns, and its final draw is shortened as needed.
+Short runs retain fixed site weights; a design with only fixed runs is rejected.
+Requires 20–200 replicates. JSON/TSV retain the runs and effective block sizes.
+This explicit stratified sampling does not select a block length, establish
+genomic circularity or detect/correct recombination. Between-run and block-size
+uncertainty is not estimated.
 
 infer-pangenome freshly replays a saved pangenome experiment (at most 10 MiB),
 including its original sequences, normalization and alignment parameters. The
@@ -202,8 +212,8 @@ export function parsePhylogenyCommand(args: readonly string[]): PhylogenyCommand
   const [type, ...rest] = args;
   if (!['inspect', 'infer', 'infer-pangenome', 'root', 'ancestral', 'temporal', 'date', 'verify', 'export'].includes(type)) throw new Error('Choose inspect, infer, infer-pangenome, root, ancestral, temporal, date, verify or export. Use --help for usage.');
   const allowed = type === 'inspect' ? ['--input', '--timeout-ms'] : type === 'infer'
-    ? ['--input', '--alignment', '--name', '--reference', '--source', '--distance', '--bootstrap', '--seed', '--exclude-regions', '--output', '--timeout-ms']
-    : type === 'infer-pangenome' ? ['--experiment', '--column-policy', '--name', '--reference', '--distance', '--bootstrap', '--seed', '--exclude-regions', '--output', '--timeout-ms']
+    ? ['--input', '--alignment', '--name', '--reference', '--source', '--distance', '--bootstrap', '--bootstrap-block-size', '--seed', '--exclude-regions', '--output', '--timeout-ms']
+    : type === 'infer-pangenome' ? ['--experiment', '--column-policy', '--name', '--reference', '--distance', '--bootstrap', '--bootstrap-block-size', '--seed', '--exclude-regions', '--output', '--timeout-ms']
     : type === 'root' ? ['--experiment', '--rooting', '--output', '--timeout-ms']
     : type === 'ancestral' ? ['--experiment', '--license', '--options', '--output', '--timeout-ms']
     : type === 'temporal' ? ['--experiment', '--metadata', '--samples', '--options', '--output', '--timeout-ms']
@@ -246,6 +256,7 @@ export function parsePhylogenyCommand(args: readonly string[]): PhylogenyCommand
   const distance = flags.get('--distance') ?? 'p-distance';
   if (distance !== 'p-distance' && distance !== 'jc69' && distance !== 'k80' && distance !== 'tn93') throw new Error('--distance must be p-distance, jc69, k80 or tn93.');
   const options = resolvePhylogenyOptions({ distance, bootstrap: integer('--bootstrap', 0), seed: integer('--seed', 1),
+    bootstrapBlockSize: integer('--bootstrap-block-size', 1),
     excludedRegions: parsePhylogenyExcludedRegions(flags.get('--exclude-regions') ?? '') });
   if (type === 'infer-pangenome') {
     if (required('--column-policy') !== 'reference-backbone-complete') throw new Error('--column-policy must be reference-backbone-complete; insertion homology is not inferred.');
@@ -266,6 +277,7 @@ function summarize(experiment: AlignedPhylogenyExperiment): Record<string, unkno
     taxa: result.taxa.length, alignmentSites: result.alignmentSites, usedSites: result.usedSites,
     variableSites: result.variableSites, negativeEdges: result.negativeEdges, options,
     bootstrap: result.bootstrap, warnings: result.warnings,
+    ...(result.blockResampling ? { blockResampling: result.blockResampling } : {}),
     ...(experiment.pangenome ? { pangenome: { parentResultId: experiment.pangenome.parentResultId,
       columnPolicy: experiment.pangenome.columnPolicy, alignmentColumns: experiment.pangenome.alignmentColumns,
       backboneColumns: experiment.pangenome.backboneColumns.length,

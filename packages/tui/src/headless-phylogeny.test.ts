@@ -184,3 +184,40 @@ test('TN93 survives headless worker inference, verified replay and annotated exp
   }
   await assert.rejects(executePhylogenyTask({ ...request, content: '>A\nAAAA\n>B\nGAAA\n>C\nAAAA\n' }, 10000), /all four pooled/);
 });
+
+test('block bootstrap parsing is explicit, bounded and canonical at one site', () => {
+  const legacy = parsePhylogenyCommand([...inferArgs, '--bootstrap', '20']);
+  const oneSite = parsePhylogenyCommand([...inferArgs, '--bootstrap', '20', '--bootstrap-block-size', '1']);
+  assert.deepEqual(oneSite, legacy);
+  const block = parsePhylogenyCommand([...inferArgs, '--bootstrap', '20', '--bootstrap-block-size', '3']);
+  assert.ok(block.type === 'infer');
+  assert.equal(block.options.bootstrapBlockSize, 3);
+  for (const value of ['0', '-1', '1.5', '1e2', '100001', 'NaN', '2\n']) {
+    assert.throws(() => parsePhylogenyCommand([...inferArgs, '--bootstrap', '20', '--bootstrap-block-size', value]));
+  }
+  assert.throws(() => parsePhylogenyCommand([...inferArgs, '--bootstrap-block-size', '2']), /bootstrap/i);
+  assert.throws(() => parsePhylogenyCommand(['verify', '--experiment', 'saved.json', '--bootstrap-block-size', '2']));
+});
+
+test('block bootstrap runs in a real headless worker and verifies the exact core record', async () => {
+  const options = resolvePhylogenyOptions({ bootstrap: 40, seed: 17, bootstrapBlockSize: 2,
+    excludedRegions: [{ start: 3, end: 4 }] });
+  const request: PhylogenyTask = { type: 'infer', content: fasta, source, options };
+  const direct = await createAlignedPhylogenyExperiment({ ...source, fasta }, options);
+  const performed = await performPhylogenyTask(request);
+  assert.equal(direct.record.method.version, '5.0.0');
+  assert.equal(performed.output, serializeAnalysisRecord(direct.record));
+  assert.deepEqual(performed.summary.blockResampling, direct.result.blockResampling);
+  assert.deepEqual(direct.result.blockResampling!.runs, [
+    { start: 0, end: 3, blockSize: 2 }, { start: 4, end: 8, blockSize: 2 },
+  ]);
+  assert.deepEqual(await executePhylogenyTask(request, 10000), performed);
+  assert.deepEqual(await performPhylogenyTask({ type: 'verify', content: performed.output! }), performed);
+  for (const format of ['distances-tsv', 'splits-tsv'] as const) {
+    const exported = await performPhylogenyTask({ type: 'export', content: performed.output!, format });
+    assert.match(exported.output!, /# bootstrap_resampling\tstratified-circular-block\n/);
+    assert.match(exported.output!, /# bootstrap_block_size\t2\n/);
+    assert.match(exported.output!, /# bootstrap_run_coordinates\toriginal-source-alignment; zero-based; end-exclusive\n/);
+  }
+  await assert.rejects(executePhylogenyTask({ ...request, options: resolvePhylogenyOptions({ bootstrap: 20, bootstrapBlockSize: 8 }) }, 10000), /cannot vary site counts/);
+});

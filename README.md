@@ -1536,6 +1536,46 @@ Unmasked experiments retain their existing identities. Region selection is a
 user-supplied hypothesis; automatic recombination detection, mask selection
 and selection-uncertainty estimation are not implemented.
 
+### Bootstrap consecutive alignment blocks
+
+The aligned-DNA workbench and both phylogeny command-line entry points accept an
+explicit **Bootstrap block size**. The default, `1`, preserves the original
+independent-site bootstrap and existing experiment identities. A larger value
+selects a stratified circular block bootstrap and requires 20–200 replicates:
+
+```bash
+bun run phylogeny infer --input aligned.fa --alignment provided \
+  --name "Contiguous-block sensitivity analysis" \
+  --reference "My alignment provenance and block-size rationale" \
+  --distance p-distance --bootstrap 100 --bootstrap-block-size 50 --seed 1 \
+  --output block-phylogeny.json
+bun run phylogeny verify --experiment block-phylogeny.json
+bun run phylogeny export --experiment block-phylogeny.json \
+  --format splits-tsv --output block-splits.tsv
+```
+
+Each maximal run of consecutive retained **original alignment columns** keeps
+its observed length. Uniformly chosen blocks wrap within that run, with only its
+last draw shortened when necessary. Blocks never bridge a user exclusion, a
+missing or ambiguous column, or a reference-gap column removed from a pangenome
+backbone. The same flag applies to `infer-pangenome`; its runs retain coordinates
+from the full parent alignment before projection.
+
+The experiment and TSV exports include the requested and effective block sizes,
+exact run boundaries, shortened draws, and sites whose weights stay fixed because
+their entire run fits in one block. A design in which every run is fixed is
+rejected. Rooting, ancestral analysis, and temporal replay preserve the complete
+parent sampling policy. This option is available in the aligned-DNA workbench
+and standalone/native phylogeny commands; the research-workflow recorder retains
+its existing site-bootstrap command contract.
+
+The circular sampling convention follows the idea documented by
+[PHYLIP Seqboot](https://phylipweb.github.io/phylip/doc/seqboot.html), with explicit
+additional conditioning on each retained run and its length. Circular wrapping
+does not establish circular genome topology. Block size remains a user-supplied
+scientific assumption: the implementation does not select it automatically,
+estimate between-run or block-size uncertainty, or detect/correct recombination.
+
 ### Analyze local protein coordinates
 
 The **Host Interactions → Protein alignment and structural evidence** workbench

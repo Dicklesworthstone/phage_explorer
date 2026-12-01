@@ -114,6 +114,7 @@ function placeRoot(unrooted: AlignedPhylogenyExperiment, rooting: OutgroupRootin
       'Bootstrap support belongs to the original unrooted splits and supplies no root-placement support. Zero-length resolutions remain unresolved.',
       'Rooting does not validate a clock, infer dates, estimate populations or establish biological ancestry. Downstream inferences are conditional on the supplied root.',
       ...(unrooted.options.excludedRegions ? ['The exact user-supplied alignment-region exclusions remain part of the parent tree. Root placement does not restore excluded observations or validate the selection rationale.'] : []),
+      ...(unrooted.options.bootstrapBlockSize ? ['Original stratified circular-block resampling, source-column runs and chosen block size remain part of the parent inference. Their proportions support unrooted splits only; neither root placement nor recombination is validated.'] : []),
       ...(unrooted.pangenome ? ['The original pangenome is retained and freshly reconstructed on replay. Only its reference backbone is projected into phylogeny; independent insertion columns are excluded before complete deletion. Reference/alignment uncertainty and biological homology are not established by this root.'] : []),
     ] };
 }
@@ -121,7 +122,9 @@ async function bindRoot(unrooted: AlignedPhylogenyExperiment, rooting: OutgroupR
   active(signal);
   const result = placeRoot(unrooted, rooting);
   const masked = !!unrooted.options.excludedRegions?.length;
-  const method = masked ? { ...ROOTED_PHYLOGENY_METHOD, version: unrooted.pangenome ? '4.0.0' : '3.0.0',
+  const method = unrooted.options.bootstrapBlockSize ? { ...ROOTED_PHYLOGENY_METHOD, version: unrooted.pangenome ? '6.0.0' : '5.0.0',
+    implementation: 'typescript; explicit root retaining stratified circular block-bootstrap parameters and the complete original-column inference chain' }
+    : masked ? { ...ROOTED_PHYLOGENY_METHOD, version: unrooted.pangenome ? '4.0.0' : '3.0.0',
     implementation: 'typescript; explicit root retaining the original source-alignment region exclusions and complete inference chain' }
     : unrooted.pangenome ? { ...ROOTED_PHYLOGENY_METHOD, version: '2.0.0',
       implementation: 'typescript; explicit root retaining the complete pangenome-derived inference chain' } : ROOTED_PHYLOGENY_METHOD;
@@ -145,15 +148,19 @@ export async function rootAlignedPhylogenyExperiment(content: string, supplied: 
 export async function replayRootedPhylogenyExperiment(content: string, signal?: AbortSignal): Promise<RootedPhylogenyExperiment> {
   active(signal);
   const saved = await parseAnalysisRecord(content, { methodId: ROOTED_PHYLOGENY_METHOD.id });
-  const linked = saved.method.version === '2.0.0' || saved.method.version === '4.0.0';
-  const masked = saved.method.version === '3.0.0' || saved.method.version === '4.0.0';
-  if (!['1.0.0', '2.0.0', '3.0.0', '4.0.0'].includes(saved.method.version)) throw new Error('Analysis method/version is incompatible.');
+  const linked = saved.method.version === '2.0.0' || saved.method.version === '4.0.0' || saved.method.version === '6.0.0';
+  const blocked = saved.method.version === '5.0.0' || saved.method.version === '6.0.0';
+  const suppliedOptions = saved.parameters.phylogeny;
+  const masked = saved.method.version === '3.0.0' || saved.method.version === '4.0.0'
+    || blocked && suppliedOptions !== null && typeof suppliedOptions === 'object' && Object.hasOwn(suppliedOptions, 'excludedRegions');
+  if (!['1.0.0', '2.0.0', '3.0.0', '4.0.0', '5.0.0', '6.0.0'].includes(saved.method.version)) throw new Error('Analysis method/version is incompatible.');
   if (saved.inputs.length !== 1 || saved.inputs[0].id !== (linked ? 'unrootedPhylogeny' : 'alignment') || Object.keys(saved.parameters).sort().join('|') !== 'phylogeny|rooting') {
     throw new Error('Rooted replay requires the original alignment, phylogeny settings and explicit rooting decision.');
   }
   const options = saved.parameters.phylogeny;
   if (!options || typeof options !== 'object' || Array.isArray(options)
-    || Object.keys(options).sort().join('|') !== ['bootstrap', 'deletion', 'distance', 'seed', ...(masked ? ['excludedRegions'] : [])].sort().join('|')) {
+    || Object.keys(options).sort().join('|') !== ['bootstrap', 'deletion', 'distance', 'seed', ...(masked ? ['excludedRegions'] : []),
+      ...(blocked ? ['bootstrapBlockSize'] : [])].sort().join('|')) {
     throw new Error('Rooted replay requires every original phylogeny option.');
   }
   if (masked && !resolvePhylogenyOptions(options as unknown as PhylogenyOptions).excludedRegions?.length) {

@@ -28,6 +28,44 @@ async function downloaded(page: Page, action: () => Promise<void>): Promise<stri
   return Buffer.concat(chunks).toString('utf8');
 }
 
+test('block bootstrap uses the browser worker and preserves its sampling policy through terminal replay', async ({ page }, info) => {
+  test.setTimeout(180000); const { pageErrors, finalize } = setupTestHarness(page, info);
+  await page.addInitScript(() => localStorage.setItem('phage-explorer-main-prefs', JSON.stringify({ experienceLevel: 'power' })));
+  try {
+    const panel = await open(page); await expectExplorerIdentity(page, info);
+    await panel.getByRole('button', { name: 'Load synthetic quartet', exact: true }).click();
+    const blockSize = panel.getByLabel('Bootstrap block size (1 = individual sites)', { exact: true });
+    await blockSize.fill('3');
+    await panel.getByRole('button', { name: 'Infer unrooted tree', exact: true }).click();
+    const accepted = panel.getByRole('region', { name: 'Accepted aligned phylogeny', exact: true });
+    await expect(accepted).toContainText('4 taxa; 12/12 columns retained');
+    const policy = accepted.getByRole('region', { name: 'Block bootstrap sampling policy', exact: true });
+    await expect(policy).toContainText('Requested block size: 3 columns; 1 retained source-alignment runs');
+    await expect(policy).toContainText('4 block draws per replicate');
+    const exportButton = panel.getByRole('button', { name: 'Export phylogeny experiment JSON', exact: true });
+    const saved = await downloaded(page, () => exportButton.click()), record = await parseAnalysisRecord(saved);
+    expect(record.method.version).toBe('5.0.0'); expect(record.parameters.bootstrapBlockSize).toBe(3);
+    const result = record.fields.phylogeny.value as unknown as AlignedPhylogenyResult;
+    expect(result.blockResampling!.runs).toEqual([{ start: 0, end: 12, blockSize: 3 }]);
+    const path = info.outputPath('block-browser.json'); await writeFile(path, saved, { flag: 'wx' });
+    const replay = JSON.parse(execFileSync('bun', [launcher, 'phylogeny', 'replay', '--experiment', path], { cwd: dirname(path), encoding: 'utf8' }));
+    expect(replay.resultId).toBe(record.resultId); expect(replay.blockResampling).toEqual(result.blockResampling);
+    await blockSize.fill('4');
+    await expect(accepted).toHaveCount(0); await expect(exportButton).toBeDisabled();
+    await panel.getByLabel('Restore verified phylogeny experiment JSON (up to 10 MiB)', { exact: true }).setInputFiles({
+      name: 'blocks.json', mimeType: 'application/json', buffer: Buffer.from(saved),
+    });
+    await expect(accepted).toHaveAttribute('data-result-id', record.resultId);
+    await expect(blockSize).toHaveValue('3');
+    expect(await downloaded(page, () => exportButton.click())).toBe(saved);
+    await blockSize.fill('12');
+    await panel.getByRole('button', { name: 'Infer unrooted tree', exact: true }).click();
+    await expect(panel.getByRole('alert')).toContainText('cannot vary site counts');
+    await expect(accepted).toHaveCount(0); await expect(exportButton).toBeDisabled();
+    expect(pageErrors).toEqual([]);
+  } finally { await finalize(); }
+});
+
 test('TN93 real-worker inference exposes pooled evidence and survives browser-terminal-browser replay', async ({ page }, info) => {
   test.setTimeout(180000); const { pageErrors, finalize } = setupTestHarness(page, info);
   const fasta = ['A', 'B', 'C', 'D'].map((id, i) => `>${id}\n${i < 2 ? 'ACGT'.repeat(20) : 'GCGT'.repeat(4) + 'ACGT'.repeat(16)}\n`).join('');

@@ -154,6 +154,78 @@ describe('pangenome reference-backbone phylogeny', () => {
   });
 });
 
+describe('pangenome source-coordinate block bootstrap', () => {
+  test('resamples original contiguous columns without joining across reference gaps, missing sites or masks', async () => {
+    const rows = [...inserted]; rows[2] = rows[2].slice(0, 14) + 'N' + rows[2].slice(15);
+    const original = await parent(rows);
+    for (const excludedRegions of [undefined, [{ start: 1, end: 2 }]]) {
+      const options = { bootstrap: 40, seed: 0, bootstrapBlockSize: 3, excludedRegions };
+      const experiment = await createPangenomePhylogenyExperiment(original.source, options);
+      // A full-alignment control independently removes reference gaps by complete
+      // deletion. It must sample the same original columns as the projected tree.
+      const direct = await createAlignedPhylogenyExperiment({ name: 'Full source-column control', kind: 'demo', reference: provenance,
+        fasta: rows.map((sequence, i) => `>${ids[i]}\n${sequence}\n`).join('') }, options);
+      assert.equal(experiment.record.method.version, '6.0.0');
+      assert.deepEqual(experiment.result.blockResampling, direct.result.blockResampling);
+      assert.deepEqual(experiment.result.distances, direct.result.distances);
+      assert.deepEqual(experiment.result.tree, direct.result.tree);
+      assert.deepEqual(experiment.result.splits, direct.result.splits);
+      assert.equal(experiment.result.usedSites, excludedRegions ? 14 : 15);
+      assert.deepEqual(experiment.result.blockResampling!.runs, excludedRegions
+        ? [{ start: 0, end: 1, blockSize: 1 }, { start: 2, end: 4, blockSize: 2 },
+          { start: 6, end: 14, blockSize: 3 }, { start: 15, end: 18, blockSize: 3 }]
+        : [{ start: 0, end: 4, blockSize: 3 }, { start: 6, end: 14, blockSize: 3 }, { start: 15, end: 18, blockSize: 3 }]);
+      assert.equal(experiment.result.blockResampling!.fixedSites, excludedRegions ? 6 : 3);
+      const tsv = exportPhylogeny(experiment, 'splits-tsv');
+      assert.ok(tsv.includes('# bootstrap_runs_json\t' + JSON.stringify(experiment.result.blockResampling!.runs)));
+      assert.equal(exportPhylogeny(experiment, 'pangenome-experiment'), original.content);
+      assert.deepEqual(await replayAlignedPhylogenyExperiment(serializeAnalysisRecord(experiment.record)), experiment);
+      const forged = structuredClone(experiment.record);
+      (forged.fields.phylogeny.value as { blockResampling: { runs: Array<{ start: number }> } }).blockResampling.runs[0].start++;
+      await assert.rejects(replayAlignedPhylogenyExperiment(await rehash(forged)), /Recomputed pangenome/);
+    }
+  });
+
+  test('one-site resampling preserves exact existing pangenome records with and without a mask', async () => {
+    const original = await parent();
+    for (const excludedRegions of [undefined, [{ start: 1, end: 2 }]]) {
+      const options = { bootstrap: 20, seed: 0, excludedRegions };
+      const legacy = await createPangenomePhylogenyExperiment(original.source, options);
+      const oneSite = await createPangenomePhylogenyExperiment(original.source, { ...options, bootstrapBlockSize: 1 });
+      assert.equal(legacy.record.method.version, excludedRegions ? '4.0.0' : '2.0.0');
+      assert.equal(serializeAnalysisRecord(oneSite.record), serializeAnalysisRecord(legacy.record));
+    }
+  });
+
+  test('block records retain replayable rooted, ancestral and dated lineage for both source kinds', async () => {
+    const original = await parent([inserted[0], inserted[0], inserted[2], inserted[2]]);
+    for (const linked of [false, true]) for (const excludedRegions of [undefined, [{ start: 3, end: 8 }]]) {
+      const options = { distance: 'jc69' as const, bootstrap: 20, seed: 0, bootstrapBlockSize: 2, excludedRegions };
+      const experiment = linked
+        ? await createPangenomePhylogenyExperiment(original.source, options)
+        : await createAlignedPhylogenyExperiment({ name: 'Aligned block rooting control', kind: 'demo', reference: provenance,
+          fasta: [inserted[0], inserted[0], inserted[2], inserted[2]].map((sequence, i) => `>${ids[i]}\n${sequence}\n`).join('') }, options);
+      const rooted = await rootAlignedPhylogenyExperiment(serializeAnalysisRecord(experiment.record), rooting);
+      assert.equal(rooted.record.method.version, linked ? '6.0.0' : '5.0.0');
+      assert.equal(rooted.unrooted.options.bootstrapBlockSize, 2);
+      assert.deepEqual(await replayRootedPhylogenyExperiment(serializeAnalysisRecord(rooted.record)), rooted);
+      const ancestral = await createRootedAncestralExperiment(serializeAnalysisRecord(rooted.record), 'Synthetic block fixture permission',
+        { endColumn: linked ? 16 : 18 });
+      assert.deepEqual(await replayRootedAncestralExperiment(serializeAnalysisRecord(ancestral.record)), ancestral);
+      const temporal = await createRootedTemporalExperiment(serializeAnalysisRecord(rooted.record), {
+        name: 'Synthetic dates on a block-supported tree', kind: 'demo', description: 'Independent fixture dates',
+        reference: null, license: 'Synthetic test permission', dateIndependent: true,
+        sampleTable: 'sampleId,collectionDate,dateSource\nA,2000.0,synthetic\nB,2001.0,synthetic\nC,2002.0,synthetic\nD,2003.0,synthetic\n',
+      }, { permutations: 24, seed: 0 });
+      assert.deepEqual(await replayRootedTemporalExperiment(serializeAnalysisRecord(temporal.record)), temporal);
+      const forged = structuredClone(rooted.record);
+      (forged.parameters.phylogeny as { bootstrapBlockSize: number }).bootstrapBlockSize = 3;
+      await assert.rejects(replayRootedPhylogenyExperiment(await rehash(forged)),
+        linked ? /original phylogeny options/ : /Recomputed rooted phylogeny/);
+    }
+  });
+});
+
 describe('parent-coordinate phylogeny region exclusions', () => {
   test('projects supplied parent intervals past reference gaps and exports exact retained source positions', async () => {
     const rows = [...inserted]; rows[2] = rows[2].slice(0, 14) + 'N' + rows[2].slice(15);

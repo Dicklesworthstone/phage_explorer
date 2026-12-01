@@ -3,7 +3,7 @@ import { strict as assert } from 'node:assert';
 import { analysisJson, createAnalysisRecord, serializeAnalysisRecord, type AnalysisField } from '../analysis-result';
 import { parseAlignedDNA, neighborJoining, inferAlignedPhylogeny, resolvePhylogenyOptions,
   createAlignedPhylogenyExperiment, replayAlignedPhylogenyExperiment, parsePhylogenyExcludedRegions, PHYLOGENY_LIMITS,
-  type NeighborJoiningTree, type PhylogenyOptions, type PhylogenySource } from './aligned-phylogeny';
+  type AlignedPhylogenyResult, type NeighborJoiningTree, type PhylogenyOptions, type PhylogenySource } from './aligned-phylogeny';
 const fasta = (records: Record<string, string>): string => Object.entries(records).map(([id, sequence]) => `>${id}\n${sequence}`).join('\n');
 const alignment = fasta({ A: 'A'.repeat(80), B: 'A'.repeat(80), C: 'C'.repeat(40) + 'A'.repeat(40), D: 'C'.repeat(40) + 'A'.repeat(40) });
 const source: PhylogenySource = { name: 'Synthetic quartet', fasta: alignment, kind: 'demo', reference: 'Hand-constructed independent quartet fixture, not collected phage sequences.' };
@@ -109,17 +109,35 @@ function originalColumnOracle(records: Record<string, string>, options: Phylogen
   };
   const distances = distancesFor(retained)!;
   const tree = neighborJoining(ids, distances), counts = new Map([...splitKeys(tree, distances)].map(key => [key, 0]));
+  const runs: number[][] = [];
+  for (const column of retained) {
+    const previous = runs.at(-1);
+    if (previous?.at(-1) === column - 1) previous.push(column); else runs.push([column]);
+  }
+  const drawsPerReplicate = options.bootstrapBlockSize
+    ? runs.reduce((sum, run) => sum + Math.ceil(run.length / options.bootstrapBlockSize!), 0) : retained.length;
   let saturated = 0;
   for (let replicate = 0; replicate < options.bootstrap; replicate++) {
     // Address Mulberry32 by absolute draw number, independently of the
     // production stateful PRNG and without a pattern-based sampling population.
-    const columns = retained.map((_, draw) => {
-      const state = (options.seed + Math.imul(replicate * retained.length + draw + 1, 0x6d2b79f5)) >>> 0;
+    let draw = replicate * drawsPerReplicate;
+    const choose = (size: number) => {
+      const state = (options.seed + Math.imul(++draw, 0x6d2b79f5)) >>> 0;
       const mixed = Math.imul(state ^ state >>> 15, 1 | state);
       const value = mixed ^ mixed + Math.imul(mixed ^ mixed >>> 7, 61 | mixed);
       const uniform = ((value ^ value >>> 14) >>> 0) / 4294967296;
-      return retained[Math.floor(uniform * retained.length)];
-    });
+      return Math.floor(uniform * size);
+    };
+    // Literal rotated source-column lists, rather than production pattern
+    // weights or compressed indices. Run ends and incomplete final blocks are
+    // resolved by array lengths, independently of the sampler's modulo loop.
+    const columns = options.bootstrapBlockSize ? runs.flatMap(run => {
+      const selected = Array.from({ length: Math.ceil(run.length / options.bootstrapBlockSize!) }, () => {
+        const start = choose(run.length);
+        return [...run.slice(start), ...run.slice(0, start)].slice(0, options.bootstrapBlockSize);
+      }).flat();
+      return selected.slice(0, run.length);
+    }) : retained.map(() => retained[choose(retained.length)]);
     const matrix = distancesFor(columns);
     if (matrix === null) { saturated++; continue; }
     for (const key of splitKeys(neighborJoining(ids, matrix), matrix)) {
@@ -128,6 +146,77 @@ function originalColumnOracle(records: Record<string, string>, options: Phylogen
   }
   return { distances, tree, counts, saturated, usedSites: retained.length };
 }
+
+describe('explicit source-column block bootstrap', () => {
+  const patterns = ['AAAA', 'AAGG', 'AAGG', 'AAAA', 'AGAG', 'AAAA', 'AAGG', 'AAAA', 'CCCC', 'AAAA', 'AGAG', 'AAAA',
+    'NAAA', 'AGAG', 'AAAA', 'AAGG', 'AAAA', 'AAGG', 'TTTT', 'AAAA', 'AGAG', 'AAAA'];
+  const records = Object.fromEntries(['A', 'B', 'C', 'D'].map((id, row) => [id, patterns.map(pattern => pattern[row]).join('')]));
+  for (const distance of ['p-distance', 'jc69', 'k80'] as const) for (const seed of [0, 42, 0xffffffff]) {
+    test(`${distance}, seed ${seed}: matches literal stratified circular-block sequences`, () => {
+      const options = resolvePhylogenyOptions({ distance, seed, bootstrap: 40, bootstrapBlockSize: 4, excludedRegions: [{ start: 3, end: 5 }] });
+      const expected = originalColumnOracle(records, options), result = inferAlignedPhylogeny(fasta(records), options);
+      assert.deepEqual(result.distances, expected.distances); assert.deepEqual(result.tree, expected.tree);
+      assert.equal(result.usedSites, 19); assert.equal(expected.usedSites, 19);
+      assert.deepEqual(result.blockResampling, { method: 'stratified-circular-block', coordinates: 'source-alignment', requestedBlockSize: 4,
+        runs: [{ start: 0, end: 3, blockSize: 3 }, { start: 5, end: 12, blockSize: 4 }, { start: 13, end: 22, blockSize: 4 }],
+        blocksPerReplicate: 6, truncatedBlocksPerReplicate: 2, fixedRuns: 1, fixedSites: 3 });
+      assert.equal(result.bootstrap.saturated, expected.saturated);
+      assert.equal(result.bootstrap.completed, options.bootstrap - expected.saturated);
+      assert.equal(result.bootstrap.supportAvailable, expected.saturated === 0);
+      for (const split of result.splits) {
+        assert.equal(split.bootstrapCount, expected.saturated ? null : expected.counts.get(JSON.stringify(split.side)));
+        assert.equal(split.support, expected.saturated ? null : expected.counts.get(JSON.stringify(split.side))! / options.bootstrap);
+      }
+      assert.ok(result.warnings.some(warning => warning.includes('1 short runs (3 sites)')));
+      assert.deepEqual(inferAlignedPhylogeny(fasta(Object.fromEntries(Object.entries(records).reverse())), options), result);
+    });
+  }
+  test('the chosen blocks change resampling without changing observed pair distances', () => {
+    const options = { bootstrap: 200, seed: 42 };
+    const block = inferAlignedPhylogeny(fasta(records), { ...options, bootstrapBlockSize: 4 });
+    const iid = inferAlignedPhylogeny(fasta(records), options);
+    assert.deepEqual(block.distances, iid.distances);
+    assert.notDeepEqual(block.splits.map(split => split.bootstrapCount), iid.splits.map(split => split.bootstrapCount));
+  });
+  test('rejects invalid block sizes, disabled bootstrap and wholly fixed-run designs', () => {
+    for (const value of [0, -1, 1.5, NaN, Infinity, 100001, '2', null]) {
+      assert.throws(() => resolvePhylogenyOptions({ bootstrap: 20, bootstrapBlockSize: value as number }), /block size/);
+    }
+    assert.throws(() => resolvePhylogenyOptions({ bootstrapBlockSize: 2 }), /20–200/);
+    assert.throws(() => inferAlignedPhylogeny(fasta({ A: 'AA-AA', B: 'AG-AA', C: 'AG-AA' }),
+      { bootstrap: 20, bootstrapBlockSize: 2 }), /cannot vary site counts/);
+    assert.throws(() => inferAlignedPhylogeny(alignment, { bootstrap: 20, bootstrapBlockSize: 80 }), /cannot vary site counts/);
+  });
+  test('block size one preserves exact legacy IID records, including region exclusions', async () => {
+    for (const excludedRegions of [undefined, [{ start: 1, end: 3 }]]) {
+      const options = { bootstrap: 20, seed: 17, excludedRegions };
+      const old = await createAlignedPhylogenyExperiment(source, options);
+      const one = await createAlignedPhylogenyExperiment(source, { ...options, bootstrapBlockSize: 1 });
+      assert.deepEqual(one, old);
+      assert.equal(serializeAnalysisRecord(one.record), serializeAnalysisRecord(old.record));
+      assert.equal(one.options.bootstrapBlockSize, undefined); assert.equal(one.result.blockResampling, undefined);
+    }
+  });
+  test('replays the chosen block policy and rejects rehashed policy, version and run forgeries', async () => {
+    const experiment = await createAlignedPhylogenyExperiment({ ...source, fasta: fasta(records) },
+      { bootstrap: 40, seed: 0, bootstrapBlockSize: 4, excludedRegions: [{ start: 3, end: 5 }] });
+    assert.equal(experiment.record.method.version, '5.0.0');
+    assert.deepEqual(await replayAlignedPhylogenyExperiment(serializeAnalysisRecord(experiment.record)), experiment);
+    const changes: Array<(record: typeof experiment.record) => void> = [
+      record => { record.parameters.bootstrapBlockSize = 3; },
+      record => { record.parameters.bootstrapBlockSize = 1; },
+      record => { delete record.parameters.bootstrapBlockSize; },
+      record => { record.method.version = '3.0.0'; },
+      record => { (record.fields.phylogeny.value as unknown as AlignedPhylogenyResult).blockResampling!.runs[1].start = 4; },
+      record => { (record.fields.phylogeny.value as unknown as AlignedPhylogenyResult).blockResampling!.fixedSites = 0; },
+    ];
+    for (const change of changes) {
+      const record = structuredClone(experiment.record); change(record);
+      const forged = await createAnalysisRecord({ ...record, inputs: record.inputs.map(({ sha256: _sha, ...input }) => input) });
+      await assert.rejects(replayAlignedPhylogenyExperiment(serializeAnalysisRecord(forged)));
+    }
+  });
+});
 
 describe('exact pattern compression and whole-genome bootstrap capacity', () => {
   // Unequal multiplicities and conflicting rare site patterns make bootstrap
@@ -501,6 +590,35 @@ describe('Tamura–Nei unequal-composition aligned distances', () => {
     assert.deepEqual(result.bootstrap, { requested: bootstrap, completed, saturated, missingComposition, supportAvailable: false });
     for (const split of result.splits) { assert.equal(split.support, null); assert.equal(split.bootstrapCount, null); }
     assert.deepEqual(result, inferAlignedPhylogeny(fasta(records), { distance: 'tn93', bootstrap, seed }));
+  });
+  test('block resampling re-estimates TN93 composition on independently drawn literal sequences', () => {
+    const records = { A: 'AAAACCGT', B: 'AAAACCGT', C: 'GAAACCGT', D: 'GAAACCGT' };
+    const bootstrap = 200, seed = 0;
+    const result = inferAlignedPhylogeny(fasta(records), { distance: 'tn93', bootstrap, seed, bootstrapBlockSize: 3 });
+    let missingComposition = 0, saturated = 0, completed = 0;
+    for (let replicate = 0; replicate < bootstrap; replicate++) {
+      const columns = Array.from({ length: 3 }, (_, draw) => {
+        const state = (seed + Math.imul(replicate * 3 + draw + 1, 0x6d2b79f5)) >>> 0;
+        const mixed = Math.imul(state ^ state >>> 15, 1 | state);
+        const value = mixed ^ mixed + Math.imul(mixed ^ mixed >>> 7, 61 | mixed);
+        const start = Math.floor(((value ^ value >>> 14) >>> 0) / 4294967296 * 8);
+        const original = [0, 1, 2, 3, 4, 5, 6, 7];
+        return [...original.slice(start), ...original.slice(0, start)].slice(0, 3);
+      }).flat().slice(0, 8);
+      try {
+        inferAlignedPhylogeny(fasta(Object.fromEntries(Object.entries(records).map(([id, sequence]) =>
+          [id, columns.map(column => sequence[column]).join('')]))), { distance: 'tn93' });
+        completed++;
+      } catch (error) {
+        if ((error as Error).message.includes('all four pooled')) missingComposition++;
+        else if ((error as Error).message.includes('TN93 is undefined')) saturated++;
+        else throw error;
+      }
+    }
+    assert.ok(missingComposition > 0); assert.ok(completed > 0);
+    assert.deepEqual(result.bootstrap, { requested: bootstrap, completed, saturated, missingComposition, supportAvailable: false });
+    for (const split of result.splits) { assert.equal(split.support, null); assert.equal(split.bootstrapCount, null); }
+    assert.deepEqual(result.tn93Comparisons, inferAlignedPhylogeny(fasta(records), { distance: 'tn93' }).tn93Comparisons);
   });
   test('replays exact composition evidence and rejects rehashed counts or a model substitution', async () => {
     const experiment = await createAlignedPhylogenyExperiment({ ...source, fasta: jointAlignment(balanced) }, { distance: 'tn93', bootstrap: 20, seed: 0 });
