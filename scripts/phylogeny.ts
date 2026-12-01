@@ -41,7 +41,8 @@ bun scripts/phylogeny.ts export --experiment experiment.json --format FORMAT --o
   distances-tsv and splits-tsv include provenance and sampling metadata; splits is JSON.
 
 Input must already be aligned DNA: 3–64 unique taxa, equal nonzero lengths,
-up to 100000 sites and 2 MiB UTF-8. Gaps and ambiguity exclude the entire column
+up to 500000 sites and 2 MiB UTF-8 across the entire FASTA. The computation budget
+still applies. Gaps and ambiguity exclude the entire column
 from every pair. All retained columns, including invariant ones, are resampled.
 Inference defaults: observed p-distance, complete deletion, bootstrap 0, seed 1.
 --bootstrap-block-size 1 (default) preserves the IID site bootstrap. Larger values
@@ -96,6 +97,8 @@ no root support. The original alignment and settings remain in rooted.json.
 
 ancestral uses the existing terminable worker to reconstruct conditional states
 from a verified JC69, K80 or TN93 rooted experiment and its original aligned columns.
+The complete ancestral input remains limited to 100000 columns; choosing a
+shorter reconstruction window does not bypass that limit or truncate the source.
 --license records explicit alignment permission; --options is a bounded JSON
 object containing startColumn, endColumn, gapPolicy, minPosterior, and optionally
 a fully sourced substitution model/site-rate mixture. Defaults are columns

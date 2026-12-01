@@ -22,7 +22,7 @@ export const BLOCK_ALIGNED_PHYLOGENY_METHOD = { id: ALIGNED_PHYLOGENY_METHOD.id,
   implementation: 'typescript; stratified circular block bootstrap within consecutive retained source-alignment runs; complete deletion and neighbor joining' } as const;
 export const BLOCK_PANGENOME_PHYLOGENY_METHOD = { id: ALIGNED_PHYLOGENY_METHOD.id, version: '6.0.0',
   implementation: 'typescript; freshly reconstructed pangenome reference backbone; stratified circular block bootstrap within consecutive retained original alignment runs; neighbor joining' } as const;
-export const PHYLOGENY_LIMITS = { bytes: 2 * 1024 * 1024, taxa: 64, sites: 100000, bootstrap: 200, work: 100000000, excludedRegions: 256 } as const;
+export const PHYLOGENY_LIMITS = { bytes: 2 * 1024 * 1024, taxa: 64, sites: 500000, bootstrap: 200, work: 100000000, excludedRegions: 256 } as const;
 export interface AlignedTaxon { id: string; sequence: string }
 export interface PhylogenySource { name: string; fasta: string; kind: 'local' | 'demo'; reference: string }
 /** Zero-based, half-open columns in the original MSA or reconstructed parent pangenome alignment. */
@@ -343,24 +343,37 @@ function tn93PairDistance(taxa: AlignedTaxon[], patterns: string[], weights: Uin
   }
   const r = counts.A + counts.G, y = counts.C + counts.T;
   const ag = counts.A * counts.G, ct = counts.C * counts.T;
-  // Exact integer numerators detect all three log boundaries before division.
-  // With <=100000 sites, every product is below Number.MAX_SAFE_INTEGER.
-  const denominatorR = ag * r, denominatorY = ct * y, denominatorV = r * y;
-  const removedR = purineTransitions * r * r + transversions * ag;
-  const removedY = pyrimidineTransitions * y * y + transversions * ct;
-  const removedV = 2 * sites * transversions;
-  if (removedR >= denominatorR || removedY >= denominatorY || removedV >= denominatorV) {
-    throw new SaturatedDistance(`TN93 is undefined when any corrected logarithm is nonpositive (${taxa[a].id}, ${taxa[b].id}; ${purineTransitions} A/G transitions, ${pyrimidineTransitions} C/T transitions, ${transversions} transversions, ${sites} sites). No finite branch estimate is available.`);
+  const saturated = () => new SaturatedDistance(`TN93 is undefined when any corrected logarithm is nonpositive (${taxa[a].id}, ${taxa[b].id}; ${purineTransitions} A/G transitions, ${pyrimidineTransitions} C/T transitions, ${transversions} transversions, ${sites} sites). No finite branch estimate is available.`);
+  let logR: number, logY: number, logV: number;
+  if (sites <= 100000) {
+    // Preserve the exact arithmetic and rounding of every previously supported
+    // alignment and bootstrap. All these integer products are safely represented.
+    const denominatorR = ag * r, denominatorY = ct * y, denominatorV = r * y;
+    const removedR = purineTransitions * r * r + transversions * ag;
+    const removedY = pyrimidineTransitions * y * y + transversions * ct;
+    const removedV = 2 * sites * transversions;
+    if (removedR >= denominatorR || removedY >= denominatorY || removedV >= denominatorV) throw saturated();
+    const logRemaining = (removed: number, denominator: number): number => removed <= denominator / 2
+      ? Math.log1p(-removed / denominator) : Math.log((denominator - removed) / denominator);
+    logR = logRemaining(removedR, denominatorR); logY = logRemaining(removedY, denominatorY); logV = logRemaining(removedV, denominatorV);
+  } else {
+    // Counts and their pairwise products remain exact at 500,000 sites, but
+    // cubic TN93 numerators can exceed 2^53. Subtract BEFORE converting to float:
+    // a small positive remainder at saturation must not be rounded away.
+    const R = BigInt(r), Y = BigInt(y), AG = BigInt(ag), CT = BigInt(ct), Q = BigInt(transversions);
+    const denominatorR = AG * R, denominatorY = CT * Y, denominatorV = R * Y;
+    const removedR = BigInt(purineTransitions) * R * R + Q * AG;
+    const removedY = BigInt(pyrimidineTransitions) * Y * Y + Q * CT;
+    const removedV = 2n * BigInt(sites) * Q;
+    if (removedR >= denominatorR || removedY >= denominatorY || removedV >= denominatorV) throw saturated();
+    const logRemaining = (removed: bigint, denominator: bigint): number => 2n * removed <= denominator
+      ? Math.log1p(-Number(removed) / Number(denominator)) : Math.log(Number(denominator - removed) / Number(denominator));
+    logR = logRemaining(removedR, denominatorR); logY = logRemaining(removedY, denominatorY); logV = logRemaining(removedV, denominatorV);
   }
-  // log1p retains tiny changes. Near saturation the positive integer numerator
-  // avoids rounding a valid argument to zero by subtracting two nearby floats.
-  const logRemaining = (removed: number, denominator: number): number => removed <= denominator / 2
-    ? Math.log1p(-removed / denominator) : Math.log((denominator - removed) / denominator);
   const gR = r / (2 * sites), gY = y / (2 * sites);
   const kR = ag / (sites * r), kY = ct / (sites * y);
   const kV = 2 * gR * gY - kR * gY - kY * gR;
-  return -kR * logRemaining(removedR, denominatorR) - kY * logRemaining(removedY, denominatorY)
-    - kV * logRemaining(removedV, denominatorV);
+  return -kR * logR - kY * logY - kV * logV;
 }
 function distanceMatrix(taxa: AlignedTaxon[], patterns: string[], sites: number, options: PhylogenyOptions, weights: Uint32Array,
   k80Comparisons?: K80PairComparison[], tn93Comparisons?: TN93PairComparison[]): number[][] {

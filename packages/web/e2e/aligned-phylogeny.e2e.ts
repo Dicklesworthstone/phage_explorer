@@ -28,6 +28,46 @@ async function downloaded(page: Page, action: () => Promise<void>): Promise<stri
   return Buffer.concat(chunks).toString('utf8');
 }
 
+test('a complete jumbo-phage alignment can be rooted and handed to temporal diagnostics within independent ancestral limits', async ({ page }, info) => {
+  test.setTimeout(180000); const { pageErrors, finalize } = setupTestHarness(page, info);
+  const columns = 280334, background = 'ACGT'.repeat(Math.ceil(columns / 4)).slice(0, columns);
+  const changed = 'GCGT'.repeat(5000) + background.slice(20000);
+  const fasta = '\uFEFF' + [background, background, changed, changed]
+    .map((sequence, index) => `>${'ABCD'[index]} full-length synthetic sequence\r\n${sequence}\r\n`).join('');
+  await page.addInitScript(() => localStorage.setItem('phage-explorer-main-prefs', JSON.stringify({ experienceLevel: 'power' })));
+  try {
+    const panel = await open(page); await expectExplorerIdentity(page, info);
+    await panel.getByRole('button', { name: 'Load synthetic quartet', exact: true }).click();
+    await panel.getByLabel('Alignment name', { exact: true }).fill('Complete jumbo-phage capacity fixture');
+    await panel.getByLabel('Alignment source and homology provenance', { exact: true }).fill('Synthetic 280334-column quartet; not experimental evidence.');
+    await panel.getByLabel('Sequence distance', { exact: true }).selectOption('jc69');
+    await panel.getByLabel('Or choose aligned FASTA (up to 2 MiB)', { exact: true }).setInputFiles({
+      name: 'full-genomes.fa', mimeType: 'text/plain', buffer: Buffer.from(fasta),
+    });
+    await panel.getByRole('checkbox', { name: /I confirm these are homologous/ }).check();
+    await panel.getByRole('button', { name: 'Infer unrooted tree', exact: true }).click();
+    const accepted = panel.getByRole('region', { name: 'Accepted aligned phylogeny', exact: true });
+    await expect(accepted).toContainText('4 taxa; 280334/280334 columns retained');
+    await expect(accepted).toContainText('Ancestral reconstruction accepts at most 100,000 columns in its complete input alignment.');
+    expect(await downloaded(page, () => panel.getByRole('button', { name: 'Export original aligned FASTA', exact: true }).click())).toBe(fasta);
+
+    const rooting = accepted.getByRole('region', { name: 'Explicit outgroup rooting', exact: true });
+    await rooting.getByLabel('Outgroup taxa (explicit selection)', { exact: true }).selectOption(['A', 'B']);
+    await rooting.getByLabel('Root fraction from the outgroup-side endpoint', { exact: true }).fill('0.25');
+    await rooting.getByLabel('Outgroup and branch-placement evidence', { exact: true }).fill('Synthetic fixture with a prescribed AB outgroup; no biological root claim.');
+    await rooting.getByRole('checkbox', { name: 'I confirm that neither the outgroup choice nor root placement used collection dates.', exact: true }).check();
+    await rooting.getByRole('button', { name: 'Create rooted hypothesis', exact: true }).click();
+    await expect(rooting.getByRole('region', { name: 'Accepted root hypothesis', exact: true })).toBeVisible();
+    await expect(rooting.getByRole('button', { name: 'Use this rooted experiment for ancestral reconstruction', exact: true })).toBeDisabled();
+    const temporal = rooting.getByRole('button', { name: 'Use this rooted experiment for temporal diagnostics', exact: true });
+    await expect(temporal).toBeEnabled();
+    await temporal.click();
+    await expect(page.getByText('Selected alignment-backed rooted experiment: Complete jumbo-phage capacity fixture', { exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Analyze linked rooted tree', exact: true })).toBeVisible();
+    expect(pageErrors).toEqual([]);
+  } finally { await finalize(); }
+});
+
 test('block bootstrap uses the browser worker and preserves its sampling policy through terminal replay', async ({ page }, info) => {
   test.setTimeout(180000); const { pageErrors, finalize } = setupTestHarness(page, info);
   await page.addInitScript(() => localStorage.setItem('phage-explorer-main-prefs', JSON.stringify({ experienceLevel: 'power' })));

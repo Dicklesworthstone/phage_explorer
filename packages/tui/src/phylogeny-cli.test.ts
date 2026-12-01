@@ -24,6 +24,25 @@ async function run(args: string[]) {
   const code = await phylogenyMain(args, text => { stdout += text; }, text => { stderr += text; });
   return { code, stdout, stderr };
 }
+test('native launcher preserves a complete phiKZ-length alignment through inference, browser replay and export', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'phage-full-genome-launcher-'));
+  const columns = 280334, background = 'ACGT'.repeat(Math.ceil(columns / 4)).slice(0, columns);
+  const changed = 'GCGT'.repeat(5000) + background.slice(20000);
+  const original = [background, background, changed, changed]
+    .map((sequence, i) => `>${'ABCD'[i]} original description\r\n${sequence}\r\n`).join('');
+  const input = join(dir, 'complete.fa'), output = join(dir, 'complete.json'), restored = join(dir, 'restored.fa');
+  await writeFile(input, original, { flag: 'wx' });
+  const inferred = launch(['phylogeny', 'infer', '--alignment', input, '--source', 'Synthetic long-genome capacity fixture',
+    '--output', output, '--demo', '--distance', 'tn93', '--bootstrap', '20', '--bootstrap-block-size', '512', '--seed', '0'], dir);
+  assert.equal(inferred.status, 0, inferred.stderr);
+  const summary = JSON.parse(inferred.stdout); assert.equal(summary.alignmentSites, columns); assert.equal(summary.usedSites, columns);
+  const accepted = await executeAlignedPhylogenyRequest({ kind: 'replay', content: await readFile(output, 'utf8') });
+  assert.equal(accepted.record.resultId, summary.resultId); assert.equal(accepted.source.fasta, original);
+  assert.equal(accepted.result.tn93Comparisons![1].comparedSites, columns);
+  const exported = launch(['phylogeny', 'export', '--experiment', output, '--format', 'alignment-fasta', '--output', restored], dir);
+  assert.equal(exported.status, 0, exported.stderr); assert.equal(await readFile(restored, 'utf8'), original);
+});
+
 test('native block bootstrap exchanges exact versioned records with the browser worker and rooted replay', async () => {
   const f = await fixture();
   assert.deepEqual(parsePhylogenyCommand([...f.args, '--bootstrap-block-size', '1']), parsePhylogenyCommand(f.args));

@@ -3,6 +3,7 @@ import React, { useEffect, useId, useMemo, useState, useSyncExternalStore } from
 import { serializeAnalysisRecord } from '../../../../core/src/analysis-result';
 import { PHYLOGENY_LIMITS, parsePhylogenyExcludedRegions, resolvePhylogenyOptions, type AlignedPhylogenyResult, type PhylogenyOptions, type PhylogenySource } from '../../../../core/src/analysis/aligned-phylogeny';
 import { resolveOutgroupRooting, type RootedPhylogenyResult } from '../../../../core/src/analysis/phylogeny-rooting';
+import { ANCESTRAL_LIMITS } from '../../../../core/src/analysis/ancestral-reconstruction';
 import { AlignedPhylogenySession, readAlignedPhylogenyFile } from '../../workers/AlignedPhylogenySession';
 import { downloadString } from '../../utils/export';
 import { preparePhylogenyDownload, type PhylogenyDownloadFormat } from '../../utils/phylogeny-download';
@@ -215,7 +216,8 @@ export function AlignedPhylogenyPanel({ onTemporalRoot, onAncestralRoot }: {
           independently placed insertions are excluded because their mutual homology is unknown. Complete deletion then removes missing or ambiguous backbone columns.
           Local or synthetic provenance is inherited from the parent. The complete original parent is kept in every inference and linked rooted record.</p>
       </>}
-      <p>3–64 unique FASTA IDs, equal nonzero sequence lengths, up to 100,000 columns. Every column with a gap, missing value or ambiguous base in any taxon is removed from every pair. A work budget may require fewer taxa, sites or bootstrap replicates.</p>
+      <p>3–64 unique FASTA IDs, equal nonzero sequence lengths, up to 500,000 columns and 2 MiB across the entire aligned FASTA. Pangenome parents retain their own 250,000-column limit.
+        Every column with a gap, missing value or ambiguous base in any taxon is removed from every pair. A work budget may require fewer taxa, sites or bootstrap replicates.</p>
       <label style={{ display: 'flex', alignItems: 'center', minHeight: 44, gap: '.5rem' }}><input type="checkbox" checked={confirmed} onChange={e => { invalidate(); setConfirmed(e.target.checked); }} />{inputMode === 'pangenome'
         ? 'I accept the reference-backbone column policy and have supplied the biological basis for treating the retained columns as homologous.'
         : 'I confirm these are homologous, already aligned DNA columns, not unaligned genomes.'}</label>
@@ -351,11 +353,13 @@ bun run phylogeny export --experiment aligned-phylogeny-experiment.json --format
             It requires JC69, K80 or TN93 branches; p-distance is not silently reinterpreted as substitutions/site.</p>
         </div>}
         {onAncestralRoot && <div>
-          <button type="button" style={control} disabled={!acceptedRoot || rootChanged || busy || accepted.options.distance === 'p-distance'}
+          <button type="button" style={control} disabled={!acceptedRoot || rootChanged || busy || accepted.options.distance === 'p-distance' || result.alignmentSites > ANCESTRAL_LIMITS.columns}
             onClick={() => handoffRoot(onAncestralRoot)}>Use this rooted experiment for ancestral reconstruction</button>
           <p>Carry the exact original alignment and root into conditional reconstruction. Supply the alignment license or permission,
             then choose the reconstruction model. Tree exclusions and source-column mappings stay in the lineage; the ancestral window and gap policy remain separate.
             JC69, K80 or TN93 branch lengths are required; no dates or fitted clock branches are used.</p>
+          {result.alignmentSites > ANCESTRAL_LIMITS.columns && <p role="status">Ancestral reconstruction accepts at most {ANCESTRAL_LIMITS.columns.toLocaleString('en-US')} columns in its complete input alignment.
+            This {result.alignmentSites.toLocaleString('en-US')}-column phylogeny can still be rooted, exported or used for dated-tree diagnostics. A shorter reconstruction window does not reduce the ancestral input limit.</p>}
         </div>}
         {acceptedRoot && !rootChanged && <section aria-label="Accepted root hypothesis" data-root-result-id={acceptedRoot.record.resultId}>
           <p><strong>USER-CONDITIONED ROOT — NOT INDEPENDENTLY INFERRED</strong>{accepted.source.kind === 'demo' ? ' · SYNTHETIC INPUT' : ''}</p>

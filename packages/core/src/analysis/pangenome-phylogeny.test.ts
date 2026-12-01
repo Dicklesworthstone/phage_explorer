@@ -32,6 +32,25 @@ async function rehash(record: AnalysisRecord): Promise<string> {
 }
 
 describe('pangenome reference-backbone phylogeny', () => {
+  test('infers and replays a T4-length backbone without discarding columns beyond 100000', async () => {
+    const columns = 168903, background = 'ACGT'.repeat(Math.ceil(columns / 4)).slice(0, columns);
+    const changed = 'GTAC'.repeat(250) + background.slice(1000);
+    const rows = [background, background, changed, changed].map((row, i) =>
+      row.slice(0, 120000) + ['--', 'TT', 'GG', 'TT'][i] + row.slice(120000));
+    const original = await parent(rows);
+    const options = { bootstrap: 20, seed: 0, bootstrapBlockSize: 1000 };
+    const experiment = await createPangenomePhylogenyExperiment(original.source, options);
+    const direct = await createAlignedPhylogenyExperiment({ name: 'Full original-column control', kind: 'demo', reference: provenance,
+      fasta: rows.map((sequence, i) => `>${ids[i]}\n${sequence}\n`).join('') }, options);
+    assert.equal(experiment.result.usedSites, columns); assert.equal(experiment.result.variableSites, 1000);
+    assert.equal(experiment.result.distances[0][2], 1000 / columns);
+    assert.deepEqual(experiment.result.distances, direct.result.distances); assert.deepEqual(experiment.result.splits, direct.result.splits);
+    assert.deepEqual(experiment.pangenome!.excludedReferenceGapColumns, [120000, 120001]);
+    assert.deepEqual(experiment.result.blockResampling!.runs,
+      [{ start: 0, end: 120000, blockSize: 1000 }, { start: 120002, end: columns + 2, blockSize: 1000 }]);
+    assert.equal(exportPhylogeny(experiment, 'pangenome-experiment'), original.content);
+    assert.deepEqual(await replayAlignedPhylogenyExperiment(serializeAnalysisRecord(experiment.record)), experiment);
+  });
   test('TN93 pools only the projected, explicitly retained backbone and replays its parent evidence', async () => {
     const sequences = ids.map((_, i) => i < 2 ? 'ACGT'.repeat(20) : 'GCGT'.repeat(4) + 'ACGT'.repeat(16));
     const rows = sequences.map((sequence, i) => sequence.slice(0, 20) + ['--', 'TT', 'GG', 'CC'][i] + sequence.slice(20));
@@ -143,10 +162,10 @@ describe('pangenome reference-backbone phylogeny', () => {
     await assert.rejects(replayRootedPhylogenyExperiment(await rehash(altered)), /original phylogeny options/);
   });
 
-  test('rejects too few taxa, empty complete-site sets, oversized backbones and aborted reconstruction', async () => {
+  test('rejects too few taxa, empty complete-site sets, oversized parent alignments and aborted reconstruction', async () => {
     await assert.rejects(createPangenomePhylogenyExperiment((await parent(inserted.slice(0, 2))).source), /taxa/);
     await assert.rejects(createPangenomePhylogenyExperiment((await parent(['NN', 'AA', 'TT'])).source), /No complete/);
-    await assert.rejects(createPangenomePhylogenyExperiment((await parent(['A'.repeat(100001), 'A'.repeat(100001), 'A'.repeat(100001)])).source), /100000/);
+    await assert.rejects(parent(['A'.repeat(250001), 'A'.repeat(250001), 'A'.repeat(250001)]), /250,000/);
     const original = await parent(), before = new AbortController(); before.abort();
     await assert.rejects(createPangenomePhylogenyExperiment(original.source, {}, before.signal), { name: 'AbortError' });
     const during = new AbortController(); const pending = createPangenomePhylogenyExperiment(original.source, {}, during.signal); during.abort();

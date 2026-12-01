@@ -47,8 +47,8 @@ bun run phylogeny export --experiment experiment.json --format FORMAT --output N
 
 infer input is an ALREADY ALIGNED homologous DNA FASTA, not raw genomes or proteins.
 --alignment provided is a declaration, not an automatic alignment or homology test.
-3-64 unique taxa, at most 100000 columns and 2 MiB; the shared computation budget
-also applies. Complete deletion removes a column when any taxon has a gap,
+3-64 unique taxa, at most 500000 columns and 2 MiB across the entire FASTA;
+the shared computation budget also applies. Complete deletion removes a column when any taxon has a gap,
 ambiguous base or missing value. No usable columns and saturated JC69/K80/TN93 fail.
 K80 distinguishes transitions from transversions under equal equilibrium base frequencies.
 TN93 estimates pairwise pooled A/C/G/T frequencies and separate A/G and C/T
@@ -75,8 +75,8 @@ including its original sequences, normalization and alignment parameters. The
 explicit reference-backbone-complete policy first excludes every reference-gap
 column: independent insertions are not assumed mutually homologous. Complete
 deletion then applies to the remaining backbone. Coverage and original-column
-mapping are recorded. The parent remains subject to its own limits; the backbone
-is limited to 100000 columns and the phylogeny work budget. --reference supplies
+mapping are recorded. The parent remains subject to its own 250000-column limit;
+the backbone also obeys the 2 MiB FASTA and phylogeny work budgets. --reference supplies
 the biological basis for the homology assumption; replay does not establish it.
 Local/demo provenance is inherited from the parent. Original parent JSON bytes
 are retained in the new experiment and every linked rooted record. Bootstrap
@@ -104,6 +104,8 @@ Decision files are limited to 64 KiB and decoded as strict UTF-8.
 
 ancestral reconstructs conditional nucleotide states from a VERIFIED JC69, K80 or TN93
 rooted experiment. --license explicitly records the alignment license/permission.
+Its complete input alignment is still limited to 100000 columns, independently
+of the selected reconstruction window; longer phylogenies are not truncated.
 The original alignment, including columns excluded from distance inference, and
 the fixed rooted substitutions/site tree are retained. This does not refit the
 tree or infer a new root. Settings are a JSON object (at most 64 KiB) with

@@ -6,6 +6,7 @@ import { rootAlignedPhylogenyExperiment, replayRootedPhylogenyExperiment, resolv
   prepareRootedAncestralDataset, createRootedAncestralExperiment, replayRootedAncestralExperiment,
   ROOTED_ANCESTRAL_METHOD, type OutgroupRooting } from './phylogeny-rooting';
 import { parseAncestralFasta, type AncestralDataset, type AncestralOptions, type AncestralResult } from './ancestral-reconstruction';
+import { prepareRootedTemporalDataset } from './phylogeny-temporal';
 
 const fasta = '>A\nAAAAAAAA\n>B\nAAAAAAAA\n>C\nCCCCAAAA\n>D\nCCCCAAAA';
 const decision = (): OutgroupRooting => ({ outgroup: ['A', 'B'], fractionFromOutgroup: 0.25,
@@ -109,6 +110,21 @@ async function ancestralParent(distance: 'p-distance' | 'jc69' | 'k80' | 'tn93' 
 const close = (actual: number, expected: number) => assert.ok(Math.abs(actual - expected) < 1e-12, `${actual} != ${expected}`);
 
 describe('verified rooted alignment to conditional ancestors', () => {
+  test('keeps the ancestral complete-input limit while a longer tree remains usable for temporal diagnostics', async () => {
+    const columns = 168903, background = 'ACGT'.repeat(Math.ceil(columns / 4)).slice(0, columns);
+    const changed = 'GTAC'.repeat(250) + background.slice(1000);
+    const alignment = [background, background, changed, changed].map((sequence, i) => `>${'ABCD'[i]}\n${sequence}\n`).join('');
+    const { rooted, content } = await ancestralParent('jc69', alignment);
+    assert.equal(rooted.unrooted.result.alignmentSites, columns);
+    assert.equal(rooted.unrooted.source.fasta, alignment);
+    await assert.rejects(prepareRootedAncestralDataset(content, permission), /column\/cell budget/);
+    await assert.rejects(createRootedAncestralExperiment(content, permission, { startColumn: 1, endColumn: 4 }), /column\/cell budget/);
+    const temporal = await prepareRootedTemporalDataset(content, { name: 'Synthetic longer-tree date table', kind: 'demo',
+      description: 'Independent fixture dates, not observed biological samples.', reference: null, license: permission, dateIndependent: true,
+      sampleTable: 'sampleId,collectionDate,dateSource\nA,2000.0,synthetic\nB,2001.0,synthetic\nC,2002.0,synthetic\nD,2003.0,synthetic\n' });
+    assert.equal(temporal.dataset.tree.newick, rooted.result.newick); assert.equal(temporal.rootedSource.content, content);
+    assert.equal(serializeAnalysisRecord(rooted.record), content);
+  });
   test('replays a TN93 parent through rooting and ancestry without inventing an ancestral fitted model', async () => {
     const alignment = ['A', 'B', 'C', 'D'].map((id, i) => `>${id}\n${i < 2 ? 'ACGT'.repeat(20) : 'GCGT'.repeat(4) + 'ACGT'.repeat(16)}\n`).join('');
     const { rooted, content } = await ancestralParent('tn93', alignment);

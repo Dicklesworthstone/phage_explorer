@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { access, mkdtemp, open, readFile, stat, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { createAlignedPhylogenyExperiment, resolvePhylogenyOptions } from '../../core/src/analysis/aligned-phylogeny';
+import { createAlignedPhylogenyExperiment, resolvePhylogenyOptions, PHYLOGENY_LIMITS } from '../../core/src/analysis/aligned-phylogeny';
 import { createAnalysisRecord, serializeAnalysisRecord, type AnalysisJson } from '../../core/src/analysis-result';
 import { executePhylogenyTask, parsePhylogenyCommand, performPhylogenyTask, runPhylogenyCommand, type PhylogenyTask } from './headless-phylogeny';
 
@@ -72,6 +72,20 @@ test('every export rejects a forged result even after its checksums are regenera
 test('a real worker computes the same result and terminates on success or failure', async () => {
   assert.deepEqual(await executePhylogenyTask(task(), 10000), await performPhylogenyTask(task()));
   await assert.rejects(executePhylogenyTask({ type: 'inspect', content: '>A\nATG\n' }, 10000), /at least three/);
+});
+
+test('a real worker retains a finite TN93 distance next to the large-genome saturation boundary', async () => {
+  // Same independently counted 500,000-site table as the numerical oracle:
+  // the purine logarithm's exact positive numerator is 63, not floating-point 64.
+  const first = 'A'.repeat(112560) + 'C'.repeat(25273) + 'G'.repeat(220214) + 'T'.repeat(141953);
+  const second = 'C'.repeat(74263) + 'G'.repeat(38297) + 'C'.repeat(25273 + 159096) + 'G'.repeat(61118) + 'T'.repeat(141953);
+  const content = [first, first, second, second].map((sequence, i) => `>${'ABCD'[i]}\n${sequence}\n`).join('');
+  const result = await executePhylogenyTask({ type: 'infer', content, source, options: resolvePhylogenyOptions({ distance: 'tn93' }) }, 10000);
+  const record = JSON.parse(result.output!);
+  assert.equal(result.summary.usedSites, 500000);
+  assert.ok(Math.abs(record.fields.phylogeny.value.distances[0][2] - 6.492322731409131) < 2e-14);
+  const replay = await executePhylogenyTask({ type: 'verify', content: result.output! }, 10000);
+  assert.equal(replay.output, result.output);
 });
 
 test('worker cancellation and deadlines reject without returning a partial result', async () => {
@@ -192,7 +206,7 @@ test('block bootstrap parsing is explicit, bounded and canonical at one site', (
   const block = parsePhylogenyCommand([...inferArgs, '--bootstrap', '20', '--bootstrap-block-size', '3']);
   assert.ok(block.type === 'infer');
   assert.equal(block.options.bootstrapBlockSize, 3);
-  for (const value of ['0', '-1', '1.5', '1e2', '100001', 'NaN', '2\n']) {
+  for (const value of ['0', '-1', '1.5', '1e2', String(PHYLOGENY_LIMITS.sites + 1), 'NaN', '2\n']) {
     assert.throws(() => parsePhylogenyCommand([...inferArgs, '--bootstrap', '20', '--bootstrap-block-size', value]));
   }
   assert.throws(() => parsePhylogenyCommand([...inferArgs, '--bootstrap-block-size', '2']), /bootstrap/i);

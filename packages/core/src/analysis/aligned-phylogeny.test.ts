@@ -49,7 +49,7 @@ describe('aligned DNA import and independent counts', () => {
   test('bounds UTF-8 input, taxon count, sites and total bootstrap work', () => {
     assert.throws(() => parseAlignedDNA('x'.repeat(PHYLOGENY_LIMITS.bytes + 1)), /limit/);
     assert.throws(() => parseAlignedDNA(Array.from({ length: 65 }, (_, i) => `>t${i}\nA`).join('\n')), /taxa/);
-    assert.throws(() => parseAlignedDNA(`>A\n${'A'.repeat(100001)}`), /sites/);
+    assert.throws(() => parseAlignedDNA(`>A\n${'A'.repeat(PHYLOGENY_LIMITS.sites + 1)}`), /sites/);
     // Each column has a distinct binary taxon pattern, so exact compression
     // cannot remove any pairwise work. Constant columns are no longer costly.
     const costly = fasta(Object.fromEntries(Array.from({ length: 32 }, (_, i) => [`t${i}`,
@@ -179,7 +179,7 @@ describe('explicit source-column block bootstrap', () => {
     assert.notDeepEqual(block.splits.map(split => split.bootstrapCount), iid.splits.map(split => split.bootstrapCount));
   });
   test('rejects invalid block sizes, disabled bootstrap and wholly fixed-run designs', () => {
-    for (const value of [0, -1, 1.5, NaN, Infinity, 100001, '2', null]) {
+    for (const value of [0, -1, 1.5, NaN, Infinity, PHYLOGENY_LIMITS.sites + 1, '2', null]) {
       assert.throws(() => resolvePhylogenyOptions({ bootstrap: 20, bootstrapBlockSize: value as number }), /block size/);
     }
     assert.throws(() => resolvePhylogenyOptions({ bootstrapBlockSize: 2 }), /20–200/);
@@ -282,6 +282,71 @@ describe('exact pattern compression and whole-genome bootstrap capacity', () => 
       const members = Array.from({ length: 6 }, (_, i) => `t${(group * 6 + i).toString().padStart(2, '0')}`);
       const split = result.splits.find(item => JSON.stringify(item.side) === JSON.stringify(members));
       assert.ok(split); assert.equal(split.bootstrapCount, 100);
+    }
+  });
+});
+
+describe('long full-genome alignments', () => {
+  test('infers and replays a complete phiKZ-length quartet with source-coordinate block support', async () => {
+    // Synthetic sequences at the catalog phiKZ genome's length, not phage data.
+    const columns = 280334, background = 'ACGT'.repeat(Math.ceil(columns / 4)).slice(0, columns);
+    const changed = 'GCGT'.repeat(5000) + background.slice(20000);
+    const input = { ...source, fasta: fasta({ A: background, B: background, C: changed, D: changed }) };
+    const experiment = await createAlignedPhylogenyExperiment(input, { bootstrap: 20, seed: 17, bootstrapBlockSize: 512 });
+    const { result } = experiment;
+    assert.equal(result.alignmentSites, columns); assert.equal(result.usedSites, columns); assert.equal(result.variableSites, 5000);
+    assert.equal(result.distances[0][1], 0); assert.equal(result.distances[0][2], 5000 / columns);
+    assert.equal(result.distances[2][3], 0); assert.deepEqual(result.splits[0].side, ['A', 'B']);
+    assert.deepEqual(result.blockResampling!.runs, [{ start: 0, end: columns, blockSize: 512 }]);
+    assert.equal(result.bootstrap.completed, 20); assert.equal(result.bootstrap.saturated, 0);
+    assert.equal(result.splits[0].bootstrapCount, 20);
+    assert.equal(experiment.source.fasta, input.fasta);
+    assert.deepEqual(await replayAlignedPhylogenyExperiment(serializeAnalysisRecord(experiment.record)), experiment);
+  });
+  test('accepts 500000 columns and late exclusions while preserving aggregate byte and work limits', () => {
+    const columns = 500000, background = 'A'.repeat(columns), changed = background.slice(0, -1) + 'C';
+    const input = fasta({ A: background, B: background, C: changed, D: changed });
+    assert.equal(parseAlignedDNA(input)[0].sequence.length, columns);
+    const result = inferAlignedPhylogeny(input);
+    assert.equal(result.usedSites, columns); assert.equal(result.variableSites, 1);
+    assert.equal(result.distances[0][2], 1 / columns);
+    const masked = inferAlignedPhylogeny(input, { excludedRegions: [{ start: columns - 1, end: columns }] });
+    assert.equal(masked.usedSites, columns - 1); assert.equal(masked.variableSites, 0);
+    assert.deepEqual(masked.excludedColumns, [columns - 1]); assert.equal(masked.columnSelection!.retainedColumns.at(-1), columns - 2);
+    assert.equal(PHYLOGENY_LIMITS.bytes, 2 * 1024 * 1024); assert.equal(PHYLOGENY_LIMITS.work, 100000000);
+    assert.throws(() => parseAlignedDNA(fasta({ A: background, B: background, C: background, D: background, E: background })), /UTF-8 limit/);
+    assert.throws(() => inferAlignedPhylogeny(input, { bootstrap: 200 }), /computation budget/);
+  });
+  describe('preserves the previously accepted 100000-column records', () => {
+    // Captured from published eea939e before the capacity/numerical change.
+    const background = 'ACGT'.repeat(25000), changed = 'GCGT'.repeat(5000) + background.slice(20000);
+    const input: PhylogenySource = { name: 'Legacy complete-alignment control', kind: 'demo',
+      reference: 'Synthetic 100000-column quartet; capacity extension compatibility fixture.',
+      fasta: [background, background, changed, changed].map((sequence, i) => `>${'ABCD'[i]}\n${sequence}\n`).join('') };
+    const fixtures = [
+      ['p-distance', false, false, 'c7faf056cc4a5b30be84a2aae1042ad2d9c9553f0ad125f5a0b48552dd7ca760', '4b1ace558a993d18135584c82cd45186446e89a0070f00a01136c313f440baff'],
+      ['p-distance', false, true, '6bc1b434f38cdce125bbdd9505cc4f4867b8b916afccd29878ef557de703478e', 'f015126ba44b6712f8ab9d380e7a4adb765978e4e2fe61ba3ee479282fdc4249'],
+      ['p-distance', true, false, '183fc3f4d85ce17b3449bbf2d9e00f0215f7faaf67f75d976c1462d30bc08926', 'a69e23f70b80d54f942d312da0f7de3454b78b2b2797c4da379f44660d7a817d'],
+      ['p-distance', true, true, '0733d82413afbb71babe622d23d3b9c5a6808f81e658dad0df9df7b368bb329e', '7a19058f02742d398ff59dc9521adc00f82e861f0e0fe8fa94e55ef9bae0f530'],
+      ['jc69', false, false, 'd061b3bb7340db73c12c6fdb024ec2487018c4e04325cd04d3a66ebcef803090', '9c9ca032434069e3513af55d1f6db6a610065b833c91d02a0ef829ba5b30252b'],
+      ['jc69', false, true, '8cafb8193870f2232103b7f1d04115f53fbd4570f39e9cb4ee0adc8334e97435', '04a737851af5bab52c3fba733c7a624594a60a20bea9bb995227d3cdfdb449ac'],
+      ['jc69', true, false, '0a72801b2dbacef8866dcdc44e7c3e7757fa232c23db69e4121051d3b66e6ea9', '13a0edad4ad30d37bfdc76a5f36de5881f10af559b572746ab4730b36292cf01'],
+      ['jc69', true, true, 'e582e89618077256118735c199ca1f30fc182737f67752bb56324fed59b804f7', '74cc0eda96d973ea8c876d14a71316e58ce152c1b5d1e6850a845bc2f63c8547'],
+      ['k80', false, false, '9168a82f869bb6a8db4afad5cfedaf8e824a4429224de6a6be2972eb5535c51e', 'b82a01d516241b409296918e33e0a18ad35478270c434ece9e01fd7aff2ad861'],
+      ['k80', false, true, 'f46973b9f0ab7d7381e6cc7e477f324298da0da59d07fe2e5b9af5488e17e0cc', 'adb24d80562ef86c039cbdff0ce19863b9fe11f6f228bab1cb5a6c1cb4f5a8f6'],
+      ['k80', true, false, 'ced2179b1ce9dc9345fdf45cf691f8079bb86eed627f6fc53a7ce8d5aef2788d', 'c76a9706d9f3b93c9662adcae5204d288c0eadbfd06e20322a2776acad2d9ddd'],
+      ['k80', true, true, '4f419b207597bafa403687e5999c1eecbe685e5aebd0ffb8fe8a81f538d3e908', 'f2593fd6503e2c46bb4f16556930577c9ac1f0ca2cac5aa00fed4310c736e5a7'],
+      ['tn93', false, false, '4315106a059c3a8d25f39bf852cfb656ff0c627d4d54f5a44dc0bc88f84680f2', '074969b97952f2a8158b807784e338b9ef02b5adb9416ca5a98b85b56f6f3602'],
+      ['tn93', false, true, '4c9f38ffeb3d2c78be5a7e8e2b35d96d38876c2b9f23c8c8158f2642066f2086', '795e566bc2dcd7ad9dcb794115ad489581f1e2fc15caf84746d0cfc569b94a66'],
+      ['tn93', true, false, 'facdc9570e3d847d7a2cbff2441d1f88f20f991e592945e851dc5c4a300be63d', '0db2aab7fdc3abe67ede4c903d995c239a8a23703d97ac1515d380913019fe01'],
+      ['tn93', true, true, '9a94696661e44ee47fb0a066642de231c27e9d6bfd859db1ffa4452ee50162e1', 'e1e02ef9fa80461d7cd4d2ea3b76e70c9c0304e8f68784870211106040be1a7e'],
+    ] as const;
+    for (const [distance, masked, blocked, cacheKey, resultId] of fixtures) {
+      test(`${distance}, ${masked ? 'masked' : 'unmasked'}, ${blocked ? 'blocks' : 'individual sites'}`, async () => {
+        const experiment = await createAlignedPhylogenyExperiment(input, { distance, bootstrap: 20, seed: 17,
+          ...(masked ? { excludedRegions: [{ start: 4, end: 12 }] } : {}), ...(blocked ? { bootstrapBlockSize: 4 } : {}) });
+        assert.equal(experiment.record.cacheKey, cacheKey); assert.equal(experiment.record.resultId, resultId);
+      });
     }
   });
 });
@@ -551,6 +616,58 @@ describe('Tamura–Nei unequal-composition aligned distances', () => {
     for (const joint of boundaries) assert.throws(() => inferAlignedPhylogeny(jointAlignment(joint), { distance: 'tn93' }), /TN93 is undefined/);
     const nearBoundary = [[12501, 0, 12499, 0], [0, 25000, 0, 0], [12499, 0, 12501, 0], [0, 0, 0, 25000]];
     assert.ok(Number.isFinite(inferAlignedPhylogeny(jointAlignment(nearBoundary), { distance: 'tn93' }).distances[0][2]));
+  });
+  test('uses exact large-integer saturation remainders for both transition classes', () => {
+    // Independent 500,000-site joint tables. Their A/G remaining numerators
+    // are +63, 0 and -28, while all denominators exceed 2^53. Subtracting the
+    // first pair as doubles gives 64, measurably changing a finite distance.
+    const fixtures = [
+      { joint: [[0, 74263, 38297, 0], [0, 25273, 0, 0], [0, 159096, 61118, 0], [0, 0, 0, 141953]], remaining: 63n },
+      { joint: [[62500, 0, 62500, 0], [0, 125000, 0, 0], [62500, 0, 62500, 0], [0, 0, 0, 125000]], remaining: 0n },
+      { joint: [[0, 80699, 52183, 0], [0, 61376, 0, 0], [0, 91357, 66982, 0], [0, 0, 0, 147403]], remaining: -28n },
+    ];
+    for (const fixture of fixtures) {
+      const counts = [0n, 0n, 0n, 0n];
+      let transitions = 0n, transversions = 0n, sites = 0n;
+      for (let a = 0; a < 4; a++) for (let b = 0; b < 4; b++) {
+        const count = BigInt(fixture.joint[a][b]); sites += count; counts[a] += count; counts[b] += count;
+        if (a !== b && a % 2 === 0 && b % 2 === 0) transitions += count;
+        if (a % 2 !== b % 2) transversions += count;
+      }
+      const purines = counts[0] + counts[2], product = counts[0] * counts[2];
+      const denominator = product * purines;
+      const remaining = product * (purines - transversions) - transitions * purines ** 2n;
+      assert.equal(sites, 500000n); assert.equal(remaining, fixture.remaining);
+      assert.ok(denominator > BigInt(Number.MAX_SAFE_INTEGER));
+      if (remaining === 63n) assert.equal(Number(denominator) - Number(denominator - remaining), 64);
+      // Exchanging purines with pyrimidines moves the same exact boundary to
+      // C/T without changing the analytical distance or other log signs.
+      for (const order of [[0, 1, 2, 3], [1, 0, 3, 2]]) {
+        const input = jointAlignment(order.map(a => order.map(b => fixture.joint[a][b])));
+        if (remaining <= 0n) assert.throws(() => inferAlignedPhylogeny(input, { distance: 'tn93' }), /TN93 is undefined/);
+        else {
+          const result = inferAlignedPhylogeny(input, { distance: 'tn93' });
+          // Independently evaluated from the rational joint table using Python
+          // decimal at 80-digit precision, including ln of the exact remainders.
+          near(result.distances[0][2], 6.49232273140913132945410467899687814367, 2e-14);
+          assert.equal(result.usedSites, 500000);
+        }
+      }
+    }
+  });
+  test('retains the transversion boundary at 500000 sites without clipping', () => {
+    for (const offset of [-1, 0, 1]) {
+      const joint = [[62500 - offset, 62500 + offset, 0, 0], [62500 + offset, 62500 - offset, 0, 0],
+        [0, 0, 62500, 62500], [0, 0, 62500, 62500]];
+      const input = jointAlignment(joint), q = 250000 + 2 * offset;
+      if (offset >= 0) assert.throws(() => inferAlignedPhylogeny(input, { distance: 'tn93' }), /TN93 is undefined/);
+      else {
+        // Equal base composition, no transitions: the two transition terms
+        // each contribute -1/4 ln(1-Q), the third contributes -1/4 ln(1-2Q).
+        const expected = -0.5 * Math.log((500000 - q) / 500000) - 0.25 * Math.log((500000 - 2 * q) / 500000);
+        near(inferAlignedPhylogeny(input, { distance: 'tn93' }).distances[0][2], expected);
+      }
+    }
   });
   test('refuses incomplete composition for nonidentity but returns zero for identical degenerate sequences', () => {
     for (const [first, second] of [['AAAA', 'GAAA'], ['ACAC', 'CCAC'], ['ACGT', 'ACGA']]) {
