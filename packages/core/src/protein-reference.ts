@@ -2,6 +2,7 @@
 import type { GeneInfo, PhageFull } from './types';
 import { analysisJson } from './analysis-result';
 import { reconstructCdsReference } from './analysis/cds-consequences';
+import { PROTEIN_HEAVY_RADII, PROTEIN_SURFACE_LIMITS, standardProteinHeavyAtomNames, type ProteinHeavyElement } from './analysis/protein-surface';
 
 export interface ProteinReferenceSource {
   id: string;
@@ -246,13 +247,24 @@ export interface ProteinCoordinateInput {
 }
 export const PROTEIN_COORDINATE_LIMITS = { bytes: 4 * 1024 * 1024, proteinBytes: 128 * 1024,
   residues: 20_000, observedResidues: 4096, columns: 128, partners: 8 } as const;
+export interface ProteinHeavyAtom {
+  labelSeqId: number; authSeqId: number; insertionCode: string; aminoAcid: string;
+  atomName: string; element: ProteinHeavyElement; occupancy: number; x: number; y: number; z: number;
+}
+export interface ProteinHeavyAtomSelection {
+  hydrogensOmitted: number; zeroOccupancyAtoms: number; omittedAlternateAtoms: number;
+}
 export interface ParsedProteinCoordinates {
   input: ProteinCoordinateInput;
   chain: Pick<ReferenceChain, 'proteinId' | 'labelAsymId' | 'authAsymId' | 'start' | 'coordinates'>;
   selection: { dataBlock: string; model: number; alternateLocation: string | null;
     minimumLabelSeqId: number; maximumLabelSeqId: number; omittedAlternateAtoms: number; zeroOccupancyAtoms: number };
+  /** Present only for an explicitly requested observed-heavy-atom calculation. */
+  heavyAtoms?: ProteinHeavyAtom[];
+  heavyAtomSelection?: ProteinHeavyAtomSelection;
   partners?: Array<{ protein: ProteinCoordinatePartner['protein'];
-    chain: ParsedProteinCoordinates['chain']; selection: ParsedProteinCoordinates['selection'] }>;
+    chain: ParsedProteinCoordinates['chain']; selection: ParsedProteinCoordinates['selection'];
+    heavyAtoms?: ProteinHeavyAtom[]; heavyAtomSelection?: ProteinHeavyAtomSelection }>;
 }
 
 export function validateProteinCoordinateInput(value: unknown): ProteinCoordinateInput {
@@ -402,17 +414,54 @@ const cifNumber = (value: string, label: string): number => {
   return Number(value);
 };
 
+/** Validate one canonical polymer heavy atom without computing a surface. The
+ * same identity checks let simple coordinate inspection recognize a selected
+ * sidechain conformer even when its C-alpha is shared by all conformers.
+ */
+function coordinateHeavyAtom(field: (name: string) => string, input: ProteinCoordinateInput, occupancy: number): ProteinHeavyAtom & { authAsymId: string } {
+  const { structure, protein } = input;
+  const element = field('type_symbol'), atomName = field('label_atom_id'), aminoAcid = COORDINATE_AA3[field('label_comp_id')];
+  if (field('group_pdb') !== 'ATOM' || !aminoAcid || !Object.hasOwn(PROTEIN_HEAVY_RADII, element)
+    || atomName !== 'OXT' && !standardProteinHeavyAtomNames(aminoAcid).includes(atomName)
+    || atomName[0] !== element) throw new Error('Surface atoms must be canonical ATOM amino-acid heavy atoms with consistent C/N/O/S elements and standard atom names.');
+  const labelSeqId = cifNumber(field('label_seq_id'), 'heavy-atom label sequence ID');
+  const authSeqId = cifNumber(field('auth_seq_id'), 'heavy-atom author sequence ID');
+  const position = structure.proteinStart + labelSeqId - 1;
+  if (!Number.isSafeInteger(labelSeqId) || labelSeqId < 1 || !Number.isSafeInteger(authSeqId)
+    || position > protein.sequence.length || protein.sequence[position - 1] !== aminoAcid) {
+    throw new Error('The heavy-atom polymer mapping does not match the supplied protein at label position ' + labelSeqId + '.');
+  }
+  const authAsymId = alignmentText(field('auth_asym_id'), 'Heavy-atom author chain ID', false, 128);
+  if (['.', '?'].includes(authAsymId)) throw new Error('An explicit heavy-atom author chain ID is required.');
+  const insertionCode = ['.', '?'].includes(field('pdbx_pdb_ins_code')) ? '' : alignmentText(field('pdbx_pdb_ins_code'), 'Insertion code', false, 4);
+  const point = { x: cifNumber(field('cartn_x'), 'heavy-atom x coordinate'),
+    y: cifNumber(field('cartn_y'), 'heavy-atom y coordinate'), z: cifNumber(field('cartn_z'), 'heavy-atom z coordinate') };
+  if (Object.values(point).some(coordinate => Math.abs(coordinate) > PROTEIN_SURFACE_LIMITS.coordinateMagnitude)) {
+    throw new Error('Surface coordinates must lie within ±1,000,000 Angstroms for stable bounded geometry.');
+  }
+  return { labelSeqId, authSeqId, insertionCode, aminoAcid, atomName, element: element as ProteinHeavyElement, occupancy, ...point, authAsymId };
+}
+
 /** Only the explicit model and label chain enter geometry. Polymer indices include
  * missing coordinates; author numbers never determine sequence placement.
  * https://mmcif.wwpdb.org/docs/user-guide/resources/coordinate_section.html
  */
-export function parseProteinCoordinates(value: unknown): ParsedProteinCoordinates {
+export function parseProteinCoordinates(value: unknown, options: { heavyAtoms?: 'query' | 'all' } = {}): ParsedProteinCoordinates {
+  if (!options || typeof options !== 'object' || Array.isArray(options) || Object.keys(options).some(key => key !== 'heavyAtoms')
+    || options.heavyAtoms !== undefined && options.heavyAtoms !== 'query' && options.heavyAtoms !== 'all') {
+    throw new Error('Heavy-atom extraction must explicitly select query or all supplied chains.');
+  }
   const input = validateProteinCoordinateInput(value), { structure, protein } = input;
+  const heavy = options.heavyAtoms !== undefined;
   const iterator = coordinateCifTokens(structure.content);
   let token = iterator.next().value as CoordinateCifToken | undefined;
   const advance = () => { token = iterator.next().value as CoordinateCifToken | undefined; };
   let dataBlock = '', atomLoop = false, omittedAlternateAtoms = 0, zeroOccupancyAtoms = 0, requestedAlternateSeen = false;
   const coordinates: ReferenceChain['coordinates'] = [], positions = new Set<number>(), authors = new Set<string>(), authorPositions = new Set<string>();
+  const heavyAtoms: ProteinHeavyAtom[] = [], heavyResidues = new Map<number, { authSeqId: number; insertionCode: string;
+    aminoAcid: string; authAsymId: string; names: Set<string> }>(), heavyAuthors = new Map<string, number>();
+  const heavyAtomSelection: ProteinHeavyAtomSelection = { hydrogensOmitted: 0, zeroOccupancyAtoms: 0, omittedAlternateAtoms: 0 };
+  const alternateWitnesses: Array<Pick<ProteinHeavyAtom, 'labelSeqId' | 'authSeqId' | 'insertionCode'> & { authAsymId: string }> = [];
   while (token) {
     const keyword = token.bare ? token.text.toLowerCase() : '';
     if (keyword.startsWith('data_')) {
@@ -477,6 +526,56 @@ export function parseProteinCoordinates(value: unknown): ParsedProteinCoordinate
             }
           }
         }
+        if (heavy && atoms && field('label_asym_id') === structure.labelAsymId) {
+          const model = cifNumber(field('pdbx_pdb_model_num'), 'model number');
+          if (!Number.isSafeInteger(model) || model < 1) throw new Error('Invalid integer mmCIF model number.');
+          if (model === structure.model) {
+            const element = field('type_symbol');
+            if (element === 'H' || element === 'D') heavyAtomSelection.hydrogensOmitted++;
+            else {
+              const occupancy = cifNumber(field('occupancy'), 'heavy-atom occupancy');
+              if (occupancy < 0 || occupancy > 1) throw new Error('Heavy-atom occupancy must lie between zero and one.');
+              if (occupancy === 0) heavyAtomSelection.zeroOccupancyAtoms++;
+              else {
+                const alternate = ['.', '?'].includes(field('label_alt_id')) ? null : field('label_alt_id');
+                if (alternate && structure.alternateLocation === null) throw new Error('Alternate heavy-atom positions require an explicit alternate location ID.');
+                if (alternate && alternate !== structure.alternateLocation) heavyAtomSelection.omittedAlternateAtoms++;
+                else {
+                  if (alternate) requestedAlternateSeen = true;
+                  const { authAsymId, ...atom } = coordinateHeavyAtom(field, input, occupancy);
+                  const { atomName, aminoAcid, labelSeqId, authSeqId, insertionCode } = atom;
+                  const previous = heavyResidues.get(labelSeqId), authorKey = JSON.stringify([authAsymId, authSeqId, insertionCode]);
+                  if (previous && (previous.authSeqId !== authSeqId || previous.insertionCode !== insertionCode
+                    || previous.aminoAcid !== aminoAcid || previous.authAsymId !== authAsymId)
+                    || heavyAuthors.has(authorKey) && heavyAuthors.get(authorKey) !== labelSeqId) {
+                    throw new Error('Inconsistent heavy-atom residue/author identities within the selected chain.');
+                  }
+                  const names = previous?.names ?? new Set<string>();
+                  if (names.has(atomName)) throw new Error('Duplicate selected heavy-atom identity; alternate conformers cannot be mixed.');
+                  names.add(atomName);
+                  heavyResidues.set(labelSeqId, { authSeqId, insertionCode, aminoAcid, authAsymId, names });
+                  heavyAuthors.set(authorKey, labelSeqId); authors.add(authAsymId);
+                  heavyAtoms.push(atom);
+                  if (heavyAtoms.length > PROTEIN_SURFACE_LIMITS.atoms) throw new Error('Selected chain exceeds 32,768 heavy atoms.');
+                }
+              }
+            }
+          }
+        }
+        if (!heavy && !requestedAlternateSeen && atoms && field('label_asym_id') === structure.labelAsymId
+          && structure.alternateLocation !== null && field('label_alt_id') === structure.alternateLocation) {
+          // Inspection still produces only C-alpha geometry and its historical
+          // counters. Malformed, unselected or nonpolymer rows cannot establish
+          // a conformer, nor can they change an already valid legacy selection.
+          try {
+            const model = cifNumber(field('pdbx_pdb_model_num'), 'model number');
+            const occupancy = cifNumber(field('occupancy'), 'occupancy');
+            if (model === structure.model && occupancy > 0 && occupancy <= 1) {
+              const { labelSeqId, authSeqId, insertionCode, authAsymId } = coordinateHeavyAtom(field, input, occupancy);
+              alternateWitnesses.push({ labelSeqId, authSeqId, insertionCode, authAsymId });
+            }
+          } catch { /* This row is not a valid canonical polymer conformer witness. */ }
+        }
         row = [];
       }
       if (row.length || !rowCount) throw new Error('Incomplete or empty mmCIF loop.');
@@ -490,14 +589,26 @@ export function parseProteinCoordinates(value: unknown): ParsedProteinCoordinate
     throw new Error('Unsupported mmCIF control or value outside a data item/loop.');
   }
   if (!atomLoop || !coordinates.length || authors.size !== 1) throw new Error('No uniquely identified C-alpha chain remains for the selected model, label chain and alternate location.');
+  if (!requestedAlternateSeen && alternateWitnesses.length) {
+    const byLabel = new Map(coordinates.map(atom => [atom.labelSeqId, atom]));
+    requestedAlternateSeen = alternateWitnesses.some(atom => {
+      if (!authors.has(atom.authAsymId)) return false;
+      const ca = byLabel.get(atom.labelSeqId);
+      return ca ? ca.authSeqId === atom.authSeqId && ca.insertionCode === atom.insertionCode
+        : !authorPositions.has(JSON.stringify([atom.authSeqId, atom.insertionCode]));
+    });
+  }
   if (structure.alternateLocation !== null && !requestedAlternateSeen) throw new Error('The requested alternate location is absent from the selected chain/model.');
   coordinates.sort((a, b) => a.labelSeqId - b.labelSeqId);
+  if (heavy) heavyAtoms.sort((a, b) => a.labelSeqId - b.labelSeqId || (a.atomName < b.atomName ? -1 : a.atomName > b.atomName ? 1 : 0));
   const partners = input.partners?.map(partner => {
     try {
       const parsed = parseProteinCoordinates({ format: input.format, version: input.version, name: input.name, source: input.source,
         protein: partner.protein, structure: { ...structure, labelAsymId: partner.labelAsymId,
-          proteinStart: partner.proteinStart, alternateLocation: partner.alternateLocation } });
-      return { protein: partner.protein, chain: parsed.chain, selection: parsed.selection };
+          proteinStart: partner.proteinStart, alternateLocation: partner.alternateLocation } },
+      options.heavyAtoms === 'all' ? { heavyAtoms: 'query' } : {});
+      return { protein: partner.protein, chain: parsed.chain, selection: parsed.selection,
+        ...(parsed.heavyAtoms ? { heavyAtoms: parsed.heavyAtoms, heavyAtomSelection: parsed.heavyAtomSelection! } : {}) };
     } catch (cause) {
       throw new Error('Partner chain ' + partner.labelAsymId + ': ' + (cause instanceof Error ? cause.message : String(cause)));
     }
@@ -505,7 +616,8 @@ export function parseProteinCoordinates(value: unknown): ParsedProteinCoordinate
   return { input, chain: { proteinId: protein.id, labelAsymId: structure.labelAsymId, authAsymId: [...authors][0], start: structure.proteinStart, coordinates },
     selection: { dataBlock, model: structure.model, alternateLocation: structure.alternateLocation,
       minimumLabelSeqId: coordinates[0].labelSeqId, maximumLabelSeqId: coordinates[coordinates.length - 1].labelSeqId,
-      omittedAlternateAtoms, zeroOccupancyAtoms }, ...(partners ? { partners } : {}) };
+      omittedAlternateAtoms, zeroOccupancyAtoms }, ...(partners ? { partners } : {}),
+    ...(heavy ? { heavyAtoms, heavyAtomSelection } : {}) };
 }
 
 const AA = /^[ACDEFGHIKLMNPQRSTVWY]+$/;

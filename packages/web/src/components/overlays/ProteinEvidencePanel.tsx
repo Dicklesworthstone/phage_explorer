@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { serializeAnalysisRecord } from '../../../../core/src/analysis-result';
+import type { ProteinSurfaceResult } from '../../../../core/src/analysis/protein-surface';
 import { prepareProteinCoordinateInput, parseProteinAlignmentFasta, type ProteinCoordinateInput, type ProteinReferenceBundle, type ProteinReferenceInputs, type ProteinAlignmentInput } from '../../../../core/src/protein-reference';
 import type { PhageFull } from '../../../../core/src/types';
 import { exportProteinStructureTsv, exportProteinAlignmentTsv, type ProteinStructureOptions,
@@ -244,6 +245,53 @@ function ProteinAlignmentWorkbench({ context }: { context: object }): React.Reac
 }
 
 /** Standalone local geometry never borrows the selected genome's identity. */
+function ProteinSurfaceResults({ surface }: { surface: ProteinSurfaceResult }): React.ReactElement {
+  const [start, setStart] = useState(0);
+  useEffect(() => setStart(0), [surface]);
+  const first = Math.min(start, Math.max(0, surface.residues.length - 1));
+  const rows = surface.residues.slice(first, first + 25);
+  const area = (value: number | null) => value === null ? 'not compared' : value.toFixed(3) + ' Å²';
+  return <section aria-label="Solvent-accessible surface results">
+    <h5>Solvent-accessible and buried surface area</h5>
+    <p>Shrake–Rupley surface sampling with Bondi heavy-atom radii; probe {surface.probeRadiusAngstrom} Å;
+      {' '}{surface.pointsPerAtom.toLocaleString()} points per atom. Areas describe the supplied atoms in the selected model and conformers.</p>
+    <OverlayStatGrid columns={3}>
+      <OverlayStatCard label="Query isolated SASA" value={area(surface.queryIsolatedSasaAngstrom2)} />
+      <OverlayStatCard label="Partner group isolated SASA" value={area(surface.partnersIsolatedSasaAngstrom2)} />
+      <OverlayStatCard label="Supplied complex SASA" value={area(surface.complexSasaAngstrom2)} />
+    </OverlayStatGrid>
+    <OverlayStatGrid columns={2}>
+      <OverlayStatCard label="Total buried SASA" value={area(surface.totalBuriedSasaAngstrom2)} />
+      <OverlayStatCard label="Interface area (half total burial)" value={area(surface.interfaceAreaAngstrom2)} />
+    </OverlayStatGrid>
+    <p>{surface.totalBuriedSasaAngstrom2 === null
+      ? 'Query-chain scope: no query-to-partner burial was evaluated.'
+      : 'Total burial is isolated query SASA plus isolated partner-group SASA minus complex SASA. Partners remain together as one group when the query is removed; interface area is half the total burial.'}
+      {' '}These sampled areas do not establish binding affinity or a biological assembly.</p>
+    <p>{surface.coverage.selectedChains} selected chains; {surface.coverage.residuesWithHeavyAtoms} / {surface.coverage.proteinResidues} supplied residues have heavy atoms.
+      {' '}{surface.coverage.completeResidues} residues have all standard heavy-atom names; {surface.coverage.incompleteResidues} are incomplete;
+      {' '}{surface.coverage.missingResidues} have no heavy atoms.</p>
+    <p>{surface.coverage.heavyAtoms} selected heavy atoms; {surface.coverage.observedStandardHeavyAtoms} / {surface.coverage.expectedStandardHeavyAtoms} standard heavy atoms observed;
+      {' '}{surface.coverage.terminalOxygens} optional terminal OXT atoms. Omitted: {surface.coverage.hydrogensOmitted} hydrogen/deuterium atoms,
+      {' '}{surface.coverage.zeroOccupancyAtoms} zero-occupancy atoms and {surface.coverage.omittedAlternateAtoms} alternate atoms.</p>
+    <button type="button" disabled={first === 0} onClick={() => setStart(Math.max(0, first - 25))}>Previous surface residues</button>
+    <button type="button" disabled={first + 25 >= surface.residues.length} onClick={() => setStart(first + 25)}>Next surface residues</button>
+    <p>Showing observed surface residues {surface.residues.length ? first + 1 : 0}–{Math.min(first + 25, surface.residues.length)} of {surface.residues.length}.
+      {' '}Surface TSV includes every observed selected query and partner residue. Residues without atoms have unavailable area and are counted separately.</p>
+    <div style={{ overflowX: 'auto' }}><table>
+      <caption>Supplied heavy-atom coverage and sampled residue surface area</caption>
+      <thead><tr><th>Component / protein</th><th>Label / author chain</th><th>Protein position / AA</th><th>Label / author residue</th>
+        <th>Standard atoms observed / expected</th><th>Missing standard atoms</th><th>Isolated SASA (Å²)</th><th>Complex SASA (Å²)</th><th>Buried SASA (Å²)</th></tr></thead>
+      <tbody>{rows.map(row => <tr key={row.labelAsymId + ':' + row.labelSeqId}>
+        <td>{row.component} / {row.proteinId}</td><td>{row.labelAsymId} / {row.authAsymId}</td>
+        <td>{row.proteinPosition} / {row.aminoAcid}</td><td>{row.labelSeqId} / {row.authSeqId}{row.insertionCode}</td>
+        <td>{row.observedStandardHeavyAtoms} / {row.expectedStandardHeavyAtoms}</td><td>{row.missingAtomNames.join(', ') || 'none'}</td>
+        <td>{row.isolatedSasaAngstrom2.toFixed(3)}</td><td>{row.complexSasaAngstrom2.toFixed(3)}</td><td>{row.buriedSasaAngstrom2.toFixed(3)}</td>
+      </tr>)}</tbody>
+    </table></div>
+  </section>;
+}
+
 export function ProteinCoordinateResults({ experiment, verified }: {
   experiment: ProteinCoordinateExperiment; verified: boolean;
 }): React.ReactElement {
@@ -253,7 +301,7 @@ export function ProteinCoordinateResults({ experiment, verified }: {
   const first = Math.max(1, Math.min(result.protein.length, Number.isSafeInteger(start) ? start : 1));
   const rows = result.residues.slice(first - 1, first + 24);
   const filename = 'protein-coordinates-' + result.protein.id.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 80) + '-' + record.resultId.slice(0, 12);
-  const save = (kind: 'json' | 'input' | 'residues' | 'contacts') => {
+  const save = (kind: 'json' | 'input' | 'residues' | 'contacts' | 'surface') => {
     try {
       const text = kind === 'json' ? serializeAnalysisRecord(record) : kind === 'input' ? JSON.stringify(input, null, 2) : exportProteinCoordinateTsv(record, kind);
       download(text, filename + (kind === 'json' ? '.json' : kind === 'input' ? '-input.json' : '-' + kind + '.tsv'),
@@ -301,7 +349,8 @@ export function ProteinCoordinateResults({ experiment, verified }: {
         </tr>)}</tbody>
       </table></div>
     </section>}
-    <p>Cutoff {options.contactCutoffAngstrom} Å; minimum polymer separation {options.minSequenceSeparation} residues.
+    {result.surface && <ProteinSurfaceResults surface={result.surface} />}
+    <p>C-alpha cutoff {options.contactCutoffAngstrom} Å; minimum polymer separation {options.minSequenceSeparation} residues.
       {' '}{result.structure.omittedAlternateAtoms} alternate atoms omitted; {result.structure.zeroOccupancyAtoms} zero-occupancy atoms omitted.
       {' '}{result.partners && options.contactScope === 'assembly' ? 'Only the explicit query and selected partners are compared; partner-to-partner pairs and other models are excluded.' : 'Other chains and models are not compared.'}
       {' '}Missing coordinates stay unavailable; zero neighbors means no eligible pair met the cutoff.</p>
@@ -310,6 +359,7 @@ export function ProteinCoordinateResults({ experiment, verified }: {
       <button type="button" onClick={() => save('input')}>Export prepared coordinate input JSON</button>
       <button type="button" onClick={() => save('residues')}>Export local coordinate residue TSV</button>
       <button type="button" onClick={() => save('contacts')}>Export local coordinate contact TSV</button>
+      {result.surface && <button type="button" onClick={() => save('surface')}>Export solvent-accessible surface TSV</button>}
     </div>
     {error && <p role="alert">{error}</p>}
     <label>First local protein residue <input aria-label="First local protein residue" type="number" min={1} max={result.protein.length}
@@ -372,6 +422,8 @@ function ProteinCoordinateWorkbench({ context }: { context: object }): React.Rea
   const [chain, setChain] = useState(''), [proteinStart, setProteinStart] = useState('1'), [model, setModel] = useState('1'), [alternate, setAlternate] = useState('');
   const [description, setDescription] = useState(''), [citation, setCitation] = useState(''), [demo, setDemo] = useState(false);
   const [cutoff, setCutoff] = useState('8'), [separation, setSeparation] = useState('3');
+  const [surfaceEnabled, setSurfaceEnabled] = useState(false);
+  const [probeRadius, setProbeRadius] = useState('1.4'), [surfacePoints, setSurfacePoints] = useState('960');
   const [error, setError] = useState<string | null>(null);
   useEffect(() => { session.activate(); return session.deactivate; }, [session]);
   useEffect(() => { session.setScope(scope); }, [session, scope]);
@@ -382,6 +434,9 @@ function ProteinCoordinateWorkbench({ context }: { context: object }): React.Rea
       setCutoff(String(snapshot.coordinateAccepted.options.contactCutoffAngstrom));
       setSeparation(String(snapshot.coordinateAccepted.options.minSequenceSeparation));
       setComparePartners(snapshot.coordinateAccepted.options.contactScope === 'assembly');
+      setSurfaceEnabled(snapshot.coordinateAccepted.options.surface !== undefined);
+      setProbeRadius(String(snapshot.coordinateAccepted.options.surface?.probeRadiusAngstrom ?? 1.4));
+      setSurfacePoints(String(snapshot.coordinateAccepted.options.surface?.pointsPerAtom ?? 960));
     } else setComparePartners(!!snapshot.coordinates.partners);
   }, [snapshot.scope, snapshot.coordinates, snapshot.coordinateAccepted, scope, context]);
   const current = loaded?.context === context ? loaded.input : null;
@@ -427,16 +482,22 @@ function ProteinCoordinateWorkbench({ context }: { context: object }): React.Rea
         !separation.trim() || !Number.isSafeInteger(minimum) || minimum < 1 || minimum > 10000) {
       setError('Choose a cutoff greater than zero and at most 30 Å, and an integer sequence separation from 1 to 10000.'); return;
     }
+    const probe = Number(probeRadius), points = Number(surfacePoints);
+    if (surfaceEnabled && (!probeRadius.trim() || !Number.isFinite(probe) || probe < 0 || probe > 5 ||
+        !surfacePoints.trim() || !Number.isSafeInteger(points) || points < 60 || points > 9600)) {
+      setError('Choose a solvent probe radius from 0 to 5 Å and an integer sampling resolution from 60 to 9600 points per atom.'); return;
+    }
     setError(null);
     void session.run(scope, { kind: 'analyze-coordinates', input: current,
       options: { contactCutoffAngstrom: distance, minSequenceSeparation: minimum,
+        ...(surfaceEnabled ? { surface: { probeRadiusAngstrom: probe, pointsPerAtom: points } } : {}),
         ...(current.partners ? { contactScope: comparePartners ? 'assembly' as const : 'chain' as const } : {}) } }, { kind: 'reference-file', name: current.name });
   };
   return <section aria-label="Local mmCIF coordinate workbench">
     <h4>Analyze your own mmCIF protein coordinates</h4>
     <p>Supply one protein FASTA and a local mmCIF file. Choose the exact label chain, model and polymer offset before calculating geometry.
       {' '}No receptor, embedding, publication or homolog alignment is required.
-      {' '}Optionally map partner proteins in the same mmCIF file to measure query-to-partner proximity, or attach an already aligned protein FASTA to inspect diversity at the query protein positions. Files stay in this browser.</p>
+      {' '}Optionally map partner proteins in the same mmCIF file to measure query-to-partner proximity and buried surface area, or attach an already aligned protein FASTA to inspect diversity at the query protein positions. Files stay in this browser.</p>
     <fieldset disabled={busy}>
       <legend>Local files and explicit sequence mapping</legend>
       <label>Local mmCIF file <input aria-label="Local mmCIF file" type="file" accept=".cif,.mmcif,text/plain"
@@ -510,11 +571,24 @@ function ProteinCoordinateWorkbench({ context }: { context: object }): React.Rea
     <fieldset disabled={!current || busy}>
       <legend>Local coordinate geometry settings</legend>
       {current?.partners && <label><input type="checkbox" checked={comparePartners}
-        onChange={event => { invalidate(false); setComparePartners(event.target.checked); }} /> Include query-to-partner contacts</label>}
+        onChange={event => { invalidate(false); setComparePartners(event.target.checked); }} /> Include mapped partners in geometry and surface calculations</label>}
       <label>Local CA distance cutoff (Å) <input aria-label="Local CA distance cutoff" type="number" min=".001" max="30" step=".5" value={cutoff}
         onChange={event => { invalidate(false); setCutoff(event.target.value); }} /></label>
       <label>Local minimum sequence separation <input aria-label="Local minimum sequence separation" type="number" min="1" max="10000" value={separation}
         onChange={event => { invalidate(false); setSeparation(event.target.value); }} /></label>
+      <label><input aria-label="Calculate solvent-accessible surface area" type="checkbox" checked={surfaceEnabled}
+        onChange={event => { invalidate(false); setSurfaceEnabled(event.target.checked); }} /> Calculate solvent-accessible surface area (SASA)</label>
+      {surfaceEnabled && <fieldset>
+        <legend>Heavy-atom surface sampling</legend>
+        <label>Solvent probe radius (Å) <input aria-label="Solvent probe radius" type="number" min="0" max="5" step=".1" value={probeRadius}
+          onChange={event => { invalidate(false); setProbeRadius(event.target.value); }} /></label>
+        <label>Surface points per atom <input aria-label="Surface points per atom" type="number" min="60" max="9600" step="1" value={surfacePoints}
+          onChange={event => { invalidate(false); setSurfacePoints(event.target.value); }} /></label>
+        <p>Uses supplied heavy atoms and reports missing atoms. With mapped partners included, the result also measures query-to-partner burial.
+          {' '}Contact cutoff and sequence separation apply to C-alpha contacts; surface area uses atomic radii and the solvent probe.</p>
+        <p>Limits: 32,768 selected heavy atoms and 16 million atom × sample points. Larger selections may require fewer partners or a lower sampling resolution;
+          dense overlapping atoms can reach a separate work limit.</p>
+      </fieldset>}
       <button type="button" disabled={!current} onClick={analyze}>Analyze local mmCIF geometry</button>
     </fieldset>
     {state?.busy && <button type="button" onClick={session.cancel}>Cancel local coordinate analysis</button>}

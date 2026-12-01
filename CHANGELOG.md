@@ -6,6 +6,24 @@ All notable changes to [Phage Explorer](https://github.com/Dicklesworthstone/pha
 
 ## Unreleased
 
+### Solvent-accessible and buried surface area from supplied coordinates
+
+- Compute deterministic Shrake–Rupley SASA over explicitly mapped canonical
+  heavy atoms, using recorded Bondi radii, probe radius and sampling resolution.
+  Report query-alone, partner-group and complex areas, total buried SASA and the
+  explicitly named half-area interface convention.
+- Add browser controls and residue coverage tables, native `--surface` analysis,
+  surface TSV output and version-4 replay through domain and shared workers.
+  Preserve all existing version-1/2/3 records when the calculation is omitted.
+- Retain exact atom/conformer selection and report missing standard atoms,
+  missing residues, hydrogens, zero occupancies and omitted alternatives. Allow
+  ordinary preparation of side-chain conformers with a shared C-alpha. Enforce
+  atom, sampling and neighbor budgets; never synthesize missing coordinates,
+  biological assemblies or binding-affinity estimates.
+- Verify analytical sphere/cap areas, partner-group occlusion, complete/partial
+  coverage, normal prepare/inspect routes and numerical replay with independent
+  controls. [Usage and limits](README.md#measure-solvent-accessible-and-buried-surface-area).
+
 ### Paired GFF3 annotations and original FASTA sequences
 
 - Import a strict, portable source containing separate GFF3 annotations and DNA
@@ -19,6 +37,7 @@ All notable changes to [Phage Explorer](https://github.com/Dicklesworthstone/pha
   IDs, invalid bounds, nested bundles and oversized inputs. Report unannotated
   FASTA contigs explicitly; keep existing source identities unchanged.
   [Paired-source preparation and import](README.md#option-3-web-app).
+  [Core and native preparation commit](https://github.com/Dicklesworthstone/phage_explorer/commit/939018dba2bf300752552186c63e8348d6694334).
 
 ### Preserve scientific settings when editing phylogeny workflows
 
@@ -30,6 +49,7 @@ All notable changes to [Phage Explorer](https://github.com/Dicklesworthstone/pha
 - Verify retained columns, original-coordinate sampling runs, distance counts and
   bootstrap support through native editing, recording and numerical replay.
   [Block-bootstrap behavior and commands](README.md#bootstrap-consecutive-alignment-blocks).
+  [Workflow editor commit](https://github.com/Dicklesworthstone/phage_explorer/commit/6a48ba3e05db0e5d19c5d6a8c0b51a04d3587941).
 
 ### Quantitative plaque-count host-range efficiency
 

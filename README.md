@@ -1631,8 +1631,9 @@ alternate conformer if needed, and protein position corresponding to polymer
 label position 1. Review the mapping, then compute C-alpha distances and contacts.
 Use **Add partner chain** to supply up to eight additional protein FASTAs and
 explicit chain mappings from the same mmCIF file and model. The result reports
-query-to-partner contacts, chain coverage and original residue identities. Partner
-to partner comparisons and biological assembly expansion are not performed.
+query-to-partner contacts, chain coverage and original residue identities.
+C-alpha contact analysis does not compare partner-to-partner pairs or generate
+biological assembly copies.
 
 Observed amino acids must match the explicitly mapped protein positions. Missing
 coordinates keep their original positions; author residue numbers and insertion
@@ -1680,6 +1681,48 @@ method version 1; adding query-alignment evidence uses version 2. Explicit
 partner-chain inputs use version 3, with optional query-alignment evidence.
 The coordinate method does not infer binding affinity, docking energy or host range. See the
 [coordinate workflow and supported input profile](data/protein-references/README.md#analyze-your-own-mmcif-coordinates).
+
+#### Measure solvent-accessible and buried surface area
+
+Select **Calculate solvent-accessible surface area (SASA)** in the local coordinate
+workbench, or add `--surface` to native analysis. This opt-in method uses observed
+canonical heavy atoms, Bondi C/N/O/S radii, and deterministic Shrake–Rupley sphere
+sampling. The default solvent probe radius is 1.4 Å with 960 points per atom.
+The source mmCIF, protein mappings, conformer selection, radius and sampling
+resolution are retained in a version-4 experiment; earlier coordinate records
+retain their identities when surface analysis is omitted.
+
+```bash
+phage-explorer protein-structure analyze local-input.json --surface \
+  --probe-radius 1.4 --surface-points 960 --output local-surface.json
+phage-explorer protein-structure replay local-surface.json \
+  --format surface --output local-surface-residues.tsv
+```
+
+With mapped partners included, the result reports query-alone SASA, partner-group
+SASA, and the complex SASA. **Total buried SASA** is the sum of the two isolated
+component areas minus the complex area. **Interface area** is explicitly half
+that total. Partner chains remain together as a group when the query is removed,
+so their mutual occlusion is retained. Query-chain-only scope leaves intercomponent
+burial unavailable. Contact cutoff and sequence separation do not control SASA.
+
+Per-residue results retain chain and author identities, observed and expected
+standard heavy-atom counts, missing atom names, and isolated/complex/buried areas
+in Å². The surface TSV includes observed query and partner residues; absent
+residues are counted separately, and query residue exports retain unavailable
+positions. Alternate side chains require an explicit conformer even if the
+C-alpha is shared. Fractional positive occupancies select atoms without averaging
+conformers or weighting their geometric area; zero-occupancy atoms and hydrogens
+are omitted and counted.
+
+Probe radii range from 0–5 Å and resolution from 60–9,600 points per atom. Surface
+analysis is bounded by 32,768 heavy atoms, 16 million atom×sample points, and
+separate neighbor/work limits; dense or oversized selections fail explicitly.
+At the default resolution, the sample budget permits at most 16,666 heavy atoms.
+Missing atoms, ligands, waters and unprovided assembly copies are not reconstructed.
+These sampled areas describe the supplied model; they do not establish affinity,
+mutation effects, an experimental interaction or biological assembly. The shipped
+C-alpha-only reference snapshots cannot provide this heavy-atom calculation.
 
 ### Parsimonious host-model flux
 

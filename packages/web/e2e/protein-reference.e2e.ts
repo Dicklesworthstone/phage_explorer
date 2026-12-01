@@ -314,7 +314,7 @@ test('explicit local partner chains compute literal contacts, replay exact sourc
     await workbench.getByLabel('Partner protein start 1', { exact: true }).fill('2');
     await workbench.getByRole('button', { name: 'Review local mmCIF mapping', exact: true }).click();
     await expect(workbench).toContainText('Explicit partners: partner / B');
-    await expect(workbench.getByLabel('Include query-to-partner contacts', { exact: true })).toBeChecked();
+    await expect(workbench.getByLabel('Include mapped partners in geometry and surface calculations', { exact: true })).toBeChecked();
     await workbench.getByLabel('Local CA distance cutoff', { exact: true }).fill('5');
     await workbench.getByLabel('Local minimum sequence separation', { exact: true }).fill('1');
     await workbench.getByRole('button', { name: 'Analyze local mmCIF geometry', exact: true }).click();
@@ -358,7 +358,7 @@ test('explicit local partner chains compute literal contacts, replay exact sourc
     await workbench.getByLabel('Load prepared coordinate input JSON', { exact: true }).setInputFiles({ name: 'missing-partner.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(input)) });
     await expect(workbench.getByRole('alert')).toContainText('Partner chain missing');
     expect((await save('Export local coordinate experiment JSON', 'partner-after-failure.json')).content).toBe(saved.content);
-    await workbench.getByLabel('Include query-to-partner contacts', { exact: true }).uncheck();
+    await workbench.getByLabel('Include mapped partners in geometry and surface calculations', { exact: true }).uncheck();
     await workbench.getByRole('button', { name: 'Analyze local mmCIF geometry', exact: true }).click();
     await expect(result).toContainText('partner contacts were not computed');
     const chainSaved = await save('Export local coordinate experiment JSON', 'partner-chain-only.json');
@@ -370,13 +370,13 @@ test('explicit local partner chains compute literal contacts, replay exact sourc
     // Inspecting a new mapping defaults to its available partners; manual edits
     // and saved experiment options retain the user's explicit scope.
     await workbench.getByLabel('Load prepared coordinate input JSON', { exact: true }).setInputFiles(prepared.path);
-    await expect(workbench.getByLabel('Include query-to-partner contacts', { exact: true })).toBeChecked();
-    await workbench.getByLabel('Include query-to-partner contacts', { exact: true }).uncheck();
+    await expect(workbench.getByLabel('Include mapped partners in geometry and surface calculations', { exact: true })).toBeChecked();
+    await workbench.getByLabel('Include mapped partners in geometry and surface calculations', { exact: true }).uncheck();
     await workbench.getByLabel('Local CA distance cutoff', { exact: true }).fill('4');
-    await expect(workbench.getByLabel('Include query-to-partner contacts', { exact: true })).not.toBeChecked();
+    await expect(workbench.getByLabel('Include mapped partners in geometry and surface calculations', { exact: true })).not.toBeChecked();
     await workbench.getByLabel('Replay local coordinate experiment JSON', { exact: true }).setInputFiles(chainSaved.path);
     await expect(result).toContainText('Fresh replay verified');
-    await expect(workbench.getByLabel('Include query-to-partner contacts', { exact: true })).not.toBeChecked();
+    await expect(workbench.getByLabel('Include mapped partners in geometry and surface calculations', { exact: true })).not.toBeChecked();
     await testInfo.attach('partner-geometry-evidence', { path: saved.path, contentType: 'application/json' });
   } finally { await finalize(); }
 });

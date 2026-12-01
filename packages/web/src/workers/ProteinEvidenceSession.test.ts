@@ -605,3 +605,91 @@ ATOM C CA . GLY A 6 Z 10 B 0 0 12 1 1
     } finally { session.deactivate(); }
   });
 });
+
+describe('supplied heavy-atom surface worker evidence', () => {
+  // Two carbon spheres 4 Å apart, plus an isolated oxygen. The second query
+  // residue has no atoms; both observed glycines have incomplete atom coverage.
+  const cif = 'data_surface\nloop_\n' + ['group_PDB','type_symbol','label_atom_id','label_alt_id','label_comp_id',
+    'label_asym_id','label_seq_id','auth_asym_id','auth_seq_id','pdbx_PDB_ins_code','Cartn_x','Cartn_y','Cartn_z',
+    'occupancy','pdbx_PDB_model_num'].map(name => '_atom_site.' + name).join('\n') + '\n' +
+    'ATOM C CA . GLY A 1 Z -2 ? 0 0 0 1 1\nATOM O O . GLY A 1 Z -2 ? 20 0 0 1 1\n' +
+    'ATOM C CA . GLY B 1 Y 7 A 0 0 4 1 1\n#\n';
+  const request = (pointsPerAtom = 960): Extract<ProteinEvidenceRequest, {kind:'analyze-coordinates'}> => {
+    const input = prepareProteinCoordinateInput(cif, '>query\nGG\n', 'surface.cif',
+      {labelAsymId:'A',proteinStart:1}, {kind:'demo',description:'Analytic sphere control',reference:null});
+    input.partners = [{protein:{id:'partner',description:'Sphere partner',sequence:'G'},
+      labelAsymId:'B',proteinStart:1,alternateLocation:null}];
+    input.alignment = {proteinId:'target',input:parseProteinAlignmentFasta('>target\nGG\n>other\nGA\n',
+      'surface.faa',{kind:'demo',description:'Independent aligned rows',reference:null})};
+    return {kind:'analyze-coordinates',input,options:{surface:{probeRadiusAngstrom:1.4,pointsPerAtom}}};
+  };
+
+  it('computes independent sphere areas and complete saved replay through real disposable workers', async () => {
+    const scope = {}, session = new ProteinEvidenceSession(() => new Worker(new URL('./protein-evidence.worker.ts', import.meta.url), {type:'module'}));
+    session.activate(); session.setScope(scope);
+    try {
+      assert.equal(await session.run(scope, request(), origin), true, session.getSnapshot().error ?? '');
+      const first = session.getSnapshot().coordinateAccepted!, surface = first.result.surface!;
+      assert.equal(first.record.method.version, '4');
+      assert.equal(surface.coverage.heavyAtoms, 3); assert.equal(surface.coverage.proteinResidues, 3);
+      assert.equal(surface.coverage.missingResidues, 1); assert.equal(surface.coverage.incompleteResidues, 2);
+      assert.equal(surface.coverage.observedStandardHeavyAtoms, 3); assert.equal(surface.coverage.expectedStandardHeavyAtoms, 12);
+      assert.ok(Math.abs(surface.queryIsolatedSasaAngstrom2 - 4*Math.PI*(3.1**2 + 2.92**2)) < 1e-10);
+      assert.ok(Math.abs(surface.partnersIsolatedSasaAngstrom2! - 4*Math.PI*3.1**2) < 1e-10);
+      // Two equal intersecting spheres lose two caps: 4πR(R-d/2), independently
+      // of the numerical sampler. Finite point quadrature allows 0.5 Å² error.
+      assert.ok(Math.abs(surface.totalBuriedSasaAngstrom2! - 4*Math.PI*3.1*(3.1-2)) < 0.5);
+      assert.equal(surface.interfaceAreaAngstrom2, surface.totalBuriedSasaAngstrom2! / 2);
+      assert.equal(surface.residues[1].authSeqId, 7); assert.equal(surface.residues[1].insertionCode, 'A');
+      const saved = serializeAnalysisRecord(first.record);
+      assert.equal(await session.run(scope, {kind:'replay-coordinates',content:saved},
+        {kind:'saved-experiment',name:'surface.json'}), true, session.getSnapshot().error ?? '');
+      assert.equal(session.getSnapshot().verified, true);
+      assert.equal(serializeAnalysisRecord(session.getSnapshot().coordinateAccepted!.record), saved);
+    } finally { session.deactivate(); }
+  }, 20000);
+
+  it('rejects mismatched surface sampling and late replies without replacing accepted evidence', async () => {
+    const {session,workers,scope} = workspace();
+    try {
+      const pending = session.run(scope, request(), origin); await tick();
+      const good = await executeProteinEvidenceRequest(workers[0].requests[0]);
+      workers[0].emit(good); assert.equal(await pending, true, session.getSnapshot().error ?? '');
+      const accepted = session.getSnapshot().coordinateAccepted!.record.resultId;
+      const changed = session.run(scope, request(), origin); await tick();
+      workers[1].emit(await executeProteinEvidenceRequest(request(1920)));
+      assert.equal(await changed, false); assert.match(session.getSnapshot().error!, /settings|identity/);
+      assert.equal(session.getSnapshot().coordinateAccepted!.record.resultId, accepted);
+      const cancelled = session.run(scope, request(), origin); await tick();
+      const late = workers[2].onmessage!; session.cancel(); assert.equal(await cancelled, false);
+      late({data:good} as MessageEvent<ProteinEvidenceMessage>);
+      assert.equal(session.getSnapshot().coordinateAccepted!.record.resultId, accepted);
+    } finally { session.deactivate(); }
+  });
+
+  it('loads a side-chain-only conformer through browser inspection, surface analysis and saved replay', async () => {
+    const alternates=cif.slice(0,cif.indexOf('ATOM'))+
+      'ATOM N N . ALA A 1 Z -2 ? -1 0 0 1 1\nATOM C CA . ALA A 1 Z -2 ? 0 0 0 1 1\n'+
+      'ATOM C C . ALA A 1 Z -2 ? 1 0 0 1 1\nATOM O O . ALA A 1 Z -2 ? 1 1 0 1 1\n'+
+      'ATOM C CB A ALA A 1 Z -2 ? 0 1 0 0.5 1\nATOM C CB B ALA A 1 Z -2 ? 0 -1 0 0.5 1\n#\n';
+    const input=prepareProteinCoordinateInput(alternates,'>query\nA\n','alternates.cif',
+      {labelAsymId:'A',proteinStart:1,alternateLocation:'A'},
+      {kind:'demo',description:'Shared backbone and explicit side-chain conformer',reference:null});
+    const scope={},session=new ProteinEvidenceSession(() => new Worker(new URL('./protein-evidence.worker.ts',import.meta.url),{type:'module'}));
+    session.activate(); session.setScope(scope);
+    try {
+      assert.equal(await session.run(scope,{kind:'inspect-coordinates',input},origin),true,session.getSnapshot().error ?? '');
+      assert.equal(session.getSnapshot().coordinates!.structure.alternateLocation,'A');
+      assert.equal(session.getSnapshot().coordinates!.structure.content,alternates);
+      assert.equal(await session.run(scope,{kind:'analyze-coordinates',input,options:{surface:{}}},origin),true,session.getSnapshot().error ?? '');
+      const first=session.getSnapshot().coordinateAccepted!;
+      assert.equal(first.record.method.version,'4'); assert.equal(first.result.surface!.coverage.heavyAtoms,5);
+      assert.equal(first.result.surface!.coverage.completeResidues,1); assert.equal(first.result.surface!.coverage.omittedAlternateAtoms,1);
+      assert.equal(first.result.structure.omittedAlternateAtoms,0);
+      const content=serializeAnalysisRecord(first.record);
+      assert.equal(await session.run(scope,{kind:'replay-coordinates',content},
+        {kind:'saved-experiment',name:'alternates.json'}),true,session.getSnapshot().error ?? '');
+      assert.equal(serializeAnalysisRecord(session.getSnapshot().coordinateAccepted!.record),content);
+    } finally { session.deactivate(); }
+  },20000);
+});

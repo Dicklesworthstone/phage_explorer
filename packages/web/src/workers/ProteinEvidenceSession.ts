@@ -246,14 +246,20 @@ export class ProteinEvidenceSession {
                           partner.compared === (experiment.options.contactScope === 'assembly');
                       })
                     : result.partners === undefined;
-                  if (!same(record.method, proteinCoordinateMethod(input)) || record.seed !== null || record.inputs.length !== 1 ||
+                  const surfaceMatches = experiment.options.surface
+                    ? result.surface !== undefined &&
+                      result.surface.probeRadiusAngstrom === experiment.options.surface.probeRadiusAngstrom &&
+                      result.surface.pointsPerAtom === experiment.options.surface.pointsPerAtom &&
+                      result.surface.scope === experiment.options.contactScope
+                    : result.surface === undefined;
+                  if (!same(record.method, proteinCoordinateMethod(input, experiment.options)) || record.seed !== null || record.inputs.length !== 1 ||
                       record.inputs[0].id !== 'coordinates' || record.inputs[0].accession !== null || record.inputs[0].source !== input.source.kind ||
                       result.protein.id !== input.protein.id || result.protein.length !== input.protein.sequence.length ||
                       result.structure.labelAsymId !== input.structure.labelAsymId || result.structure.proteinStart !== input.structure.proteinStart ||
                       result.structure.model !== input.structure.model || result.structure.alternateLocation !== input.structure.alternateLocation ||
                       !same(record.inputs[0].data, input) || !same(record.parameters, experiment.options) ||
                       record.fields.geometry?.kind !== (demo ? 'demo' : 'sequence-score') ||
-                      !same(record.fields.geometry.value, result) || !alignmentMatches || !partnersMatch ||
+                      !same(record.fields.geometry.value, result) || !alignmentMatches || !partnersMatch || !surfaceMatches ||
                       (expectedCoordinates !== null && (!same(expectedCoordinates, input) || !same(expectedCoordinateOptions, experiment.options))) ||
                       (saved !== null && !same(saved, record))) {
                     throw new Error('Local mmCIF reply differs from its submitted source, mapping, settings or saved identity.');

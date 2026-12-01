@@ -1,11 +1,12 @@
 import { describe, it } from 'bun:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { Readable, Writable } from 'node:stream';
 import snapshot from '../../../../data/protein-references/lambda-lamb-v1.json';
 import { createAnalysisRecord, parseAnalysisRecord, serializeAnalysisRecord } from '../../../core/src/analysis-result';
 import { replayAnalysisRecord } from '../../../core/src/analysis-replay';
 import { runTerminalResearchWorker } from '../../../../scripts/research-workflow';
-import { executeProteinStructureJob, runProteinStructureJob, parseProteinStructureCommand } from './protein-structure';
+import { executeProteinStructureJob, runProteinStructureJob, parseProteinStructureCommand, runProteinStructureCommand } from './protein-structure';
 
 const reference=JSON.stringify(snapshot);
 
@@ -18,6 +19,31 @@ describe('protein-structure command contracts',()=>{
         options:{proteinId:'lambda-j',chainLabelAsymId:null,contactScope:'chain',contactCutoffAngstrom:7.5,minSequenceSeparation:5}});
     assert.throws(()=>parseProteinStructureCommand(['replay','saved.json','--cutoff','10']));
     assert.throws(()=>parseProteinStructureCommand(['inspect','ref.json','--format','contacts']));
+  });
+
+  it('authors explicit surface settings without changing existing geometry defaults',()=>{
+    assert.deepEqual(parseProteinStructureCommand(['analyze','coordinates.json'])!.options,{});
+    assert.deepEqual(parseProteinStructureCommand(['analyze','coordinates.json','--surface'])!.options,
+      {surface:{probeRadiusAngstrom:1.4,pointsPerAtom:960}});
+    assert.deepEqual(parseProteinStructureCommand(['analyze','coordinates.json','--surface','--probe-radius','0',
+      '--surface-points','3840','--scope','chain'])!.options,
+      {contactScope:'chain',surface:{probeRadiusAngstrom:0,pointsPerAtom:3840}});
+    assert.throws(()=>parseProteinStructureCommand(['analyze','coordinates.json','--format','surface']),/requires --surface/);
+    for (const settings of [
+      ['--probe-radius','1.4'],['--surface-points','960'],
+      ['--surface','--probe-radius','NaN'],['--surface','--probe-radius','5.1'],
+      ['--surface','--surface-points','59'],['--surface','--surface-points','9601'],
+      ['--surface','--surface-points','120.5'],
+    ]) assert.throws(()=>parseProteinStructureCommand(['analyze','coordinates.json',...settings]));
+  });
+
+  it('rejects surface settings during preparation, inspection and immutable replay',()=>{
+    for (const operation of ['inspect','replay']) {
+      assert.throws(()=>parseProteinStructureCommand([operation,'saved.json','--surface']),/settings/);
+      assert.throws(()=>parseProteinStructureCommand([operation,'saved.json','--probe-radius','2']),/settings/);
+    }
+    assert.throws(()=>parseProteinStructureCommand(['prepare','private.cif','--sequence','protein.faa',
+      '--chain','A','--protein-start','1','--surface']),/analysis settings/);
   });
 
   it('inspects the exact versioned source bundle without computing geometry',async()=>{
@@ -184,4 +210,65 @@ describe('native standalone mmCIF prepare/analyze/replay',()=>{
     assert.equal(replay.contacts,result.contacts);
     await assert.rejects(executeProteinStructureJob({operation:'analyze',input:{name:'input.json',text:prepared.content},options:{contactScope:'assembly'}}),/assembly/);
   });
+
+  it('prepares, measures and replays heavy-atom surface evidence through native and shared workers',async()=>{
+    const spheres=cif.slice(0,cif.indexOf('ATOM'))+
+      'ATOM C CA . GLY A 1 Z -2 ? 0 0 0 1 1\nATOM O O . GLY A 1 Z -2 ? 20 0 0 1 1\n'+
+      'ATOM C CA . GLY B 1 Y 7 A 0 0 4 1 1\n#\n';
+    const prepared=await runProteinStructureJob({operation:'prepare',input:{name:'spheres.cif',text:spheres},
+      preparation:{proteinFasta:'>query\nGG\n',labelAsymId:'A',proteinStart:1,model:1,alternateLocation:null,
+        source:{kind:'demo',description:'Analytic intersecting spheres and isolated oxygen',reference:null},
+        partners:[{protein:{id:'partner',description:'Sphere partner',sequence:'G'},labelAsymId:'B',proteinStart:1,alternateLocation:null}]}});
+    const command=parseProteinStructureCommand(['analyze','input.json','--surface','--format','surface'])!;
+    assert.equal(command.format,'surface');
+    const analyzed=await runProteinStructureJob({operation:'analyze',input:{name:'input.json',text:prepared.content},options:command.options});
+    const record=await parseAnalysisRecord(analyzed.content),surface=(record.fields.geometry.value as any).surface;
+    assert.equal(record.method.version,'4'); assert.equal(surface.coverage.heavyAtoms,3);
+    assert.equal(surface.coverage.missingResidues,1); assert.equal(surface.coverage.incompleteResidues,2);
+    assert.ok(Math.abs(surface.queryIsolatedSasaAngstrom2-4*Math.PI*(3.1**2+2.92**2))<1e-10);
+    assert.ok(Math.abs(surface.totalBuriedSasaAngstrom2-4*Math.PI*3.1*(3.1-2))<0.5);
+    assert.equal(surface.interfaceAreaAngstrom2,surface.totalBuriedSasaAngstrom2/2);
+    assert.ok(analyzed.surface?.includes('partner'));
+    const replay=await runProteinStructureJob({operation:'replay',input:{name:'surface.json',text:analyzed.content}});
+    assert.equal(replay.verified,true); assert.equal(replay.content,analyzed.content); assert.equal(replay.surface,analyzed.surface);
+    let stdout='',stderr='';
+    const exit=await runProteinStructureCommand(['replay','-','--format','surface'],{
+      stdin:Readable.from([analyzed.content]),
+      stdout:new Writable({write(chunk,_encoding,done){stdout+=chunk.toString();done();}}),
+      stderr:new Writable({write(chunk,_encoding,done){stderr+=chunk.toString();done();}}),
+    });
+    assert.equal(exit,0,stderr); assert.equal(stdout,analyzed.surface);
+    const generic=await runTerminalResearchWorker({type:'replay-experiment',content:analyzed.content,outputFormat:'json'},
+      AbortSignal.timeout(15000));
+    if(generic.type!=='experiment-replayed') throw new Error('Expected shared surface replay.');
+    assert.equal(generic.report.method.version,'4'); assert.equal(generic.exportText,analyzed.content);
+    const forged=structuredClone(record);
+    (forged.fields.geometry.value as any).surface.totalBuriedSasaAngstrom2+=1;
+    await assert.rejects(runTerminalResearchWorker({type:'replay-experiment',
+      content:serializeAnalysisRecord(await createAnalysisRecord(forged)),outputFormat:'json'},AbortSignal.timeout(15000)),/differ|recomput/i);
+  },30000);
+
+  it('prepares explicit side-chain-only conformers for surface analysis without changing legacy CA output',async()=>{
+    const alternates=cif.slice(0,cif.indexOf('ATOM'))+
+      'ATOM N N . ALA A 1 Z -2 ? -1 0 0 1 1\nATOM C CA . ALA A 1 Z -2 ? 0 0 0 1 1\n'+
+      'ATOM C C . ALA A 1 Z -2 ? 1 0 0 1 1\nATOM O O . ALA A 1 Z -2 ? 1 1 0 1 1\n'+
+      'ATOM C CB A ALA A 1 Z -2 ? 0 1 0 0.5 1\nATOM C CB B ALA A 1 Z -2 ? 0 -1 0 0.5 1\n#\n';
+    const preparation={proteinFasta:'>query\nA\n',labelAsymId:'A',proteinStart:1,model:1,alternateLocation:'A',
+      source:{kind:'demo' as const,description:'Shared backbone and selected side-chain conformer',reference:null}};
+    const prepared=await runProteinStructureJob({operation:'prepare',input:{name:'alternates.cif',text:alternates},preparation});
+    assert.equal(JSON.parse(prepared.content).structure.alternateLocation,'A');
+    assert.equal(JSON.parse(prepared.content).structure.content,alternates);
+    const legacy=await runProteinStructureJob({operation:'analyze',input:{name:'input.json',text:prepared.content}});
+    const legacyRecord=await parseAnalysisRecord(legacy.content);
+    assert.equal(legacyRecord.method.version,'1'); assert.equal((legacyRecord.fields.geometry.value as any).surface,undefined);
+    const surfaced=await runProteinStructureJob({operation:'analyze',input:{name:'input.json',text:prepared.content},options:{surface:{}}});
+    const record=await parseAnalysisRecord(surfaced.content),geometry=record.fields.geometry.value as any;
+    assert.equal(record.method.version,'4');
+    assert.equal(geometry.surface.coverage.heavyAtoms,5); assert.equal(geometry.surface.coverage.completeResidues,1);
+    assert.equal(geometry.surface.coverage.omittedAlternateAtoms,1); assert.equal(geometry.structure.omittedAlternateAtoms,0);
+    const replay=await runProteinStructureJob({operation:'replay',input:{name:'saved.json',text:surfaced.content}});
+    assert.equal(replay.content,surfaced.content); assert.equal(replay.surface,surfaced.surface);
+    await assert.rejects(runProteinStructureJob({operation:'prepare',input:{name:'alternates.cif',text:alternates},
+      preparation:{...preparation,alternateLocation:'C'}}),/alternate|conformer/i);
+  },30000);
 });

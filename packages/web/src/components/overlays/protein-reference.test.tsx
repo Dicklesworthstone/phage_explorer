@@ -210,7 +210,7 @@ describe('standalone local mmCIF presentation', () => {
       'Protein position for polymer label 1', 'mmCIF model number', 'mmCIF alternate location ID',
       'Coordinate source description', 'Coordinate source citation', 'Load prepared coordinate input JSON',
       'Replay local coordinate experiment JSON', 'Coordinate alignment FASTA', 'Coordinate alignment target ID',
-      'Coordinate alignment source description', 'Coordinate alignment source citation']) {
+      'Coordinate alignment source description', 'Coordinate alignment source citation', 'Calculate solvent-accessible surface area']) {
       expect(html).toContain('aria-label="' + control + '"');
     }
     expect(html).toContain('No receptor, embedding, publication or homolog alignment is required');
@@ -297,6 +297,24 @@ ATOM C CA . GLY A 6 Z 10 B 0 0 12 1 1
     expect(complexHtml).toContain('Query-to-partner C-alpha contacts are included');
     expect(complexHtml).toContain('Notebook 23');
     expect(complexHtml).toContain('explicitly matched target aligned-target');
+    expect(complexHtml).not.toContain('Solvent-accessible surface results');
+    expect(complexHtml).not.toContain('Export solvent-accessible surface TSV');
+    const surfaced = await createProteinCoordinateExperiment(complex, {surface:{probeRadiusAngstrom:1.4,pointsPerAtom:960}});
+    const surfaceHtml = renderToStaticMarkup(<ProteinCoordinateResults experiment={surfaced} verified={true} />);
+    expect(surfaceHtml).toContain('Solvent-accessible surface results');
+    expect(surfaceHtml).toContain('Total buried SASA');
+    expect(surfaceHtml).toContain('Interface area (half total burial)');
+    expect(surfaceHtml).toContain('Missing standard atoms');
+    expect(surfaceHtml).toContain('N, C, O, CB');
+    expect(surfaceHtml).toContain('Export solvent-accessible surface TSV');
+    expect(surfaceHtml).toContain('&lt;i&gt;partner&lt;/i&gt;');
+    expect(surfaceHtml).not.toContain('<i>partner</i>');
+    expect(surfaceHtml).toContain('Partners remain together as one group');
+    expect(surfaceHtml).toContain(surfaced.result.surface!.totalBuriedSasaAngstrom2!.toFixed(3));
+    const querySurface = await createProteinCoordinateExperiment(complex, {contactScope:'chain',surface:{}});
+    const queryHtml = renderToStaticMarkup(<ProteinCoordinateResults experiment={querySurface} verified={false} />);
+    expect(queryHtml).toContain('Query-chain scope: no query-to-partner burial was evaluated');
+    expect(queryHtml).toContain('not compared');
     const chainOnly = await createProteinCoordinateExperiment(complex, { contactScope: 'chain' });
     const restrictedHtml = renderToStaticMarkup(<ProteinCoordinateResults experiment={chainOnly} verified={false} />);
     expect(restrictedHtml).toContain('partner contacts were not computed');

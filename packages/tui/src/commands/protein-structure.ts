@@ -28,7 +28,7 @@ Prepare settings (standalone local mmCIF; no complex/embedding metadata needed):
   --chain LABEL            explicit mmCIF label_asym_id
   --protein-start N        protein position corresponding to label_seq_id 1
   --model N                explicit model number (default 1)
-  --alt-location ID        required when selected C-alpha atoms have alternatives
+  --alt-location ID        explicit conformer; required for ambiguous selected atoms
   --source DESCRIPTION    source attribution (defaults to the mmCIF filename)
   --citation REFERENCE    optional publication, model or notebook reference
   --demo                   mark the supplied coordinates as a teaching demonstration
@@ -45,9 +45,12 @@ Analyze settings:
   --scope chain|assembly    within-chain only or compare supplied assembly partners
   --cutoff ANGSTROM         inclusive C-alpha contact cutoff (>0, <=30; default 8)
   --separation RESIDUES     minimum within-chain sequence separation (1..10000; default 3)
+  --surface                calculate solvent-accessible area from supplied heavy atoms
+  --probe-radius ANGSTROM  solvent probe radius (0..5; default 1.4; requires --surface)
+  --surface-points N       sphere samples per atom (60..9600; default 960; requires --surface)
 
 Common options:
-  --format json|residues|contacts   analyze/replay output (default json)
+  --format json|residues|contacts|surface   analyze/replay output (default json)
   --output NEW_FILE                 write a new file; existing files are never replaced
   -                                 read the single input from stdin
 
@@ -67,8 +70,16 @@ An attached alignment supplies observed diversity at exact protein positions, in
 positions without coordinates. Gaps and unknowns remain missing observations; it
 does not establish biological homology or a genomic CDS identity.
 
+--surface requires prepared local mmCIF input. It measures the selected query chain
+and, with assembly scope, the explicitly mapped partner group. The record retains
+isolated and complex solvent-accessible surface areas (SASA), total buried SASA,
+half that total as interface area, and per-residue heavy-atom coverage. Missing
+atoms are reported, never reconstructed. Probe radius and sampling resolution are
+saved and replayed. Area calculations have separate bounded atom and work limits.
+
 Checksums identify content; they do not authenticate sources. C-alpha proximity is
-not docking energy, affinity, SASA, mutation effect or host range. Missing residues,
+not docking energy, affinity, SASA, mutation effect or host range. Calculated surface
+area does not establish affinity, mutation effects or a biological assembly. Missing residues,
 atoms, chains and assembly copies are never invented.
 `;
 
@@ -81,7 +92,7 @@ interface CoordinatePreparation {
 }
 export interface ProteinStructureCommand {
   operation: ProteinStructureOperation; input: string; output?: string;
-  format: 'json' | 'residues' | 'contacts'; options: ProteinStructureOptions; preparation?: CoordinatePreparation;
+  format: 'json' | 'residues' | 'contacts' | 'surface'; options: ProteinStructureOptions; preparation?: CoordinatePreparation;
 }
 export interface ProteinStructureJob {
   operation: ProteinStructureOperation; input: { name: string; text: string }; options?: ProteinStructureOptions;
@@ -91,6 +102,7 @@ export interface ProteinStructureJob {
 }
 export interface ProteinStructureJobResult {
   content: string; residues: string | null; contacts: string | null; identity: string | null; verified: boolean;
+  surface?: string;
 }
 export type ProteinStructureJobMessage =
   | { kind: 'progress'; message: string }
@@ -131,7 +143,8 @@ export async function executeProteinStructureJob(job: ProteinStructureJob,
     if (JSON.parse(content)?.method?.id === PROTEIN_COORDINATE_METHOD.id) {
       const experiment=await replayProteinCoordinateExperiment(content);
       return {content:serializeAnalysisRecord(experiment.record),residues:exportProteinCoordinateTsv(experiment.record,'residues'),
-        contacts:exportProteinCoordinateTsv(experiment.record,'contacts'),identity:experiment.record.resultId,verified:true};
+        contacts:exportProteinCoordinateTsv(experiment.record,'contacts'),identity:experiment.record.resultId,verified:true,
+        ...(experiment.result.surface ? {surface:exportProteinCoordinateTsv(experiment.record,'surface')} : {})};
     }
     const experiment=await replayProteinStructureExperiment(content);
     return {content:serializeAnalysisRecord(experiment.record),residues:exportProteinStructureTsv(experiment.record,'residues'),
@@ -145,10 +158,12 @@ export async function executeProteinStructureJob(job: ProteinStructureJob,
       if (job.options && Object.keys(job.options).length) throw new Error('inspect validates inputs without analysis settings.');
       return {content:JSON.stringify(input,null,2),residues:null,contacts:null,identity:null,verified:false};
     }
-    progress('Computing supplied query/partner C-alpha geometry');
+    progress(job.options?.surface ? 'Computing supplied heavy-atom solvent accessibility and C-alpha geometry'
+      : 'Computing supplied query/partner C-alpha geometry');
     const experiment=await createProteinCoordinateExperiment(input,job.options ?? {});
     return {content:serializeAnalysisRecord(experiment.record),residues:exportProteinCoordinateTsv(experiment.record,'residues'),
-      contacts:exportProteinCoordinateTsv(experiment.record,'contacts'),identity:experiment.record.resultId,verified:false};
+      contacts:exportProteinCoordinateTsv(experiment.record,'contacts'),identity:experiment.record.resultId,verified:false,
+      ...(experiment.result.surface ? {surface:exportProteinCoordinateTsv(experiment.record,'surface')} : {})};
   }
   progress('Validating versioned protein reference sources and mappings');
   const reference=await parseProteinReferenceBundle(value);
@@ -197,6 +212,7 @@ export function runProteinStructureJob(job: ProteinStructureJob, signal?: AbortS
 export function parseProteinStructureCommand(args: string[]): ProteinStructureCommand|null {
   const {values,positionals}=parseArgs({args,strict:true,allowPositionals:true,options:{
     protein:{type:'string'},chain:{type:'string'},scope:{type:'string'},cutoff:{type:'string'},separation:{type:'string'},
+    surface:{type:'boolean'},'probe-radius':{type:'string'},'surface-points':{type:'string'},
     sequence:{type:'string'},'protein-start':{type:'string'},model:{type:'string'},'alt-location':{type:'string'},
     source:{type:'string'},citation:{type:'string'},demo:{type:'boolean'},partners:{type:'string'},
     alignment:{type:'string'},'alignment-target':{type:'string'},'alignment-source':{type:'string'},
@@ -210,12 +226,13 @@ export function parseProteinStructureCommand(args: string[]): ProteinStructureCo
   }
   if (!input.trim() || Object.values(values).some(value=>typeof value==='string' && !value.trim())) throw new Error('Paths and setting values must not be empty.');
   const format=values.format ?? 'json';
-  if (!['json','residues','contacts'].includes(format)) throw new Error('--format must be json, residues or contacts.');
+  if (!['json','residues','contacts','surface'].includes(format)) throw new Error('--format must be json, residues, contacts or surface.');
   if (operation==='prepare') {
     if (!values.sequence || !values.chain || values.chain==='none' || values['protein-start']===undefined) {
       throw new Error('prepare requires --sequence PROTEIN_FASTA, --chain LABEL and --protein-start N.');
     }
-    if (format!=='json' || [values.protein,values.scope,values.cutoff,values.separation].some(value=>value!==undefined)) {
+    if (format!=='json' || [values.protein,values.scope,values.cutoff,values.separation,values.surface,
+      values['probe-radius'],values['surface-points']].some(value=>value!==undefined)) {
       throw new Error('prepare emits input JSON and accepts no analysis settings.');
     }
     if ([input,values.sequence,values.alignment,values.partners].filter(value=>value==='-').length>1) throw new Error('Only one preparation input can use stdin.');
@@ -237,9 +254,11 @@ export function parseProteinStructureCommand(args: string[]): ProteinStructureCo
     values.alignment,values['alignment-target'],values['alignment-source'],values['alignment-citation'],values['alignment-demo']].some(value=>value!==undefined)) {
     throw new Error('Sequence, mapping and source options apply only to prepare; analysis and replay retain the embedded input.');
   }
-  const hasSettings=[values.protein,values.chain,values.scope,values.cutoff,values.separation].some(value=>value!==undefined);
+  const hasSettings=[values.protein,values.chain,values.scope,values.cutoff,values.separation,values.surface,
+    values['probe-radius'],values['surface-points']].some(value=>value!==undefined);
   if (operation==='inspect' && (hasSettings || format!=='json')) throw new Error('inspect accepts no analysis settings and emits reference JSON.');
   if (operation==='replay' && hasSettings) throw new Error('Replay cannot override saved protein structure settings.');
+  if (operation==='analyze' && format==='surface' && !values.surface) throw new Error('Surface TSV analysis requires --surface.');
   const options: ProteinStructureOptions={};
   if (values.protein!==undefined) options.proteinId=values.protein;
   if (values.chain!==undefined) options.chainLabelAsymId=values.chain==='none' ? null : values.chain;
@@ -254,6 +273,20 @@ export function parseProteinStructureCommand(args: string[]): ProteinStructureCo
   if (values.separation!==undefined) {
     const value=Number(values.separation); if (!Number.isSafeInteger(value)) throw new Error('--separation must be an integer.');
     options.minSequenceSeparation=value;
+  }
+  if (!values.surface && (values['probe-radius']!==undefined || values['surface-points']!==undefined)) {
+    throw new Error('--probe-radius and --surface-points require --surface.');
+  }
+  if (values.surface) {
+    const probeRadiusAngstrom=values['probe-radius']===undefined?1.4:Number(values['probe-radius']);
+    const pointsPerAtom=values['surface-points']===undefined?960:Number(values['surface-points']);
+    if (!Number.isFinite(probeRadiusAngstrom) || probeRadiusAngstrom<0 || probeRadiusAngstrom>5) {
+      throw new Error('--probe-radius must be a number from 0 to 5 Å.');
+    }
+    if (!Number.isSafeInteger(pointsPerAtom) || pointsPerAtom<60 || pointsPerAtom>9600) {
+      throw new Error('--surface-points must be an integer from 60 to 9600.');
+    }
+    options.surface={probeRadiusAngstrom,pointsPerAtom};
   }
   return {operation:operation as ProteinStructureOperation,input,format:format as ProteinStructureCommand['format'],
     output:values.output==='-'?undefined:values.output,options};
@@ -315,8 +348,10 @@ export async function runProteinStructureCommand(args: string[],io: ProteinStruc
       input:{name:command.input==='-'?'stdin protein input':basename(command.input),text:content},
       options:command.options,...(preparation?{preparation}:{})},io.signal,progress);
     check(io.signal);
-    const output=command.format==='json'?result.content+'\n':command.format==='residues'?result.residues:result.contacts;
-    if(output===null) throw new Error('TSV export requires an analyzed or replayed protein reference.');
+    const output=command.format==='json'?result.content+'\n':result[command.format];
+    if(output===null || output===undefined) throw new Error(command.format==='surface'
+      ? 'Surface TSV requires a coordinate experiment analyzed with --surface, or a saved surface experiment.'
+      : 'TSV export requires an analyzed or replayed protein reference.');
     if(destination) await writeFile(destination,output,{encoding:'utf8',flag:'wx',mode:0o600});
     else await writeStream(io.stdout,output);
     return 0;

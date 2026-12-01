@@ -17,6 +17,11 @@ import { analysisJson, createAnalysisRecord, parseAnalysisRecord, type AnalysisR
 import { parseProteinReferenceBundle, validateProteinAlignmentInput, PROTEIN_ALIGNMENT_LIMITS,
   parseProteinCoordinates, validateProteinCoordinateInput, PROTEIN_COORDINATE_LIMITS,
   type ProteinReferenceBundle, type ReferenceChain, type ProteinAlignmentInput, type ProteinCoordinateInput, type ParsedProteinCoordinates } from '../protein-reference';
+import { measureExpandedSphereSurface, PROTEIN_HEAVY_RADII, PROTEIN_SURFACE_LIMITS, standardProteinHeavyAtomNames,
+  resolveProteinSurfaceOptions, type ProteinSurfaceOptions, type ResolvedProteinSurfaceOptions,
+  type ProteinSurfaceResult, type ProteinSurfaceResidue, type ExpandedSurfaceSphere } from './protein-surface';
+export { PROTEIN_SURFACE_LIMITS, resolveProteinSurfaceOptions };
+export type { ProteinSurfaceOptions, ResolvedProteinSurfaceOptions, ProteinSurfaceResult, ProteinSurfaceResidue };
 
 /** Descriptive measurements from supplied homologs and observed coordinates.
  * The illustrative model below remains a separate, explicitly opted-in method.
@@ -30,10 +35,13 @@ export interface ProteinStructureOptions {
   contactScope?: 'chain' | 'assembly';
   contactCutoffAngstrom?: number;
   minSequenceSeparation?: number;
+  /** Opt-in observed-heavy-atom SASA for explicit local mmCIF input only. */
+  surface?: ProteinSurfaceOptions;
 }
 export interface ResolvedProteinStructureOptions {
   proteinId: string; chainLabelAsymId: string | null; contactScope: 'chain' | 'assembly';
   contactCutoffAngstrom: number; minSequenceSeparation: number;
+  surface?: ResolvedProteinSurfaceOptions;
 }
 export type ReferenceChainCoordinate = ReferenceChain['coordinates'][number];
 export interface ResidueIdentity {
@@ -244,7 +252,7 @@ function proteinJsonBudget(value: unknown, limit: number, pretty = false): void 
   visit(value, 0);
 }
 function proteinOptionKeys(options: unknown): asserts options is ProteinStructureOptions {
-  if (!proteinObject(options) || Object.keys(options).some(key => !['proteinId', 'chainLabelAsymId', 'contactScope', 'contactCutoffAngstrom', 'minSequenceSeparation'].includes(key))) {
+  if (!proteinObject(options) || Object.keys(options).some(key => !['proteinId', 'chainLabelAsymId', 'contactScope', 'contactCutoffAngstrom', 'minSequenceSeparation', 'surface'].includes(key))) {
     throw new Error('Unsupported protein structure options.');
   }
 }
@@ -254,6 +262,7 @@ function proteinOptionKeys(options: unknown): asserts options is ProteinStructur
  */
 export function resolveProteinStructureOptions(reference: ProteinReferenceBundle, options: ProteinStructureOptions = {}): ResolvedProteinStructureOptions {
   proteinOptionKeys(options);
+  if (options.surface !== undefined) throw new Error('Surface area requires a local mmCIF heavy-atom input; C-alpha reference snapshots cannot supply it.');
   const proteinId = options.proteinId === undefined ? reference.cds.proteinId : options.proteinId;
   if (typeof proteinId !== 'string' || !reference.proteins.some(protein => protein.id === proteinId)) throw new Error('Choose a protein ID present in the reference snapshot.');
   const chains = reference.chains.filter(chain => chain.proteinId === proteinId);
@@ -452,8 +461,11 @@ export const ALIGNED_PROTEIN_COORDINATE_METHOD = { id: PROTEIN_COORDINATE_METHOD
   implementation: 'TypeScript exact complete-target MSA correspondence, unweighted observed-column Shannon entropy, and shared C-alpha geometry for one explicit mmCIF chain/model/alternate location' } as const;
 export const PARTNER_PROTEIN_COORDINATE_METHOD = { id: PROTEIN_COORDINATE_METHOD.id, version: '3',
   implementation: 'TypeScript exact supplied query/partner polymer mappings in one mmCIF document/model; shared intra/interchain C-alpha geometry; optional exact query-target MSA diversity' } as const;
-export function proteinCoordinateMethod(input: ProteinCoordinateInput) {
-  return input.partners ? PARTNER_PROTEIN_COORDINATE_METHOD : input.alignment ? ALIGNED_PROTEIN_COORDINATE_METHOD : PROTEIN_COORDINATE_METHOD;
+export const PROTEIN_COORDINATE_SURFACE_METHOD = { id: PROTEIN_COORDINATE_METHOD.id, version: '4',
+  implementation: 'Mapped same-frame mmCIF C-alpha geometry and optional exact MSA; observed canonical heavy-atom Shrake-Rupley Fibonacci SASA with Bondi radii; explicit query-versus-partner-group buried-area conventions' } as const;
+export function proteinCoordinateMethod(input: ProteinCoordinateInput, options: Pick<ProteinStructureOptions, 'surface'> = {}) {
+  return options.surface !== undefined ? PROTEIN_COORDINATE_SURFACE_METHOD
+    : input.partners ? PARTNER_PROTEIN_COORDINATE_METHOD : input.alignment ? ALIGNED_PROTEIN_COORDINATE_METHOD : PROTEIN_COORDINATE_METHOD;
 }
 export interface ProteinCoordinateResult {
   protein: { id: string; description: string; length: number };
@@ -463,6 +475,7 @@ export interface ProteinCoordinateResult {
     coordinateResidues: number; unmappedResidues: number; compared: boolean; contacts: number | null }>;
   residues: ProteinStructureResult['residues'];
   contacts: ProteinStructureResult['contacts'];
+  surface?: ProteinSurfaceResult;
   coverage: { proteinResidues: number; coordinateResidues: number; unmappedResidues: number; intrachainContacts: number;
     alignmentResidues?: number; entropyResidues?: number; insufficientAlignmentResidues?: number;
     coordinateAndEntropyResidues?: number; partnerChains?: number; partnerCoordinateResidues?: number;
@@ -476,9 +489,16 @@ const PROTEIN_COORDINATE_REFERENCE = { id: 'supplied-mmcif-coordinate-convention
   description: 'wwPDB PDBx/mmCIF coordinate conventions: https://mmcif.wwpdb.org/docs/user-guide/resources/coordinate_section.html . label_seq_id includes missing polymer residues; auth_seq_id and insertion codes are retained labels. Only the explicit chain/model/alternate location is compared.' };
 const PARTNER_PROTEIN_COORDINATE_REFERENCE = { id: 'supplied-mmcif-partner-conventions', version: '1',
   description: 'All explicit query and partner chains share the same original mmCIF data block and model. Each protein sequence, polymer offset and alternate selection is validated independently. Assembly scope compares query-to-partner C-alpha pairs only; no biological assembly operators or symmetry mates are generated.' };
-function proteinCoordinateReferences(input: ProteinCoordinateInput) {
+const PROTEIN_SURFACE_REFERENCES = [
+  { id: 'shrake-rupley-sasa', version: '1973-fibonacci-midpoint-1',
+    description: 'Shrake & Rupley, doi:10.1016/0022-2836(73)90011-9; independent deterministic spherical point quadrature on expanded heavy-atom spheres. Midpoint Fibonacci z=1-2(i+0.5)/N, azimuth=pi(3-sqrt(5))*i; strict interior occlusion.' },
+  { id: 'bondi-heavy-radii', version: '1964-CNOS-1',
+    description: 'Bondi, doi:10.1021/j100785a001: C=1.70, N=1.55, O=1.52, S=1.80 Angstroms. Explicitly omit H/D and noncanonical atoms; no relative-accessibility normalization or implicit hydrogen radius inflation.' },
+];
+function proteinCoordinateReferences(input: ProteinCoordinateInput, options: Pick<ProteinStructureOptions, 'surface'> = {}) {
   return [PROTEIN_COORDINATE_REFERENCE, ...(input.alignment ? [PROTEIN_ALIGNMENT_REFERENCE] : []),
-    ...(input.partners ? [PARTNER_PROTEIN_COORDINATE_REFERENCE] : [])];
+    ...(input.partners ? [PARTNER_PROTEIN_COORDINATE_REFERENCE] : []),
+    ...(options.surface !== undefined ? PROTEIN_SURFACE_REFERENCES : [])];
 }
 const PROTEIN_COORDINATE_LIMITATIONS = [
   'The structure, protein sequence, source attribution and polymer offset are supplied locally. Residue agreement checks that explicit mapping; it does not identify an accession, establish homology or verify a current genomic CDS.',
@@ -509,14 +529,93 @@ export function resolveProteinCoordinateOptions(input: ProteinCoordinateInput, c
   const minSequenceSeparation = config.minSequenceSeparation === undefined ? 3 : config.minSequenceSeparation;
   if (typeof contactCutoffAngstrom !== 'number' || !Number.isFinite(contactCutoffAngstrom) || contactCutoffAngstrom <= 0 || contactCutoffAngstrom > 30) throw new Error('Contact cutoff must be greater than zero and at most 30 Angstroms.');
   if (!Number.isSafeInteger(minSequenceSeparation) || minSequenceSeparation < 1 || minSequenceSeparation > 10_000) throw new Error('Minimum sequence separation must be an integer from 1 to 10,000 residues.');
-  return { proteinId: input.protein.id, chainLabelAsymId: input.structure.labelAsymId, contactScope, contactCutoffAngstrom, minSequenceSeparation };
+  return { proteinId: input.protein.id, chainLabelAsymId: input.structure.labelAsymId, contactScope, contactCutoffAngstrom, minSequenceSeparation,
+    ...(config.surface !== undefined ? { surface: resolveProteinSurfaceOptions(config.surface) } : {}) };
+}
+
+function mappedProteinSurface(parsed: ParsedProteinCoordinates, options: ResolvedProteinStructureOptions,
+  signal?: AbortSignal): ProteinSurfaceResult {
+  const settings = options.surface!;
+  const selected = [{ protein: parsed.input.protein, chain: parsed.chain, heavyAtoms: parsed.heavyAtoms!,
+    heavyAtomSelection: parsed.heavyAtomSelection!, component: 'query' as const },
+  ...(options.contactScope === 'assembly' ? (parsed.partners ?? []).map(partner => ({ ...partner,
+    heavyAtoms: partner.heavyAtoms!, heavyAtomSelection: partner.heavyAtomSelection!, component: 'partners' as const }))
+    .sort((a, b) => a.chain.labelAsymId < b.chain.labelAsymId ? -1 : a.chain.labelAsymId > b.chain.labelAsymId ? 1 : 0) : [])];
+  const atomCount = selected.reduce((total, item) => total + item.heavyAtoms.length, 0);
+  if (atomCount > PROTEIN_SURFACE_LIMITS.atoms) throw new Error('Surface calculation exceeds 32,768 selected heavy atoms across the evaluated chains.');
+  const spheres: ExpandedSurfaceSphere[] = [], atoms: Array<{ row: ProteinSurfaceResidue; atomName: string }> = [];
+  const residues: ProteinSurfaceResidue[] = [];
+  let expectedStandardHeavyAtoms = 0;
+  for (const item of selected) {
+    proteinActive(signal);
+    for (const aminoAcid of item.protein.sequence) expectedStandardHeavyAtoms += standardProteinHeavyAtomNames(aminoAcid).length;
+    const byResidue = new Map<number, ProteinSurfaceResidue>();
+    for (const atom of item.heavyAtoms) {
+      let row = byResidue.get(atom.labelSeqId);
+      if (!row) {
+        row = { proteinId: item.protein.id, labelAsymId: item.chain.labelAsymId, authAsymId: item.chain.authAsymId,
+          proteinPosition: item.chain.start + atom.labelSeqId - 1, labelSeqId: atom.labelSeqId,
+          authSeqId: atom.authSeqId, insertionCode: atom.insertionCode, aminoAcid: atom.aminoAcid, component: item.component,
+          observedHeavyAtoms: 0, expectedStandardHeavyAtoms: standardProteinHeavyAtomNames(atom.aminoAcid).length,
+          observedStandardHeavyAtoms: 0, missingAtomNames: [...standardProteinHeavyAtomNames(atom.aminoAcid)], terminalOxygens: 0,
+          isolatedSasaAngstrom2: 0, complexSasaAngstrom2: 0, buriedSasaAngstrom2: 0 };
+        byResidue.set(atom.labelSeqId, row); residues.push(row);
+      }
+      row.observedHeavyAtoms++;
+      if (atom.atomName === 'OXT') row.terminalOxygens++;
+      else { row.observedStandardHeavyAtoms++; row.missingAtomNames = row.missingAtomNames.filter(name => name !== atom.atomName); }
+      atoms.push({ row, atomName: atom.atomName });
+      spheres.push({ x: atom.x, y: atom.y, z: atom.z, radius: PROTEIN_HEAVY_RADII[atom.element] + settings.probeRadiusAngstrom,
+        component: item.component === 'query' ? 0 : 1 });
+    }
+  }
+  const areas = measureExpandedSphereSurface(spheres, settings.pointsPerAtom, signal);
+  for (let i = 0; i < atoms.length; i++) {
+    atoms[i].row.isolatedSasaAngstrom2 += areas.isolated[i];
+    atoms[i].row.complexSasaAngstrom2 += areas.complex[i];
+    atoms[i].row.buriedSasaAngstrom2 += areas.isolated[i] - areas.complex[i];
+  }
+  let queryIsolatedSasaAngstrom2 = 0, partnerArea = 0, complexSasaAngstrom2 = 0, buried = 0;
+  for (const row of residues) {
+    if (row.component === 'query') queryIsolatedSasaAngstrom2 += row.isolatedSasaAngstrom2;
+    else partnerArea += row.isolatedSasaAngstrom2;
+    complexSasaAngstrom2 += row.complexSasaAngstrom2;
+    buried += row.buriedSasaAngstrom2;
+  }
+  const assembly = options.contactScope === 'assembly';
+  const proteinResidues = selected.reduce((total, item) => total + item.protein.sequence.length, 0);
+  const incompleteResidues = residues.filter(row => row.missingAtomNames.length > 0).length;
+  return {
+    algorithm: 'shrake-rupley-fibonacci', radii: 'bondi-1964-heavy', scope: options.contactScope, ...settings,
+    queryIsolatedSasaAngstrom2, partnersIsolatedSasaAngstrom2: assembly ? partnerArea : null, complexSasaAngstrom2,
+    totalBuriedSasaAngstrom2: assembly ? buried : null, interfaceAreaAngstrom2: assembly ? buried / 2 : null, residues,
+    coverage: { selectedChains: selected.length, proteinResidues, residuesWithHeavyAtoms: residues.length,
+      missingResidues: proteinResidues - residues.length, completeResidues: residues.length - incompleteResidues, incompleteResidues,
+      heavyAtoms: atomCount, expectedStandardHeavyAtoms,
+      observedStandardHeavyAtoms: residues.reduce((total, row) => total + row.observedStandardHeavyAtoms, 0),
+      terminalOxygens: residues.reduce((total, row) => total + row.terminalOxygens, 0),
+      hydrogensOmitted: selected.reduce((total, item) => total + item.heavyAtomSelection.hydrogensOmitted, 0),
+      zeroOccupancyAtoms: selected.reduce((total, item) => total + item.heavyAtomSelection.zeroOccupancyAtoms, 0),
+      omittedAlternateAtoms: selected.reduce((total, item) => total + item.heavyAtomSelection.omittedAlternateAtoms, 0) },
+    limitations: [
+      'Areas are in square Angstroms for the exact selected observed canonical protein heavy atoms. Bondi C/N/O/S radii are expanded by the recorded probe radius; H/D, other chains, ligands, waters and unsupplied atoms are absent from the calculation.',
+      'Missing residues and missing standard heavy atoms are counted. Coordinates, side chains, terminal oxygens and biological assembly operators are never generated. Complete residue coverage means only the named standard heavy atoms are present, not complete termini, hydrogens or a validated biological structure.',
+      'SASA is deterministic finite spherical-point quadrature. Resolution and orientation can affect areas; these are approximations, with no calibrated numerical error interval or relative-accessibility percentage. Probe radius zero measures the supplied van der Waals sphere union.',
+      'Selected positive fractional occupancies are retained without weighting their geometric occlusion. Alternate conformers are selected explicitly; the calculation does not average an ensemble, relax coordinates or establish physical accessibility of enclosed cavities.',
+      assembly
+        ? 'Query-alone and partner-group-alone areas use unchanged coordinates. All supplied partner chains remain together when the query is removed. Total buried SASA is their summed area minus complex area; interface area is explicitly half that total. Neither quantity is binding energy, affinity, biological interaction, a mutation effect or host range.'
+        : 'Only the query chain was evaluated. Per-residue isolated and complex values are the same selected atom set; intercomponent buried and interface totals are unavailable. Uncompared chains cannot establish zero interface area.',
+      'The selected document, model, chain mappings and source attribution remain user-supplied. Geometric areas do not validate an experimental structure or turn predicted coordinates into measured structural evidence.',
+    ],
+  };
 }
 
 export async function createProteinCoordinateExperiment(value: unknown, config: ProteinStructureOptions = {}, signal?: AbortSignal): Promise<ProteinCoordinateExperiment> {
   proteinActive(signal);
   proteinJsonBudget(value, PROTEIN_COORDINATE_LIMITS.bytes);
-  const parsed = parseProteinCoordinates(value), { input, chain, selection } = parsed;
-  const options = resolveProteinCoordinateOptions(input, config);
+  const input = validateProteinCoordinateInput(value), options = resolveProteinCoordinateOptions(input, config);
+  const parsed = parseProteinCoordinates(input, options.surface ? { heavyAtoms: options.contactScope === 'assembly' ? 'all' : 'query' } : {});
+  const { chain, selection } = parsed;
   const partners = parsed.partners ?? [];
   const geometry = mappedProteinGeometry(input.protein.sequence, chain,
     options.contactScope === 'assembly' ? partners.map(partner => partner.chain) : [], options, signal);
@@ -548,6 +647,7 @@ export async function createProteinCoordinateExperiment(value: unknown, config: 
         ? geometry.contacts.filter(contact => contact.kind === 'interchain' && contact.partner.labelAsymId === partner.chain.labelAsymId).length : null,
     })) } : {}),
     residues: geometry.residues, contacts: geometry.contacts,
+    ...(options.surface ? { surface: mappedProteinSurface(parsed, options, signal) } : {}),
     coverage: { proteinResidues: input.protein.sequence.length, coordinateResidues: geometry.coordinateResidues,
       unmappedResidues: input.protein.sequence.length - geometry.coordinateResidues, intrachainContacts: geometry.intrachainContacts,
       ...(input.partners ? { partnerChains: partners.length,
@@ -563,14 +663,17 @@ export async function createProteinCoordinateExperiment(value: unknown, config: 
       ? 'Interchain contacts compare the query chain with each explicitly supplied partner. Partner-to-partner pairs are not evaluated; proximity is descriptive geometry, not evidence of biological interaction or a complete biological assembly.'
       : 'Only query-chain geometry was requested. Partner mappings are validated and retained, but interchain neighbor counts and partner contact counts are unavailable, not zero.');
   }
-  const field = { label: 'Supplied mmCIF C-alpha geometry at explicitly mapped protein positions', value: analysisJson(result),
+  if (result.surface) result.limitations.push(...result.surface.limitations);
+  const field = { label: options.surface
+    ? 'Supplied mmCIF C-alpha geometry and observed-heavy-atom solvent accessibility'
+    : 'Supplied mmCIF C-alpha geometry at explicitly mapped protein positions', value: analysisJson(result),
     units: 'records' as const, coverage: { available: geometry.coordinateResidues, total: input.protein.sequence.length, unit: 'residues' as const },
     limitations: result.limitations };
   const demo = input.source.kind === 'demo' || input.alignment?.input.source.kind === 'demo';
   const alignmentField = { label: 'Supplied alignment diversity mapped to the complete coordinate protein', value: analysisJson(alignment ?? null),
     units: 'records' as const, coverage: { available: entropyResidues, total: input.protein.sequence.length, unit: 'residues' as const },
     limitations: result.limitations };
-  const recordOptions = { method: proteinCoordinateMethod(input),
+  const recordOptions = { method: proteinCoordinateMethod(input, options),
     inputs: [{ id: 'coordinates', accession: null, source: input.source.kind,
       description: input.partners
         ? 'Exact local mmCIF, query and partner protein sequences with explicit chain mappings in one coordinate frame/model, plus any separately attributed exact query-target MSA. No deposited-complex or genomic identity is implied.'
@@ -578,7 +681,7 @@ export async function createProteinCoordinateExperiment(value: unknown, config: 
         ? 'Exact local mmCIF, protein sequence, explicit coordinate selection and offset, plus the separately attributed MSA and exact selected target. No deposited-complex or genomic identity is implied.'
         : 'Exact local mmCIF text, supplied protein sequence, explicit chain/model/alternate-location selection and polymer-to-protein offset. No deposited-complex or genome identity is implied.',
       data: analysisJson(input) }], parameters: { ...options }, seed: null,
-    references: proteinCoordinateReferences(input), fields: {
+    references: proteinCoordinateReferences(input, options), fields: {
       geometry: demo ? { ...field, kind: 'demo' as const,
         assumptions: [alignment ? 'The user identified the coordinates or attached alignment as a teaching demonstration.'
           : 'The user explicitly identified this supplied coordinate input as a teaching demonstration.'] }
@@ -602,8 +705,9 @@ export async function replayProteinCoordinateExperiment(content: string, signal?
   const saved = await parseAnalysisRecord(content, { methodId: PROTEIN_COORDINATE_METHOD.id });
   if (saved.seed !== null || saved.inputs.length !== 1 || saved.inputs[0].id !== 'coordinates') throw new Error('Local mmCIF method, references, seed or input contract differs.');
   const input = validateProteinCoordinateInput(saved.inputs[0].data);
-  if (proteinCanonical(saved.method) !== proteinCanonical(proteinCoordinateMethod(input)) ||
-      proteinCanonical(saved.references) !== proteinCanonical(proteinCoordinateReferences(input))) {
+  const options = resolveProteinCoordinateOptions(input, saved.parameters);
+  if (proteinCanonical(saved.method) !== proteinCanonical(proteinCoordinateMethod(input, options)) ||
+      proteinCanonical(saved.references) !== proteinCanonical(proteinCoordinateReferences(input, options))) {
     throw new Error('Local mmCIF method, references or attached alignment contract differs.');
   }
   const fresh = await createProteinCoordinateExperiment(input, saved.parameters, signal);
@@ -614,7 +718,7 @@ export async function replayProteinCoordinateExperiment(content: string, signal?
 }
 
 /** Use only records returned by the producer or a fresh accepted replay. */
-export function exportProteinCoordinateTsv(record: AnalysisRecord, section: 'residues' | 'contacts' = 'residues'): string {
+export function exportProteinCoordinateTsv(record: AnalysisRecord, section: 'residues' | 'contacts' | 'surface' = 'residues'): string {
   proteinJsonBudget(record, 10 * 1024 * 1024, true);
   const result = record.fields.geometry?.value as unknown as ProteinCoordinateResult;
   if (record.inputs.length !== 1 ||
@@ -622,7 +726,9 @@ export function exportProteinCoordinateTsv(record: AnalysisRecord, section: 'res
     throw new Error('Expected a produced or replayed local mmCIF geometry result.');
   }
   const input = validateProteinCoordinateInput(record.inputs[0].data);
-  if (proteinCanonical(record.method) !== proteinCanonical(proteinCoordinateMethod(input))) throw new Error('Local mmCIF export method differs from its input contract.');
+  const options = resolveProteinCoordinateOptions(input, record.parameters);
+  if (proteinCanonical(record.method) !== proteinCanonical(proteinCoordinateMethod(input, options))) throw new Error('Local mmCIF export method differs from its input contract.');
+  if (!!options.surface !== !!result.surface) throw new Error('Local mmCIF surface output differs from its method/settings contract.');
   const comments = ['# method=' + record.method.id + '; version=' + record.method.version + '; result=' + record.resultId + '; inputSha256=' + record.inputs[0].sha256,
     '# protein=' + proteinCanonical(result.protein) + '; selection=' + proteinCanonical(result.structure) + '; options=' + proteinCanonical(record.parameters),
     '# source_attribution=' + proteinCanonical(input.source),
@@ -630,7 +736,13 @@ export function exportProteinCoordinateTsv(record: AnalysisRecord, section: 'res
     ...(input.alignment ? ['# alignment_target=' + proteinCanonical(input.alignment.proteinId) + '; alignment_source_attribution=' + proteinCanonical(input.alignment.input.source),
       '# Alignment columns are one-based; canonical residues contribute to observed counts. Gaps and X/B/Z/J are missing observations; empty entropy is unavailable, not zero.'] : []),
     '# Protein and label sequence positions are one-based. Author numbers and insertion codes are labels, not sequence offsets. Empty cells mean no supplied coordinate/comparison.',
-    input.partners
+    ...(result.surface ? [
+      '# surface_summary=' + proteinCanonical(Object.fromEntries(Object.entries(result.surface).filter(([key]) => key !== 'residues' && key !== 'limitations'))),
+      '# SASA units are square Angstroms. Isolated means query alone or the complete partner group without query. Total buried SASA sums both lost surfaces; interface area is half that total. No relative-area normalization or binding inference is made.',
+    ] : []),
+    result.surface
+      ? '# C-alpha contact distances and selected-heavy-atom SASA are separate geometric calculations. Missing atoms, biological assembly operators and symmetry mates are not generated.'
+      : input.partners
       ? '# Distances are supplied-frame C-alpha separations in Angstroms. Interchain pairs compare the query with explicit partners only; no assembly operators, all-atom or binding inference is implied.'
       : '# Distances are within-chain C-alpha separations in Angstroms; no all-atom, assembly, binding or experimental-accuracy claim is implied.',
     '# limitations=' + proteinCanonical(result.limitations)];
@@ -654,6 +766,17 @@ export function exportProteinCoordinateTsv(record: AnalysisRecord, section: 'res
           alignment?.unknown ?? null, alignment?.counts ? proteinCanonical(alignment.counts) : null, alignment?.entropyBits ?? null);
       });
     }
+    if (result.surface) {
+      const surfaceRows = new Map(result.surface.residues.filter(row => row.component === 'query').map(row => [row.proteinPosition, row]));
+      header.push('observed_heavy_atoms', 'expected_standard_heavy_atoms', 'observed_standard_heavy_atoms', 'missing_heavy_atom_names',
+        'terminal_oxygens', 'isolated_sasa_angstrom2', 'complex_sasa_angstrom2', 'buried_sasa_angstrom2');
+      rows.forEach((cells, index) => {
+        const surface = surfaceRows.get(result.residues[index].position);
+        cells.push(surface?.observedHeavyAtoms ?? null, surface?.expectedStandardHeavyAtoms ?? null, surface?.observedStandardHeavyAtoms ?? null,
+          surface ? proteinCanonical(surface.missingAtomNames) : null, surface?.terminalOxygens ?? null,
+          surface?.isolatedSasaAngstrom2 ?? null, surface?.complexSasaAngstrom2 ?? null, surface?.buriedSasaAngstrom2 ?? null);
+      });
+    }
   } else if (section === 'contacts') {
     header = ['query_protein', 'query_label_chain', 'query_author_chain', 'query_protein_position_1based', 'query_label_seq_id', 'query_auth_seq_id', 'query_insertion_code', 'query_amino_acid',
       'partner_protein', 'partner_label_chain', 'partner_author_chain', 'partner_protein_position_1based', 'partner_label_seq_id', 'partner_auth_seq_id', 'partner_insertion_code', 'partner_amino_acid', 'distance_angstrom'];
@@ -663,7 +786,16 @@ export function exportProteinCoordinateTsv(record: AnalysisRecord, section: 'res
       header.unshift('kind');
       rows.forEach((row, index) => { row.unshift(result.contacts[index].kind); });
     }
-  } else throw new Error('Choose residues or contacts for local mmCIF TSV export.');
+  } else if (section === 'surface') {
+    if (!result.surface) throw new Error('Surface TSV requires a produced or replayed opt-in heavy-atom surface result.');
+    header = ['component', 'protein', 'label_chain', 'author_chain', 'protein_position_1based', 'label_seq_id', 'auth_seq_id',
+      'insertion_code', 'amino_acid', 'observed_heavy_atoms', 'expected_standard_heavy_atoms', 'observed_standard_heavy_atoms',
+      'missing_heavy_atom_names', 'terminal_oxygens', 'isolated_sasa_angstrom2', 'complex_sasa_angstrom2', 'buried_sasa_angstrom2'];
+    rows = result.surface.residues.map(row => [row.component, row.proteinId, row.labelAsymId, row.authAsymId, row.proteinPosition,
+      row.labelSeqId, row.authSeqId, row.insertionCode, row.aminoAcid, row.observedHeavyAtoms, row.expectedStandardHeavyAtoms,
+      row.observedStandardHeavyAtoms, proteinCanonical(row.missingAtomNames), row.terminalOxygens,
+      row.isolatedSasaAngstrom2, row.complexSasaAngstrom2, row.buriedSasaAngstrom2]);
+  } else throw new Error('Choose residues, contacts or surface for local mmCIF TSV export.');
   return [...comments, header.join('\t'), ...rows.map(row => row.map(proteinTsvCell).join('\t'))].join('\n') + '\n';
 }
 
