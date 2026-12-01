@@ -2,12 +2,12 @@
 import {
   COMPATIBILITY_LIMITS, createCompatibilityExperiment, replayCompatibilityExperiment,
   validateCompatibilityInput, resolveCompatibilityOptions, validateCompatibilityExperiment,
-  type CompatibilityInput, type CompatibilityOptions, type CompatibilityExperiment,
+  type CompatibilityInput, type CompatibilityRequestOptions, type CompatibilityExperiment,
 } from '../../../core/src/analysis/alignment-compatibility';
 import { analysisJson, serializeAnalysisRecord } from '../../../core/src/analysis-result';
 
 export type AlignmentCompatibilityRequest =
-  | { kind: 'analyze'; input: CompatibilityInput; options?: CompatibilityOptions }
+  | { kind: 'analyze'; input: CompatibilityInput; options?: CompatibilityRequestOptions }
   | { kind: 'replay'; content: string };
 export interface AlignmentCompatibilityWork extends CompatibilityExperiment { verified: boolean }
 export type AlignmentCompatibilityMessage = { kind: 'progress'; phase: string }
@@ -24,7 +24,9 @@ export async function executeCompatibilityRequest(request: AlignmentCompatibilit
     return { ...await replayCompatibilityExperiment(request.content), verified: true };
   }
   if (request?.kind !== 'analyze') throw new Error('Unsupported aligned-site compatibility operation.');
-  progress('Validating exact aligned DNA and counting all four haplotypes for every eligible pair');
+  progress(request.options?.minimumRecombination
+    ? 'Counting exact haplotypes and finding disjoint witness intervals for the conditional recombination lower bound'
+    : 'Validating exact aligned DNA and counting all four haplotypes for every eligible pair');
   return { ...await createCompatibilityExperiment(request.input, request.options), verified: false };
 }
 const abort = () => new DOMException('Aligned-site analysis cancelled', 'AbortError');
@@ -59,7 +61,7 @@ function checkedWork(value: AlignmentCompatibilityWork, request: AlignmentCompat
   const same = (left: unknown, right: unknown) => JSON.stringify(analysisJson(left)) === JSON.stringify(analysisJson(right));
   if (request.kind === 'analyze') {
     if (value.verified || !same(validateCompatibilityInput(request.input), input)
-        || !same(resolveCompatibilityOptions(request.options, result.alignmentColumns), options)) throw new Error('Compatibility worker returned a different source or interval.');
+        || !same(resolveCompatibilityOptions(request.options, result.alignmentColumns), options)) throw new Error('Compatibility worker returned a different source, interval or inference policy.');
   } else if (request.kind === 'replay') {
     if (!value.verified || typeof request.content !== 'string' || request.content.length > COMPATIBILITY_LIMITS.recordBytes
         || serializeAnalysisRecord(JSON.parse(request.content.replace(/^\uFEFF/, ''))) !== serializeAnalysisRecord(record)) throw new Error('Compatibility worker returned a different saved experiment.');
@@ -133,7 +135,9 @@ export class AlignmentCompatibilitySession {
       if (!current()) return false;
       this.publish({ accepted: value, notice: value.verified
         ? 'Fresh aligned-site calculation matches the complete saved experiment. Verified replay.'
-        : 'Exact aligned-site evidence calculated. Review coverage and the four haplotype counts.' });
+        : value.options.minimumRecombination
+          ? 'Exact aligned-site evidence and the conditional recombination lower bound calculated. Review the assumptions, coverage and witness intervals.'
+          : 'Exact aligned-site evidence calculated. Review coverage and the four haplotype counts.' });
       return true;
     } catch (cause) {
       if (current()) this.publish({ error: cause instanceof Error ? cause.message : String(cause) });

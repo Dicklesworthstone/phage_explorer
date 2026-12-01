@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PassThrough, Readable, Writable } from 'node:stream';
 import { createAnalysisRecord, parseAnalysisRecord, serializeAnalysisRecord } from '../../../core/src/analysis-result';
-import { createCompatibilityExperiment, exportCompatibilityPairsTsv, replayCompatibilityExperiment, type CompatibilityInput,
+import { createCompatibilityExperiment, exportCompatibilityPairsTsv, exportCompatibilityRecombinationTsv, replayCompatibilityExperiment, type CompatibilityInput,
   type CompatibilityResult } from '../../../core/src/analysis/alignment-compatibility';
 import { executeCompatibilityJob, parseCompatibilityCommand, runCompatibilityCommand, runCompatibilityJob,
   type CompatibilityJob } from './alignment-compatibility';
@@ -61,6 +61,15 @@ describe('native exact aligned-DNA compatibility', () => {
     assert.throws(() => parseCompatibilityCommand(['replay', '-', '--start', '2', '--end', '4']), /override/);
     assert.throws(() => parseCompatibilityCommand(['replay', '-', '--source-kind', 'demo']), /override/);
     assert.throws(() => parseCompatibilityCommand(['analyze', '-', '--output', ' ']), /empty/);
+    assert.deepEqual(parseCompatibilityCommand(['analyze', '-', '--minimum-recombination']),
+      { operation: 'analyze', input: '-', output: undefined, options: { minimumRecombination: true }, format: 'json' });
+    assert.deepEqual(parseCompatibilityCommand(['analyze', '-', '--start', '2', '--end', '4', '--minimum-recombination', '--format', 'recombination']),
+      { operation: 'analyze', input: '-', output: undefined, options: { start: 2, end: 4, minimumRecombination: true }, format: 'recombination' });
+    assert.throws(() => parseCompatibilityCommand(['analyze', '-', '--format', 'recombination']), /requires --minimum-recombination/);
+    assert.throws(() => parseCompatibilityCommand(['analyze', '-', '--minimum-recombination', '--minimum-recombination']), /duplicate/);
+    for (const operation of ['prepare', 'inspect', 'replay']) {
+      assert.throws(() => parseCompatibilityCommand([operation, '-', '--minimum-recombination']), /Unsupported|override/);
+    }
   });
 
   it('prepares exact UTF-8 source text and inspects dimensions without pair analysis or raw sequences', async () => {
@@ -128,6 +137,57 @@ describe('native exact aligned-DNA compatibility', () => {
     assert.equal(await runCompatibilityCommand(['replay', '-', '--output', destination], streams), 1);
     assert.match(streams.errors(), /Fresh aligned-site calculation differs/); assert.equal(streams.output(), '');
     await assert.rejects(stat(destination), /ENOENT/);
+  });
+
+  it('prepares and analyzes conditional R_m through the real launcher, then replays original-coordinate witnesses', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'phage-recombination-cli-'));
+    // Four alternating split columns have four incompatible pairs but need
+    // three distinct intervening cuts. Monomorphic C columns preserve gaps.
+    const rows = ['AAAA', 'AGAG', 'GAGA', 'GGGG'];
+    const exactFasta = rows.map((row, index) => '>t' + index + '\r\nC' + [...row].join('C') + 'C\r\n').join('');
+    const prepared = await processRun(['prepare', '-', ...prepareOptions], directory, exactFasta);
+    assert.equal(prepared.code, 0, prepared.stderr);
+    assert.equal(JSON.parse(prepared.stdout).alignment.fasta, exactFasta);
+    const analyzed = await processRun(['analyze', '-', '--minimum-recombination'], directory, prepared.stdout);
+    assert.equal(analyzed.code, 0, analyzed.stderr);
+    const experiment = await replayCompatibilityExperiment(analyzed.stdout), bound = experiment.result.minimumRecombination!;
+    assert.equal(experiment.record.method.version, '2');
+    assert.deepEqual(experiment.options, { start: 0, end: 9, minimumRecombination: true });
+    assert.equal(experiment.result.coverage.incompatiblePairs, 4);
+    assert.equal(bound.lowerBound, 3);
+    assert.deepEqual(bound.witnesses.map(witness => [witness.leftColumn, witness.rightColumn]), [[1, 3], [3, 5], [5, 7]]);
+    const table = await processRun(['replay', '-', '--format', 'recombination'], directory, analyzed.stdout);
+    assert.equal(table.code, 0, table.stderr);
+    assert.equal(table.stdout, exportCompatibilityRecombinationTsv(experiment));
+    assert.match(table.stdout, /status=available; lower_bound=3/);
+    assert.deepEqual(table.stdout.split('\n').filter(line => /^\d/.test(line)).map(line => line.split('\t').slice(0, 3)),
+      [['1', '2', '4'], ['2', '4', '6'], ['3', '6', '8']]);
+    const { replayAnalysisRecord } = await import('../../../core/src/analysis-replay');
+    const shared = await replayAnalysisRecord(analyzed.stdout, 'json');
+    assert.deepEqual(shared.record, experiment.record);
+    assert.equal(shared.exportText, serializeAnalysisRecord(experiment.record));
+  }, 15000);
+
+  it('exports unavailable bounds explicitly and rejects v1 witness export or rehashed R_m forgery', async () => {
+    const insufficient = io(inputText);
+    assert.equal(await runCompatibilityCommand(['analyze', '-', '--start', '2', '--end', '3', '--minimum-recombination', '--format', 'recombination'], insufficient), 0, insufficient.errors());
+    assert.match(insufficient.output(), /status=insufficient-sites; lower_bound=unavailable/);
+    assert.equal(insufficient.output().split('\n').filter(line => /^\d/.test(line)).length, 0);
+    const legacy = await createCompatibilityExperiment(input);
+    await assert.rejects(runCompatibilityJob({ operation: 'replay', content: serializeAnalysisRecord(legacy.record), format: 'recombination' }), /opt-in/);
+    const experiment = await createCompatibilityExperiment(input, { minimumRecombination: true });
+    const edited = structuredClone(experiment.record);
+    (edited.fields.compatibility.value as unknown as CompatibilityResult).minimumRecombination!.lowerBound = 7;
+    const forged = await createAnalysisRecord(edited), streams = io(serializeAnalysisRecord(forged));
+    const directory = await mkdtemp(join(tmpdir(), 'phage-recombination-forged-')), destination = join(directory, 'never-published.tsv');
+    assert.equal(await runCompatibilityCommand(['replay', '-', '--format', 'recombination', '--output', destination], streams), 1);
+    assert.equal(streams.output(), ''); assert.match(streams.errors(), /Fresh aligned-site calculation differs/);
+    await assert.rejects(stat(destination), /ENOENT/);
+    const valid = await executeCompatibilityJob({ operation: 'analyze', content: inputText, options: { minimumRecombination: true }, format: 'json' });
+    const transport = io(inputText), recordJson = serializeAnalysisRecord(forged);
+    assert.equal(await runCompatibilityCommand(['analyze', '-', '--minimum-recombination'], { ...transport,
+      execute: async () => ({ ...valid, recordJson, content: recordJson + '\n' }) }), 1);
+    assert.equal(transport.output(), ''); assert.match(transport.errors(), /minimum-recombination/);
   });
 
   it('rejects output from another request and table bytes detached from accepted evidence', async () => {

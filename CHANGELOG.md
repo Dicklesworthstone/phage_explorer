@@ -6,6 +6,22 @@ All notable changes to [Phage Explorer](https://github.com/Dicklesworthstone/pha
 
 ## Unreleased
 
+### Conditional minimum recombination from aligned DNA
+
+- Add the opt-in Hudson–Kaplan R_m lower bound from the maximum number of
+  disjoint four-gamete intervals. Retain original alignment coordinates and exact
+  haplotype witnesses, distinguish an unavailable bound from an available zero,
+  and record the infinite-sites, single-crossover interpretation.
+- Expose browser controls, witness inspection and TSV export, native
+  `--minimum-recombination` / `--format recombination`, and complete method-2
+  replay. Restore exact source, interval and inference settings together when
+  reopening a browser experiment; preserve every legacy method-1 identity.
+- Verify the bound against an independent exhaustive minimum-cut oracle,
+  overlapping and endpoint-touching intervals, missing-call controls, actual
+  browser/native workers and source-bound replay. Reject fabricated bounds,
+  witnesses and method policies even when record hashes are regenerated.
+  [Commands, assumptions and limits](README.md#conditional-minimum-recombination-from-aligned-dna).
+
 ### Solvent-accessible and buried surface area from supplied coordinates
 
 - Compute deterministic Shrake–Rupley SASA over explicitly mapped canonical
@@ -45,6 +61,7 @@ All notable changes to [Phage Explorer](https://github.com/Dicklesworthstone/pha
   unannotated FASTA contigs; keep existing source identities unchanged.
   [Paired-source preparation and import](README.md#option-3-web-app).
   [Core and native preparation commit](https://github.com/Dicklesworthstone/phage_explorer/commit/939018dba2bf300752552186c63e8348d6694334).
+  [Direct browser and terminal import commit](https://github.com/Dicklesworthstone/phage_explorer/commit/3e27b7ee3ea45380b33bc3b7457c515e2fea7286).
 
 ### Preserve scientific settings when editing phylogeny workflows
 

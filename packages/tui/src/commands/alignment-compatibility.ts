@@ -7,28 +7,28 @@ import { parseArgs, stripVTControlCharacters } from 'node:util';
 import { Worker } from 'node:worker_threads';
 import { analysisJson, parseAnalysisRecord, serializeAnalysisRecord } from '../../../core/src/analysis-result';
 import {
-  COMPATIBILITY_LIMITS, COMPATIBILITY_METHOD, createCompatibilityExperiment,
+  COMPATIBILITY_LIMITS, COMPATIBILITY_METHOD, compatibilityMethod, createCompatibilityExperiment,
   replayCompatibilityExperiment, validateCompatibilityInput, validateCompatibilityExperiment, resolveCompatibilityOptions,
-  exportCompatibilityPairsTsv, exportCompatibilitySitesTsv,
-  type CompatibilityInput, type CompatibilityOptions, type CompatibilityExperiment,
+  exportCompatibilityPairsTsv, exportCompatibilitySitesTsv, exportCompatibilityRecombinationTsv,
+  type CompatibilityInput, type CompatibilityRequestOptions, type CompatibilityExperiment,
 } from '../../../core/src/analysis/alignment-compatibility';
 import { parseAlignedDNA } from '../../../core/src/analysis/aligned-phylogeny';
 import { readAbundanceFile, readAbundanceStdin } from './abundance';
 
 const TIMEOUT_MS = 120_000;
-type OutputFormat = 'json' | 'sites' | 'pairs';
+type OutputFormat = 'json' | 'sites' | 'pairs' | 'recombination';
 type Metadata = Omit<CompatibilityInput, 'format' | 'version' | 'alignment'> & {
   alignment: Omit<CompatibilityInput['alignment'], 'fasta'>;
 };
 export type CompatibilityCommand =
   | { operation: 'prepare'; input: string; metadata: Metadata; output?: string }
   | { operation: 'inspect'; input: string; output?: string }
-  | { operation: 'analyze'; input: string; options?: CompatibilityOptions; format: OutputFormat; output?: string }
+  | { operation: 'analyze'; input: string; options?: CompatibilityRequestOptions; format: OutputFormat; output?: string }
   | { operation: 'replay'; input: string; format: OutputFormat; output?: string };
 export type CompatibilityJob =
   | { operation: 'prepare'; content: string; metadata: Metadata }
   | { operation: 'inspect'; content: string }
-  | { operation: 'analyze'; content: string; options?: CompatibilityOptions; format: OutputFormat }
+  | { operation: 'analyze'; content: string; options?: CompatibilityRequestOptions; format: OutputFormat }
   | { operation: 'replay'; content: string; format: OutputFormat };
 export interface CompatibilityInspection {
   format: 'phage-explorer-alignment-compatibility-inspection'; version: 1;
@@ -57,9 +57,10 @@ export const ALIGNMENT_COMPATIBILITY_HELP = `Exact aligned-DNA site compatibilit
     --homologous [--license LICENSE] [--output NEW_FILE]
   phage-explorer alignment-compatibility inspect INPUT_JSON [--output NEW_FILE]
   phage-explorer alignment-compatibility analyze INPUT_JSON
-    [--start COLUMN --end COLUMN] [--format json|sites|pairs] [--output NEW_FILE]
+    [--start COLUMN --end COLUMN] [--minimum-recombination]
+    [--format json|sites|pairs|recombination] [--output NEW_FILE]
   phage-explorer alignment-compatibility replay SAVED_ANALYSIS
-    [--format json|sites|pairs] [--output NEW_FILE]
+    [--format json|sites|pairs|recombination] [--output NEW_FILE]
 
 prepare retains the exact aligned FASTA and explicit source/alignment declarations.
 The UTF-8 reader removes an initial byte-order mark; casing and line endings remain.
@@ -73,6 +74,19 @@ the entire saved browser/native experiment and rejects changed evidence.
 columns. Omitting both selects the complete alignment. Exclusions never renumber
 columns. Replay accepts no interval or source overrides. sites/pairs emit complete
 TSV tables with 1-based original columns; JSON retains the replayable experiment.
+
+--minimum-recombination adds the conditional Hudson–Kaplan R_m lower bound and
+disjoint witness intervals (method v2). Omission preserves method v1. The model
+assumes correct homology/base calls, at most one mutation per retained site and
+one crossover point per model recombination event. It does not count biological
+transfer or gene-conversion episodes with multiple junctions. The bound uses
+complete retained columns in the selected linear interval; it does not infer
+events across a circular origin. Fewer than two eligible sites yields an
+unavailable bound; an available zero does not establish absence of recombination.
+Witness endpoints bracket required crossover regions under the model, not exact
+breakpoints. No donor, direction, time, rate or p-value is estimated.
+--format recombination exports these witnesses and assumptions, requiring an
+opt-in v2 calculation or saved record. Replay retains the saved method/settings.
 
 Inputs require 4–${COMPATIBILITY_LIMITS.taxa} equal-length DNA sequences, at most ${COMPATIBILITY_LIMITS.columns.toLocaleString('en-US')} columns and ${COMPATIBILITY_LIMITS.inputBytes / (1024 * 1024)} MiB
 including metadata. Gaps or ambiguity exclude whole columns. All pairs among at
@@ -135,6 +149,7 @@ export function parseCompatibilityCommand(args: string[]): CompatibilityCommand 
     'source-version': { type: 'string' }, license: { type: 'string' }, 'alignment-method': { type: 'string' },
     'alignment-reference': { type: 'string' }, homologous: { type: 'boolean' },
     start: { type: 'string' }, end: { type: 'string' }, format: { type: 'string' },
+    'minimum-recombination': { type: 'boolean' },
     output: { type: 'string' }, help: { type: 'boolean', short: 'h' },
   } });
   if (values.help || !args.length) return null;
@@ -148,7 +163,7 @@ export function parseCompatibilityCommand(args: string[]): CompatibilityCommand 
   const output = values.output === '-' ? undefined : values.output;
   const sourceKeys = ['name', 'source-kind', 'source-reference', 'source-version', 'license', 'alignment-method', 'alignment-reference', 'homologous'];
   const allowed = operation === 'prepare' ? [...sourceKeys, 'output'] : operation === 'analyze'
-    ? ['start', 'end', 'format', 'output'] : operation === 'replay' ? ['format', 'output'] : ['output'];
+    ? ['start', 'end', 'minimum-recombination', 'format', 'output'] : operation === 'replay' ? ['format', 'output'] : ['output'];
   if (options.some(key => !allowed.includes(key))) {
     throw new Error(operation === 'replay' ? 'Replay cannot override saved source or interval settings.' : `Unsupported option for ${operation}.`);
   }
@@ -164,13 +179,15 @@ export function parseCompatibilityCommand(args: string[]): CompatibilityCommand 
   }
   if (operation === 'inspect') return { operation, input, output };
   const format = values.format ?? 'json';
-  if (!['json', 'sites', 'pairs'].includes(format)) throw new Error('--format must be json, sites or pairs.');
+  if (!['json', 'sites', 'pairs', 'recombination'].includes(format)) throw new Error('--format must be json, sites, pairs or recombination.');
   if (operation === 'replay') return { operation, input, output, format: format as OutputFormat };
+  if (format === 'recombination' && !values['minimum-recombination']) throw new Error('--format recombination requires --minimum-recombination for a new analysis.');
   if ((values.start === undefined) !== (values.end === undefined)) throw new Error('Supply both --start and --end or neither.');
-  let interval: CompatibilityOptions | undefined;
+  let interval: CompatibilityRequestOptions | undefined = values['minimum-recombination'] ? { minimumRecombination: true } : undefined;
   if (values.start !== undefined && values.end !== undefined) {
     if (!/^\d+$/.test(values.start) || !/^\d+$/.test(values.end)) throw new Error('Alignment interval requires integer columns.');
-    interval = resolveCompatibilityOptions({ start: Number(values.start), end: Number(values.end) }, COMPATIBILITY_LIMITS.columns);
+    interval = resolveCompatibilityOptions({ start: Number(values.start), end: Number(values.end),
+      ...(values['minimum-recombination'] ? { minimumRecombination: true } : {}) }, COMPATIBILITY_LIMITS.columns);
   }
   return { operation: 'analyze', input, output, format: format as OutputFormat, ...(interval ? { options: interval } : {}) };
 }
@@ -196,6 +213,7 @@ function exported(experiment: CompatibilityExperiment, format: OutputFormat): st
   if (format === 'json') return serializeAnalysisRecord(experiment.record) + '\n';
   if (format === 'sites') return exportCompatibilitySitesTsv(experiment);
   if (format === 'pairs') return exportCompatibilityPairsTsv(experiment);
+  if (format === 'recombination') return exportCompatibilityRecombinationTsv(experiment);
   throw new Error('Unsupported compatibility output format.');
 }
 
@@ -215,7 +233,7 @@ export async function executeCompatibilityJob(job: CompatibilityJob): Promise<Co
     text(content, COMPATIBILITY_LIMITS.inputBytes, 'Prepared compatibility input');
   } else if (job.operation === 'inspect') content = JSON.stringify(inspect(parsed(job.content)), null, 2) + '\n';
   else {
-    if (!['json', 'sites', 'pairs'].includes(job.format)) throw new Error('Unsupported compatibility output format.');
+    if (!['json', 'sites', 'pairs', 'recombination'].includes(job.format)) throw new Error('Unsupported compatibility output format.');
     const experiment = job.operation === 'replay' ? await replayCompatibilityExperiment(job.content)
       : await createCompatibilityExperiment(parsed(job.content), job.options);
     recordJson = serializeAnalysisRecord(experiment.record);
@@ -238,11 +256,12 @@ async function checkedResult(job: CompatibilityJob, value: CompatibilityJobResul
     return value.content;
   }
   text(value.recordJson, COMPATIBILITY_LIMITS.recordBytes, 'Compatibility evidence');
-  const record = await parseAnalysisRecord(value.recordJson, { methodId: COMPATIBILITY_METHOD.id, methodVersion: COMPATIBILITY_METHOD.version });
-  if (!same(record.method, COMPATIBILITY_METHOD) || record.seed !== null || record.inputs.length !== 1 || record.inputs[0].id !== 'alignment'
+  const record = await parseAnalysisRecord(value.recordJson, { methodId: COMPATIBILITY_METHOD.id });
+  if (record.seed !== null || record.inputs.length !== 1 || record.inputs[0].id !== 'alignment'
     || Object.keys(record.fields).join('|') !== 'compatibility') throw new Error('Unexpected compatibility method or evidence.');
   const input = validateCompatibilityInput(record.inputs[0].data), columns = inspect(input).columns;
   const options = resolveCompatibilityOptions(record.parameters, columns);
+  if (!same(record.method, compatibilityMethod(options))) throw new Error('Unexpected compatibility method or evidence.');
   if (job.operation === 'replay') {
     const saved = await parseAnalysisRecord(job.content.replace(/^\uFEFF/, ''));
     if (serializeAnalysisRecord(saved) !== serializeAnalysisRecord(record)) throw new Error('Compatibility worker returned a different saved experiment.');

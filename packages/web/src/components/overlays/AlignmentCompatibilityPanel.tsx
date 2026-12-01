@@ -1,31 +1,89 @@
 import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   COMPATIBILITY_LIMITS, compatibilityPairWitnesses, exportCompatibilityPairsTsv, exportCompatibilitySitesTsv,
-  isIncompatiblePair, type CompatibilityInput,
+  exportCompatibilityRecombinationTsv, isIncompatiblePair, type CompatibilityInput, type CompatibilityExperiment,
+  type CompatibilityResult, type CompatibilityRequestOptions,
 } from '../../../../core/src/analysis/alignment-compatibility';
 import { serializeAnalysisRecord } from '../../../../core/src/analysis-result';
-import { AlignmentCompatibilitySession, readCompatibilityFile, type AlignmentCompatibilityWorker } from '../../workers/AlignmentCompatibilitySession';
+import { AlignmentCompatibilitySession, readCompatibilityFile, type AlignmentCompatibilityWorker, type AlignmentCompatibilityRequest } from '../../workers/AlignmentCompatibilitySession';
 import { replaySavedResearch } from '../../db/research-storage';
 import { downloadString } from '../../utils/export';
 import { HeatmapCanvas } from '../primitives/HeatmapCanvas';
 import { AnalysisRecordDetails } from './primitives/OverlayProvenance';
 import { SavedResearchPanel } from './SavedResearchPanel';
 
-interface Draft {
+export interface CompatibilityDraft {
   name: string; kind: CompatibilityInput['source']['kind']; reference: string; version: string; license: string;
   fasta: string; method: string; alignmentReference: string; homologous: boolean; whole: boolean; start: string; end: string;
+  minimumRecombination: boolean;
 }
-const initial: Draft = { name: 'Aligned DNA experiment', kind: 'local', reference: '', version: '', license: '',
-  fasta: '', method: '', alignmentReference: '', homologous: false, whole: true, start: '1', end: '' };
-const sample: Draft = { name: 'Synthetic four-gamete demonstration', kind: 'demo', reference: 'Four hand-constructed taxa; not experimental data', version: 'synthetic-1', license: 'CC0',
+const initial: CompatibilityDraft = { name: 'Aligned DNA experiment', kind: 'local', reference: '', version: '', license: '',
+  fasta: '', method: '', alignmentReference: '', homologous: false, whole: true, start: '1', end: '', minimumRecombination: false };
+const sample: CompatibilityDraft = { name: 'Synthetic four-gamete demonstration', kind: 'demo', reference: 'Four hand-constructed taxa; not experimental data', version: 'synthetic-1', license: 'CC0',
   fasta: '>synthetic_a\nAA\n>synthetic_b\nAG\n>synthetic_c\nGA\n>synthetic_d\nGG\n',
   method: 'Hand-constructed homologous-column hypothesis', alignmentReference: 'Two declared columns with exactly AA, AG, GA and GG; synthetic demonstration only',
-  homologous: true, whole: true, start: '1', end: '' };
+  homologous: true, whole: true, start: '1', end: '', minimumRecombination: false };
 const matrixColor = (value: number): string => value < 0.25 ? '#64748b' : value < 0.75 ? '#2563eb' : '#e11d48';
 const grid: React.CSSProperties = { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '.6rem' };
 const control: React.CSSProperties = { display: 'block', width: '100%', boxSizing: 'border-box' };
 const actionRow: React.CSSProperties = { display: 'flex', flexWrap: 'wrap', gap: '.5rem', alignItems: 'center' };
 const tableStyle: React.CSSProperties = { width: '100%', textAlign: 'left', borderCollapse: 'collapse', fontSize: '.85rem' };
+
+/** Reopening restores the exact source and every scientific setting together. */
+export function compatibilityDraftFromExperiment(experiment: CompatibilityExperiment): CompatibilityDraft {
+  const { input, options, result } = experiment;
+  return { name: input.name, kind: input.source.kind, reference: input.source.reference, version: input.source.version,
+    license: input.source.license ?? '', fasta: input.alignment.fasta, method: input.alignment.method,
+    alignmentReference: input.alignment.reference, homologous: input.alignment.homologous,
+    whole: options.start === 0 && options.end === result.alignmentColumns,
+    start: String(options.start + 1), end: String(options.end), minimumRecombination: options.minimumRecombination === true };
+}
+
+export function compatibilityRequestFromDraft(draft: CompatibilityDraft, fasta = draft.fasta): Extract<AlignmentCompatibilityRequest, { kind: 'analyze' }> {
+  if (!draft.homologous) throw new Error('Declare that the supplied alignment columns are intended to be homologous before calculating.');
+  const input: CompatibilityInput = { format: 'phage-explorer-alignment-compatibility', version: 1, name: draft.name,
+    source: { kind: draft.kind, reference: draft.reference, version: draft.version, license: draft.license.trim() || null },
+    alignment: { fasta, homologous: true, method: draft.method, reference: draft.alignmentReference } };
+  const options: CompatibilityRequestOptions | undefined = draft.whole
+    ? draft.minimumRecombination ? { minimumRecombination: true } : undefined
+    : { start: Number(draft.start) - 1, end: Number(draft.end), ...(draft.minimumRecombination ? { minimumRecombination: true as const } : {}) };
+  return { kind: 'analyze', input, options };
+}
+
+export function CompatibilityRecombinationResults({ result, onSelectPair }: {
+  result: CompatibilityResult; onSelectPair?: (index: number) => void;
+}): React.ReactElement | null {
+  const bound = result.minimumRecombination;
+  if (!bound) return null;
+  return <section aria-label="Conditional minimum recombination" data-testid="compatibility-recombination" style={{ display: 'grid', gap: '.5rem' }}>
+    <h4 style={{ margin: '.4rem 0' }}>Conditional minimum recombination (Hudson–Kaplan Rₘ)</h4>
+    <strong data-testid="compatibility-recombination-bound">{bound.status === 'insufficient-sites'
+      ? 'Lower bound unavailable: fewer than two eligible sites.' : 'Conditional lower bound: ' + bound.lowerBound}</strong>
+    <p style={{ margin: 0 }}>{bound.status === 'insufficient-sites'
+      ? 'No site-pair assessment is available in this interval. An uninformative alignment is not assigned a zero bound.'
+      : bound.lowerBound === 0
+        ? 'No recombination event is required by these eligible pairs under the stated model. Recombination may still have occurred.'
+        : 'These site patterns require at least ' + bound.lowerBound + ' single-crossover recombination events under the recorded assumptions. Incompatible pairs can share evidence; their count is not an event count.'}</p>
+    <ul style={{ margin: 0 }}>{bound.assumptions.map(assumption => <li key={assumption}>{assumption}</li>)}</ul>
+    {bound.witnesses.length > 0 && <>
+      <p style={{ margin: 0 }}>Each witness requires an event somewhere between its two original alignment columns under this model.
+        The selected intervals have disjoint spaces between columns; intervals may share an endpoint column.
+        These are witness intervals for the lower bound, not exact inferred breakpoints.</p>
+      <div style={{ overflowX: 'auto', maxHeight: '20rem' }}><table style={tableStyle} aria-label="Recombination lower-bound witness intervals">
+        <thead><tr><th>Witness</th><th>Left original column (1-based)</th><th>Right original column (1-based)</th><th>Four-haplotype evidence</th></tr></thead>
+        <tbody>{bound.witnesses.map((witness, index) => {
+          const pairIndex = result.pairs.findIndex(pair => pair[0] === witness.leftSite && pair[1] === witness.rightSite);
+          return <tr key={witness.leftColumn + ':' + witness.rightColumn}>
+            <th scope="row">{index + 1}</th><td>{witness.leftColumn + 1}</td><td>{witness.rightColumn + 1}</td>
+            <td>{onSelectPair ? <button type="button" onClick={() => onSelectPair(pairIndex)}
+              aria-label={'Inspect witness columns ' + (witness.leftColumn + 1) + ' and ' + (witness.rightColumn + 1)}>Inspect exact taxa</button> : 'All four haplotypes observed'}</td>
+          </tr>;
+        })}</tbody>
+      </table></div>
+    </>}
+    <details><summary>Limits of the conditional lower bound</summary><ul>{bound.limitations.map(limitation => <li key={limitation}>{limitation}</li>)}</ul></details>
+  </section>;
+}
 
 /** Self-contained alignment evidence stays independent of the browsed catalog genome. */
 export function AlignmentCompatibilityPanel(): React.ReactElement {
@@ -34,36 +92,37 @@ export function AlignmentCompatibilityPanel(): React.ReactElement {
     new Worker(new URL('../../workers/alignment-compatibility.worker.ts', import.meta.url), { type: 'module' }) as unknown as AlignmentCompatibilityWorker);
   const session = sessionRef.current;
   const snapshot = useSyncExternalStore(session.subscribe, session.getSnapshot, session.getSnapshot);
-  const [draft, setDraft] = useState<Draft>(initial), [fastaFile, setFastaFile] = useState<File | null>(null);
+  const [draft, setDraft] = useState<CompatibilityDraft>(initial), [fastaFile, setFastaFile] = useState<File | null>(null);
   const [libraryBusy, setLibraryBusy] = useState(false);
   const [error, setError] = useState<string | null>(null), [onlyIncompatible, setOnlyIncompatible] = useState(false);
   const [chosen, setChosen] = useState<{ id: string; index: number } | null>(null);
   const [paging, setPaging] = useState<{ id: string; page: number } | null>(null);
   useEffect(() => { session.activate(); return () => session.deactivate(); }, [session]);
   const accepted = snapshot.accepted, result = accepted?.result, resultId = accepted?.record.resultId ?? '';
-  const change = <K extends keyof Draft>(key: K, value: Draft[K]) => {
+  useEffect(() => {
+    if (!accepted?.verified) return;
+    setDraft(compatibilityDraftFromExperiment(accepted)); setFastaFile(null); setError(null);
+  }, [accepted]);
+  const change = <K extends keyof CompatibilityDraft>(key: K, value: CompatibilityDraft[K]) => {
     session.cancel(); setError(null); setDraft(previous => ({ ...previous, [key]: value }));
     if (key === 'fasta') setFastaFile(null);
   };
   const analyze = () => {
     const captured = { ...draft }, file = fastaFile; setError(null);
     void session.run(async signal => {
-      if (!captured.homologous) throw new Error('Declare that the supplied alignment columns are intended to be homologous before calculating.');
       const fasta = file ? await readCompatibilityFile(file, signal, COMPATIBILITY_LIMITS.inputBytes) : captured.fasta;
-      const input: CompatibilityInput = { format: 'phage-explorer-alignment-compatibility', version: 1, name: captured.name,
-        source: { kind: captured.kind, reference: captured.reference, version: captured.version, license: captured.license.trim() || null },
-        alignment: { fasta, homologous: true, method: captured.method, reference: captured.alignmentReference } };
-      return { kind: 'analyze', input, options: captured.whole ? undefined : { start: Number(captured.start) - 1, end: Number(captured.end) } };
+      return compatibilityRequestFromDraft(captured, fasta);
     });
   };
   const reopen = (file: File) => { setError(null); void session.run(async signal => ({ kind: 'replay', content: await readCompatibilityFile(file, signal) })); };
-  const exportResult = (kind: 'record' | 'sites' | 'pairs') => {
+  const exportResult = (kind: 'record' | 'sites' | 'pairs' | 'recombination') => {
     if (!accepted) return;
     try {
       setError(null);
       const stem = accepted.input.name.replace(/[^a-zA-Z0-9_-]+/g, '-').slice(0, 70) || 'alignment-compatibility';
       const content = kind === 'record' ? serializeAnalysisRecord(accepted.record)
-        : kind === 'sites' ? exportCompatibilitySitesTsv(accepted) : exportCompatibilityPairsTsv(accepted);
+        : kind === 'sites' ? exportCompatibilitySitesTsv(accepted)
+          : kind === 'recombination' ? exportCompatibilityRecombinationTsv(accepted) : exportCompatibilityPairsTsv(accepted);
       downloadString(content, stem + (kind === 'record' ? '.json' : '-' + kind + '.tsv'), kind === 'record' ? 'application/json' : 'text/tab-separated-values');
     } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
   };
@@ -90,7 +149,7 @@ export function AlignmentCompatibilityPanel(): React.ReactElement {
       <fieldset disabled={libraryBusy} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
       <div style={{ ...grid, marginTop: '.6rem' }}>
         <label>Alignment experiment name<input style={control} value={draft.name} maxLength={200} onChange={event => change('name', event.target.value)} /></label>
-        <label>Declared source kind<select style={control} value={draft.kind} onChange={event => change('kind', event.target.value as Draft['kind'])}>
+        <label>Declared source kind<select style={control} value={draft.kind} onChange={event => change('kind', event.target.value as CompatibilityDraft['kind'])}>
           <option value="local">User-supplied source</option><option value="external">Published / external source declaration</option><option value="demo">Synthetic demonstration</option>
         </select></label>
         <label>Source reference or provenance<input style={control} value={draft.reference} maxLength={2000} onChange={event => change('reference', event.target.value)} /></label>
@@ -116,7 +175,13 @@ export function AlignmentCompatibilityPanel(): React.ReactElement {
         <label>First alignment column (1-based inclusive)<input type="number" min={1} max={COMPATIBILITY_LIMITS.columns} step={1} value={draft.start} onChange={event => change('start', event.target.value)} /></label>
         <label>Last alignment column (1-based inclusive)<input type="number" min={1} max={COMPATIBILITY_LIMITS.columns} step={1} value={draft.end} onChange={event => change('end', event.target.value)} /></label>
       </div>}
-      <p style={{ fontSize: '.85rem' }}>Four to 64 taxa, equal alignment lengths, at most 100,000 columns and 2 MiB exact input plus metadata.
+      <label style={{ display: 'block' }}><input type="checkbox" aria-label="Calculate conditional minimum recombination (R_m)"
+        checked={draft.minimumRecombination} onChange={event => change('minimumRecombination', event.target.checked)} />
+        Calculate a conditional minimum recombination count (Hudson–Kaplan Rₘ)</label>
+      <p style={{ fontSize: '.85rem' }}>The optional lower bound assumes an infinite-sites mutation model: no recurrent or back mutation at the compared sites.
+        It applies to the selected original alignment interval. Sequencing errors, incorrect homology or violations of that model can mimic incompatibility;
+        the calculation does not locate exact biological breakpoints, identify donors or date events.</p>
+      <p style={{ fontSize: '.85rem' }}>Four to {COMPATIBILITY_LIMITS.taxa} taxa, equal alignment lengths, at most {COMPATIBILITY_LIMITS.columns.toLocaleString()} columns and 2 MiB exact input plus metadata.
         A gap or ambiguous base in any taxon excludes the entire column. Only biallelic columns with both alleles present at least twice are compared.
         At most 256 eligible columns (32,640 pairs); choose a narrower original alignment interval if needed. No pairs are sampled.</p>
       <div style={actionRow}>
@@ -148,6 +213,7 @@ export function AlignmentCompatibilityPanel(): React.ReactElement {
           : result.status === 'no-incompatibility-observed' ? 'No four-gamete incompatibility observed in these eligible pairs. This does not establish absence of recombination.'
             : 'All four haplotypes occur in the highlighted pairs. Recurrent mutation, alignment errors and sequencing errors remain possible explanations.'}</p>
       </div>
+      <CompatibilityRecombinationResults result={result} onSelectPair={index => setChosen({ id: resultId, index })} />
       <details>
         <summary>Complete-column coverage and exclusions</summary>
         <table style={tableStyle}><thead><tr><th>Classification</th><th>Columns</th><th>Original positions (first 20)</th></tr></thead>
@@ -193,6 +259,7 @@ export function AlignmentCompatibilityPanel(): React.ReactElement {
         <button type="button" onClick={() => exportResult('record')}>Export complete compatibility experiment</button>
         <button type="button" onClick={() => exportResult('sites')}>Export all selected sites TSV</button>
         <button type="button" onClick={() => exportResult('pairs')}>Export all compared pairs TSV</button>
+        {result.minimumRecombination && <button type="button" onClick={() => exportResult('recombination')}>Export conditional recombination witnesses TSV</button>}
       </div>
       <details><summary>Method assumptions and interpretation</summary><ul>{result.warnings.map(warning => <li key={warning}>{warning}</li>)}</ul>
         <a href="https://doi.org/10.1093/genetics/111.1.147" target="_blank" rel="noopener noreferrer">Hudson and Kaplan (1985), Genetics 111:147–164</a></details>

@@ -1315,6 +1315,67 @@ omissions and all effective parameters. Browser exports can be recomputed with
 method. See the [mosaic workflow guide](docs/MOSAIC_REFERENCE_WORKFLOW.md) for
 local input, TSV exports, limits and terminal commands.
 
+### Conditional minimum recombination from aligned DNA
+
+The aligned-site compatibility workbench accepts an attributed DNA alignment
+whose columns the supplier explicitly declares homologous. Enable **Calculate a
+conditional minimum recombination count (Hudson–Kaplan Rₘ)** to calculate a lower
+bound from the largest set of disjoint four-gamete intervals. The workbench keeps
+the observed incompatible-pair count separate: several pairs can support the
+same required crossover region.
+
+Prepare exact aligned FASTA with its provenance, calculate the opt-in experiment,
+then replay it to export the supporting intervals:
+
+```bash
+phage-explorer alignment-compatibility prepare homologous.fa \
+  --name "Local aligned DNA" --source-kind local \
+  --source-reference "My supplied alignment" --source-version "local-1" \
+  --alignment-method "Your recorded alignment method" \
+  --alignment-reference "Your evidence for column homology" \
+  --homologous --output alignment-input.json
+
+phage-explorer alignment-compatibility analyze alignment-input.json \
+  --minimum-recombination --output minimum-recombination.json
+
+phage-explorer alignment-compatibility replay minimum-recombination.json \
+  --format recombination --output recombination-witnesses.tsv
+```
+
+Optional native `--start` and `--end` select a zero-based, half-open interval in
+the original alignment. Browser interval controls and exported TSV columns are
+1-based; exclusions never renumber sites. Each witness includes its original
+endpoint columns, alleles and four observed haplotype counts. In the browser,
+**Inspect exact taxa** opens the existing evidence view for that witness.
+
+The bound assumes accurate homologous columns, at most one mutation per retained
+site (the infinite-sites model), and one crossover point per model recombination
+event. It is not a count of biological transfer or gene-conversion episodes with
+multiple junctions. Witness intervals may share endpoint columns, but their open
+interiors are disjoint; they do not locate exact breakpoints. Recurrent mutation,
+incorrect homology and sequence errors can produce the same incompatibility.
+The calculation does not infer donors, direction, time, rates or significance.
+
+Fewer than two eligible sites produces an **unavailable** bound. An available
+bound of **zero** means these pairs require no crossover under the model; it does
+not establish absence of recombination. Only complete A/C/G/T columns with two
+alleles, each observed at least twice, contribute. The existing limits remain:
+4–64 taxa, 500,000 original alignment columns, 2 MiB including exact input and
+metadata, at most 256 eligible sites with every pair evaluated, and a 10 MiB
+saved experiment. Narrow the interval when the eligible-site limit is exceeded;
+the method does not sample away excess evidence.
+
+The explicit option creates method version 2. Omitting it preserves version-1
+results and identities. Replay recomputes the complete saved source, interval,
+bound and witnesses; browser replay also restores those input controls together.
+Both versions remain usable through the shared standalone experiment workflow.
+The complete JSON retains exact source attribution, assumptions and limitations;
+the witness TSV includes those interpretation constraints.
+
+Method: [Hudson and Kaplan (1985)](https://doi.org/10.1093/genetics/111.1.147);
+the maximum-disjoint-interval definition is also described in
+[Bafna and Bansal, section 2.1](https://cseweb.ucsd.edu/~vibansal/RecBounds/LowerBounds_JCB.pdf).
+
 ---
 
 ## Why Phage Explorer Exists
