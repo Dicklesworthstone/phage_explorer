@@ -57,6 +57,38 @@ async function fixture(catalog = false, runtime: ConstructorParameters<typeof Te
 }
 
 describe('ordinary terminal navigation and durable named views', () => {
+  it('reviews a history file without navigating, resumes its cursor, and preserves the forward trail', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'phage-explorer-history-'));
+    const destination = join(directory, 'history.json');
+    const f = await fixture();
+    try {
+      usePhageStore.setState({ scrollPosition: 5, readingFrame: 1 }); await tick();
+      await f.accept(1);
+      assert.ok(await f.session.moveHistory(-1));
+      const original = f.session.getSnapshot();
+      assert.equal(original.historyIndex, original.history.length - 2);
+      assert.ok(await f.session.saveHistory(destination));
+      const bytes = await readFile(destination, 'utf8');
+      assert.ok(!bytes.includes(f.genomes[0].sequence));
+      assert.equal(await f.session.saveHistory(destination), false);
+      assert.equal(await readFile(destination, 'utf8'), bytes);
+      usePhageStore.setState({ scrollPosition: 8 }); await tick();
+      f.session.saveCurrent('Keep mine');
+      const review = await f.session.readHistory(destination);
+      assert.ok(review);
+      assert.equal(review.index, original.historyIndex);
+      assert.equal(review.current.view.scrollPosition, 5);
+      assert.equal(usePhageStore.getState().scrollPosition, 8);
+      assert.ok(await f.session.resumeHistory(review.content));
+      assert.equal(usePhageStore.getState().scrollPosition, 5);
+      assert.deepEqual(f.session.getSnapshot().history, original.history);
+      assert.equal(f.session.getSnapshot().historyIndex, original.historyIndex);
+      assert.deepEqual(f.session.getSnapshot().saved.map(view => view.name), ['Keep mine']);
+      assert.ok(await f.session.moveHistory(1));
+      assert.equal(usePhageStore.getState().currentPhage?.name, 'other');
+    } finally { await f.close(); }
+  });
+
   it('restores a joined CDS and reverse AA view across genomes, with no restore loops and correct branching', async () => {
     const f = await fixture();
     try {

@@ -11,7 +11,7 @@ import {
   SAVED_VIEW_LIMITS as TERMINAL_VIEW_LIMITS,
   parseSavedViews as parseTerminalViews, serializeSavedViews as serializeTerminalViews,
   validateNamedSavedView as validateEntry, validateSavedViewName as title,
-  savedViewIdentity, savedViewSource,
+  savedViewIdentity, savedViewSource, serializeNavigationHistory, parseNavigationHistory,
   type SavedViewSource as TerminalViewSource, type SavedView as TerminalView, type NamedSavedView as NamedTerminalView,
 } from '../../core/src/saved-views';
 export {
@@ -265,7 +265,7 @@ export class TerminalNavigationSession {
       await cancellable(ready, activeSignal); this.current(operation, activeSignal);
     } };
   }
-  private async go(entry: TerminalView, historyIndex: number | null): Promise<boolean> {
+  private async go(entry: TerminalView, historyIndex: number | null, history?: TerminalView[]): Promise<boolean> {
     this.flush();
     if (this.state.busy) { this.publish({ error: 'Finish or cancel the active saved-view operation first.' }); return false; }
     const operation: Restore = { entry: structuredClone(entry), repository: this.repository(), phages: usePhageStore.getState().phages,
@@ -277,7 +277,7 @@ export class TerminalNavigationSession {
       await this.commands.dispatch(ActionIds.NavGoto, analysisJson(operation.entry.view));
       if (this.restore !== operation) return false;
       if (historyIndex === null) this.remember(operation.entry);
-      else this.publish({ historyIndex });
+      else this.publish(history ? { history, historyIndex } : { historyIndex });
       this.publish({ notice: `Restored ${terminalGenomeLabel(entry.source.name)} at ${entry.view.viewMode === 'aa' ? 'residue' : 'base'} ${entry.view.scrollPosition + 1}.` });
       return true;
     } catch (cause) {
@@ -357,6 +357,31 @@ export class TerminalNavigationSession {
     await (this.runtime.write ?? writeNewOutput)(terminalGenomePath(path), content, signal); check(signal);
     this.publish({ notice: 'Saved the named-view collection. It contains source fingerprints and view settings, not genome bases. Existing files were not overwritten.' });
   });
+  saveHistory = (path: string): Promise<boolean> => this.fileOperation('saving', async signal => {
+    this.flush();
+    const content = serializeNavigationHistory(this.state.history, this.state.historyIndex);
+    await (this.runtime.write ?? writeNewOutput)(terminalGenomePath(path), content, signal); check(signal);
+    this.publish({ notice: 'Exported all navigation positions and the current history position.' });
+  });
+  readHistory = async (path: string): Promise<{ content: string; current: TerminalView; index: number; count: number } | null> => {
+    let review: { content: string; current: TerminalView; index: number; count: number } | null = null;
+    const ok = await this.fileOperation('opening', async signal => {
+      const content = await (this.runtime.read ?? readInput)(terminalGenomePath(path), signal, TERMINAL_VIEW_LIMITS.bytes);
+      check(signal);
+      const { history, historyIndex } = parseNavigationHistory(content);
+      review = { content, current: history[historyIndex], index: historyIndex, count: history.length };
+    });
+    return ok ? review : null;
+  };
+  resumeHistory = async (content: string): Promise<boolean> => {
+    try {
+      const { history, historyIndex } = parseNavigationHistory(content);
+      return await this.go(history[historyIndex], historyIndex, history);
+    } catch (cause) {
+      this.publish({ error: terminalGenomeLabel(cause instanceof Error ? cause.message : String(cause)) });
+      return false;
+    }
+  };
   cancel = (notice?: string): void => {
     const active = this.restore !== null || this.io !== null;
     const message = notice ?? (this.state.busy === 'saving'

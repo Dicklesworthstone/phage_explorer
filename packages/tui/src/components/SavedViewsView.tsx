@@ -21,7 +21,8 @@ export function SavedViewsView({ session, onClose }: { session: TerminalNavigati
   const [size, setSize] = useState(() => readTerminalSize(stdout));
   const [tab, setTab] = useState<'saved' | 'history'>('saved');
   const [selected, setSelected] = useState(0);
-  const [form, setForm] = useState<'name' | 'rename' | 'open' | 'save' | null>(null);
+  const [form, setForm] = useState<'name' | 'rename' | 'open' | 'save' | 'openHistory' | 'saveHistory' | null>(null);
+  const [historyPreview, setHistoryPreview] = useState<{ content: string; summary: string } | null>(null);
   const [value, setValue] = useState(''), [error, setError] = useState<string | null>(null);
   const entries = tab === 'saved' ? state.saved : state.history;
   const index = Math.max(0, Math.min(selected, entries.length - 1));
@@ -45,12 +46,22 @@ export function SavedViewsView({ session, onClose }: { session: TerminalNavigati
     try {
       if (form === 'name') { session.saveCurrent(value); setSelected(session.getSnapshot().saved.length - 1); setTab('saved'); }
       else if (form === 'rename') session.rename(index, value);
+      else if (form === 'openHistory') {
+        const review = await session.readHistory(value);
+        if (!review) return;
+        setHistoryPreview({ content: review.content, summary: `Position ${review.index + 1} of ${review.count} · ${describe(review.current)}` });
+      } else if (form === 'saveHistory') { if (!await session.saveHistory(value)) return; }
       else if (!(form === 'open' ? await session.open(value) : await session.save(value))) return;
       setForm(null); setValue(''); setError(null);
     } catch (cause) { setError(terminalGenomeLabel(cause instanceof Error ? cause.message : String(cause))); }
   };
   useInput((input, key) => {
     if (state.busy) { if (key.escape) session.cancel(); return; }
+    if (historyPreview) {
+      if (key.escape) { setHistoryPreview(null); return; }
+      if (key.return) void session.resumeHistory(historyPreview.content).then(resumed => { if (resumed) onClose(); });
+      return;
+    }
     if (form) { if (key.escape) { setForm(null); setValue(''); setError(null); } return; }
     if (key.escape) { onClose(); return; }
     if (key.tab) { setTab(tab === 'saved' ? 'history' : 'saved'); setSelected(tab === 'saved' ? Math.max(0, state.historyIndex) : 0); return; }
@@ -59,6 +70,8 @@ export function SavedViewsView({ session, onClose }: { session: TerminalNavigati
     if (key.return) { void restore(); return; }
     if (input.toLowerCase() === 'b') { void restore(-1); return; }
     if (input.toLowerCase() === 'f') { void restore(1); return; }
+    if (tab === 'history' && input.toLowerCase() === 'i') { begin('openHistory'); return; }
+    if (tab === 'history' && entries.length && input.toLowerCase() === 'x') { begin('saveHistory'); return; }
     if (input.toLowerCase() === 'n') { begin('name'); return; }
     if (input.toLowerCase() === 'o') { begin('open'); return; }
     if (input.toLowerCase() === 'e') { begin('save'); return; }
@@ -81,7 +94,8 @@ export function SavedViewsView({ session, onClose }: { session: TerminalNavigati
       })}
     </Box>
     {form && <Box flexDirection="column">
-      <Text>{form === 'name' ? 'Name this view:' : form === 'rename' ? 'Rename selected view:' : form === 'open' ? 'Open collection path:' : 'Export to a new file:'}</Text>
+      <Text>{form === 'name' ? 'Name this view:' : form === 'rename' ? 'Rename selected view:' : form === 'open' ? 'Open collection path:'
+        : form === 'openHistory' ? 'Open navigation history path:' : form === 'saveHistory' ? 'Export history to a new file:' : 'Export to a new file:'}</Text>
       <TextInput value={value} onChange={next => {
         if (next.length <= (form === 'name' || form === 'rename' ? 120 : 4096)) setValue(next);
         else setError('Input is too long.');
@@ -91,7 +105,12 @@ export function SavedViewsView({ session, onClose }: { session: TerminalNavigati
     {state.busy && <Text color={colors.warning}>{state.busy}… Esc cancels; late results cannot restore a view.</Text>}
     {(error || state.error) && <Text wrap="truncate-end" color={colors.error}>{error || state.error}</Text>}
     {state.notice && <Text wrap="truncate-end" color={colors.textDim}>{state.notice}</Text>}
-    {!form && <>
+    {historyPreview && <>
+      <Text>{terminalGenomeLabel(historyPreview.summary)}</Text>
+      <Text>Enter verifies this position and replaces Back/Forward history. Esc keeps the current history.</Text>
+    </>}
+    {!form && !historyPreview && <>
+      {tab === 'history' && <Text wrap="truncate-end">I Open navigation history · X Export navigation history</Text>}
       <Text wrap="truncate-end">↑/↓ Select · Enter Restore · Tab Saved/History · B Back · F Forward</Text>
       <Text wrap="truncate-end">N Name current · R Rename · D Forget · O Open · E Export · Esc Return</Text>
     </>}

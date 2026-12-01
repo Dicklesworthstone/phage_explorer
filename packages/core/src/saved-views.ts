@@ -11,6 +11,12 @@ export interface SavedViewSource {
   bases: number; sequenceSha256: string; fingerprint: string;
 }
 export interface SavedView { source: SavedViewSource; view: SavedViewPosition }
+export interface NavigationHistory {
+  format: 'phage-explorer-navigation-history';
+  version: 1;
+  history: SavedView[];
+  historyIndex: number;
+}
 export interface NamedSavedView extends SavedView { name: string }
 export interface SavedViewCollection { format: 'phage-explorer-saved-views'; version: 1; views: NamedSavedView[] }
 const digest = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
@@ -46,6 +52,9 @@ export function savedViewSource(phage: PhageFull, bases: number, sequenceSha256:
 export function validateNamedSavedView(value: unknown): asserts value is NamedSavedView {
   if (!object(value)) throw new Error('Invalid saved view.');
   keys(value, ['name', 'source', 'view']); validateSavedViewName(value.name);
+  validatePosition(value);
+}
+function validatePosition(value: Record<string, unknown>): void {
   const source = value.source;
   if (!object(source)) throw new Error('Saved view has no source identity.');
   keys(source, ['kind', 'contentId', 'name', 'accession', 'slug', 'bases', 'sequenceSha256', 'fingerprint']);
@@ -67,10 +76,13 @@ export function validateNamedSavedView(value: unknown): asserts value is NamedSa
     throw new Error('Saved view lies outside its exact genome or residue coordinates.');
   }
 }
-export function parseSavedViews(content: string): SavedViewCollection {
+function readNavigationJson(content: string): unknown {
   if (typeof content !== 'string' || content.length > SAVED_VIEW_LIMITS.bytes
     || new TextEncoder().encode(content).length > SAVED_VIEW_LIMITS.bytes) throw new Error('Saved views exceed the 1 MiB limit.');
-  const value: unknown = JSON.parse(content);
+  return JSON.parse(content);
+}
+export function parseSavedViews(content: string): SavedViewCollection {
+  const value = readNavigationJson(content);
   if (!object(value)) throw new Error('Invalid saved-view collection.');
   keys(value, ['format', 'version', 'views']);
   if (value.format !== 'phage-explorer-saved-views' || value.version !== 1 || !Array.isArray(value.views)
@@ -82,4 +94,26 @@ export function parseSavedViews(content: string): SavedViewCollection {
 export function serializeSavedViews(views: readonly NamedSavedView[]): string {
   const content = JSON.stringify({ format: 'phage-explorer-saved-views', version: 1, views });
   parseSavedViews(content); return content;
+}
+
+export function parseNavigationHistory(content: string): NavigationHistory {
+  const value = readNavigationJson(content);
+  if (!object(value)) throw new Error('Invalid navigation history.');
+  keys(value, ['format', 'version', 'history', 'historyIndex']);
+  if (value.format !== 'phage-explorer-navigation-history' || value.version !== 1 ||
+    !Array.isArray(value.history) || value.history.length < 1 || value.history.length > SAVED_VIEW_LIMITS.history ||
+    !Number.isSafeInteger(value.historyIndex) || Number(value.historyIndex) < 0 || Number(value.historyIndex) >= value.history.length) {
+    throw new Error('Expected a version 1 navigation history with 1–64 positions and a valid current position.');
+  }
+  for (const entry of value.history) {
+    if (!object(entry)) throw new Error('Invalid navigation history position.');
+    keys(entry, ['source', 'view']);
+    validatePosition(entry);
+  }
+  return value as unknown as NavigationHistory;
+}
+export function serializeNavigationHistory(history: readonly SavedView[], historyIndex: number): string {
+  const content = JSON.stringify({ format: 'phage-explorer-navigation-history', version: 1, history, historyIndex });
+  parseNavigationHistory(content);
+  return content;
 }

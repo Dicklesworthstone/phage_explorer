@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react';
-import { SAVED_VIEW_LIMITS, type SavedView } from '../../../../core/src/saved-views';
+import { SAVED_VIEW_LIMITS, parseNavigationHistory, type SavedView } from '../../../../core/src/saved-views';
 import { type BrowserNavigationSession, readSavedViewsFile } from '../../hooks/BrowserNavigationSession';
 import { downloadString } from '../../utils/export';
 import { Overlay } from './Overlay';
@@ -17,6 +17,7 @@ export function SavedViewsOverlay({ session }: { session: BrowserNavigationSessi
   const [selectedName, setSelectedName] = useState('');
   const [historyTarget, setHistoryTarget] = useState<SavedView | null>(null);
   const [rename, setRename] = useState('');
+  const [historyPreview, setHistoryPreview] = useState<{ content: string; summary: string } | null>(null);
   const [fileBusy, setFileBusy] = useState(false);
   const [libraryBusy, setLibraryBusy] = useState(false);
   const [fileError, setFileError] = useState<string | null>(null);
@@ -30,7 +31,8 @@ export function SavedViewsOverlay({ session }: { session: BrowserNavigationSessi
   useEffect(() => {
     if (selectedName && !state.saved.some(view => view.name === selectedName)) setSelectedName('');
   }, [selectedName, state.saved]);
-  const importFile = async (file: File) => {
+  const importFile = async (file: File, history = false) => {
+    if (history) setHistoryPreview(null);
     reading.current?.abort();
     const controller = new AbortController(); reading.current = controller;
     setFileBusy(true); setFileError(null);
@@ -38,7 +40,10 @@ export function SavedViewsOverlay({ session }: { session: BrowserNavigationSessi
     try {
       const content = await readSavedViewsFile(file, controller.signal);
       if (controller.signal.aborted) return;
-      session.import(content);
+      if (history) {
+        const imported = parseNavigationHistory(content);
+        setHistoryPreview({ content, summary: `Position ${imported.historyIndex + 1} of ${imported.history.length} · ${describe(imported.history[imported.historyIndex])}` });
+      } else session.import(content);
     } catch (cause) {
       if (reading.current === controller) setFileError(controller.signal.aborted
         ? 'File import cancelled or timed out. The named views were not replaced.'
@@ -72,6 +77,26 @@ export function SavedViewsOverlay({ session }: { session: BrowserNavigationSessi
         </div>}
         <p>{current ? describe(current) : 'Load a complete genome to start navigation history.'}</p>
         <p>{state.history.length ? state.historyIndex + 1 : 0} of {state.history.length} positions in this tab. Continuous scrolling is grouped; up to 64 positions are retained.</p>
+        <button className="btn" disabled={busy || !state.history.length} onClick={() => {
+          try {
+            downloadString(session.exportHistory(), 'phage-explorer-navigation-history.json', 'application/json');
+            setFileError(null);
+          } catch (cause) { setFileError(cause instanceof Error ? cause.message : 'Could not export history.'); }
+        }}>Export navigation history</button>
+        <p><label>Open navigation history JSON <input type="file" accept=".json,application/json" disabled={busy}
+          onChange={event => {
+            const file = event.target.files?.[0]; event.target.value = '';
+            if (file) void importFile(file, true);
+          }} /></label></p>
+        {historyPreview && <div role="group" aria-label="Review navigation history">
+          <p>{historyPreview.summary}</p>
+          <p>Resume replaces this tab’s back and forward history after verifying the selected position.
+            Other positions are verified as you visit them. Your named views stay available.</p>
+          <button className="btn" disabled={busy} onClick={async () => {
+            if (await session.resumeHistory(historyPreview.content)) { setHistoryPreview(null); setHistoryTarget(null); }
+          }}>Resume navigation history</button>{' '}
+          <button className="btn" disabled={busy} onClick={() => setHistoryPreview(null)}>Dismiss history preview</button>
+        </div>}
       </section>
       <section aria-label="Named explorer views">
         <h3>Named views</h3>
@@ -82,7 +107,7 @@ export function SavedViewsOverlay({ session }: { session: BrowserNavigationSessi
           <label>View name <input value={name} maxLength={120} disabled={busy} onChange={event => setName(event.target.value)} /></label>{' '}
           <button className="btn" type="submit" disabled={busy || !state.ready || !name.trim()}>Save current view</button>
         </form>
-        <p>Names and history are kept in this tab until you export JSON or explicitly save a device snapshot below.</p>
+        <p>Export navigation history to keep the back and forward positions. Export named views or save a device snapshot below to keep your bookmarks.</p>
         <label>Named view <select value={selectedName} disabled={busy} onChange={event => {
           setSelectedName(event.target.value); setRename('');
         }}>

@@ -1,7 +1,7 @@
 import { usePhageStore, type PhageExplorerState } from '@phage-explorer/state';
 import {
   SAVED_VIEW_LIMITS, parseSavedViews, serializeSavedViews, savedViewIdentity, savedViewSource,
-  validateNamedSavedView, validateSavedViewName,
+  validateNamedSavedView, validateSavedViewName, parseNavigationHistory, serializeNavigationHistory,
   type SavedView, type NamedSavedView, type SavedViewSource,
 } from '../../../core/src/saved-views';
 import { commandValuesEqual } from '../../../core/src/command-session';
@@ -266,7 +266,17 @@ export class BrowserNavigationSession {
     }
     return true;
   };
-  private async restore(value: SavedView, historyIndex?: number, signal?: AbortSignal): Promise<boolean> {
+  exportHistory = (): string => {
+    this.flush();
+    return serializeNavigationHistory(this.state.history, this.state.historyIndex);
+  };
+  resumeHistory = async (content: string): Promise<boolean> => {
+    try {
+      const { history, historyIndex } = parseNavigationHistory(content);
+      return await this.restore(history[historyIndex], historyIndex, undefined, history);
+    } catch (cause) { this.fail(cause); return false; }
+  };
+  private async restore(value: SavedView, historyIndex?: number, signal?: AbortSignal, history?: SavedView[]): Promise<boolean> {
     this.cancel(); this.flush();
     const entry = structuredClone(value), origin = usePhageStore.getState(), snapshot = this.selection.getSnapshot();
     let op: Restore | null = null, timer: ReturnType<typeof setTimeout> | undefined;
@@ -307,7 +317,7 @@ export class BrowserNavigationSession {
       this.active = { repository: op.repository, phages: op.phages, selection: op.accepted, source: op.source };
       this.operation = null; this.scrollBurst = false;
       if (historyIndex === undefined) this.append(entry, false);
-      else this.publish({ historyIndex });
+      else this.publish(history ? { history, historyIndex } : { historyIndex });
       this.publish({ ready: true, busy: false, error: null, notice: 'Restored the verified genome, position, frame and selected gene.' });
       return true;
     } catch (cause) {

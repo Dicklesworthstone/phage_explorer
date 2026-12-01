@@ -57,6 +57,47 @@ async function fixture(runtime: BrowserNavigationRuntime = {}, local = false) {
 }
 
 describe('ordinary browser navigation and portable named views', () => {
+  test('round-trips the active history cursor and forward branch, preserving separate named views', async () => {
+    const f = await fixture();
+    usePhageStore.setState({ scrollPosition: 9, readingFrame: 2 }); await tick();
+    await f.select(1);
+    assert.ok(await f.session.moveHistory(-1));
+    const { history, historyIndex } = f.session.getSnapshot();
+    assert.equal(historyIndex, history.length - 2);
+    const content = f.session.exportHistory();
+    assert.ok(!content.includes(f.sequences[0]));
+    assert.ok(f.session.saveCurrent('Keep this bookmark'));
+    usePhageStore.setState({ scrollPosition: 47 }); await tick();
+    assert.ok(await f.session.resumeHistory(content));
+    assert.equal(usePhageStore.getState().scrollPosition, 9);
+    assert.deepEqual(f.session.getSnapshot().history, history);
+    assert.equal(f.session.getSnapshot().historyIndex, historyIndex);
+    assert.ok(await f.session.moveHistory(1));
+    assert.equal(usePhageStore.getState().currentPhage?.id, f.phages[1].id);
+    const before = f.session.getSnapshot(), departure = f.selection.getSnapshot().selection;
+    f.sequences[0] = 'A'.repeat(f.sequences[0].length);
+    assert.equal(await f.session.resumeHistory(content), false);
+    assert.equal(f.selection.getSnapshot().selection, departure);
+    assert.deepEqual(f.session.getSnapshot().saved.map(view => view.name), ['Keep this bookmark']);
+    assert.deepEqual(f.session.getSnapshot().history, before.history);
+    assert.equal(f.session.getSnapshot().historyIndex, before.historyIndex);
+  });
+
+  test('rejects malformed non-current history rows and invalid cursors before requesting a source', async () => {
+    const f = await fixture();
+    usePhageStore.setState({ scrollPosition: 11 }); await tick();
+    const content = f.session.exportHistory(), before = f.session.getSnapshot();
+    f.repository.getPhageByIndex = async () => { assert.fail('Malformed history must fail before repository access'); };
+    const malformed = JSON.parse(content); malformed.history[0].view.scrollPosition = -1;
+    assert.equal(await f.session.resumeHistory(JSON.stringify(malformed)), false);
+    assert.match(f.session.getSnapshot().error!, /outside/);
+    const invalidCursor = JSON.parse(content); invalidCursor.historyIndex = invalidCursor.history.length;
+    assert.equal(await f.session.resumeHistory(JSON.stringify(invalidCursor)), false);
+    assert.match(f.session.getSnapshot().error!, /current position/);
+    assert.deepEqual(f.session.getSnapshot().history, before.history);
+    assert.equal(f.session.getSnapshot().historyIndex, before.historyIndex);
+  });
+
   test('analysis locus handoffs verify local source content and publish coordinates atomically without creating bookmarks', async () => {
     const f = await fixture({}, true);
     const source = await browserViewSource({ phage: f.phages[0], sequence: f.sequences[0] });

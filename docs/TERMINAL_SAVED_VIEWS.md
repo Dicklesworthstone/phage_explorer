@@ -6,7 +6,7 @@ The terminal explorer records ordinary browsing: genome selection, coordinate an
 
 In the explorer, press **Ctrl+B** for Back or **Ctrl+N** for Forward. The command palette also offers **Back to previous explorer view**, **Forward to next explorer view**, and **Saved views and browsing history**. Open the palette with **Ctrl+P** or **:** and search for `history`, `saved views`, or `bookmark`.
 
-The history keeps up to 64 accepted views. Consecutive scroll steps within a short burst share one destination while retaining the departure position. Going Back and then browsing somewhere new starts a new branch, so the old Forward branch is discarded. History is kept in the running terminal session; export named views to preserve useful locations after quitting.
+The history keeps up to 64 accepted views. Consecutive scroll steps within a short burst share one destination while retaining the departure position. Going Back and then browsing somewhere new starts a new branch, so the old Forward branch is discarded. To continue browsing later, switch to **History** with Tab and press **X** to export the entire trail to a new JSON file. This includes the active position and positions you can still reach with Forward. Press **I** on the History tab to open a trail from either the terminal or the web panel. Review the position, then press Enter to resume. The explorer verifies its source before replacing the running history. Other positions are verified when you visit them. Named views are managed separately.
 
 ## Name, export, and reopen views
 
