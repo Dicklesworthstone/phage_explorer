@@ -330,3 +330,177 @@ describe('standalone plaque-count host-range replay', () => {
     }
   }, 30000);
 });
+
+describe('standalone annotated-genome, host and environmental replay', () => {
+  interface Fixture {
+    record: AnalysisRecord;
+    table?: string;
+    check: (record: AnalysisRecord) => void;
+    alter: (record: AnalysisRecord) => void;
+  }
+  const genbank = (sequence = 'ATGAAATAA', code = 11, genes = 1) => ({ name: 'exact-private-source.gb',
+    text: '\uFEFF' + ['LOCUS       PRIVATE ' + sequence.length + ' bp DNA linear', 'VERSION     PRIVATE.1',
+      'FEATURES             Location/Qualifiers', ...Array.from({ length: genes }, (_, index) => [
+        '     CDS             1..' + sequence.length, '                     /locus_tag="cds-' + (index + 1) + '"',
+        '                     /transl_table=' + code, '                     /EC_number="1.1.1.1"',
+      ].join('\r\n')), 'ORIGIN', '        1 ' + sequence.toLowerCase(), '//', ''].join('\r\n') });
+
+  async function makeFixtures(): Promise<Record<string, Fixture>> {
+    const fixtures: Record<string, Fixture> = {};
+    const { createGenomeCdsExperiment, exportGenomeCdsTable } = await import('./genome-cds-export');
+    const cds = await createGenomeCdsExperiment(genbank('ATGAAATAA', 11, 65));
+    fixtures['annotated CDS exports'] = { record: cds.record, table: exportGenomeCdsTable(cds),
+      check: record => {
+        const value = record.fields.cds.value as unknown as typeof cds.result;
+        assert.equal(value.rows.length, 65);
+        assert(value.rows.every(row => row.cds === 'ATGAAATAA' && row.protein === 'MK*'));
+        assert.equal(value.rows.at(-1)!.locusTag, 'cds-65');
+        assert.deepEqual(record.inputs[0].data, genbank('ATGAAATAA', 11, 65));
+      }, alter: record => { (record.fields.cds.value as unknown as typeof cds.result).rows[0].protein = 'MP*'; } };
+
+    const { createCdsConsequenceExperiment, exportCdsConsequenceTable } = await import('./analysis/cds-consequences');
+    for (const [code, reference, query, protein, effect, version] of [
+      [11, 'ATGAAATAA', 'ATGGAATAA', 'ME*', 'amino-acid-change', '1'],
+      [15, 'ATGTAGTAA', 'ATGCAATAA', 'MQ*', 'synonymous', '2'],
+    ] as const) {
+      const experiment = await createCdsConsequenceExperiment({ name: 'Literal coding substitution', source: 'local',
+        sequences: [{ id: 'reference', description: 'Exact annotated reference', sequence: reference },
+          { id: 'query', description: 'Hand-constructed codon change', sequence: query }] },
+      genbank(reference, code), { referenceId: 'reference', terminalGaps: 'missing' });
+      fixtures['coding consequences v' + version] = { record: experiment.record, table: exportCdsConsequenceTable(experiment),
+        check: record => {
+          assert.equal(record.method.version, version);
+          const consequences = record.fields.consequences.value as unknown as typeof experiment.consequences;
+          assert.equal(consequences[0].queryProtein, protein);
+          assert.deepEqual(consequences[0].effects, [effect]);
+        }, alter: record => { (record.fields.consequences.value as unknown as typeof experiment.consequences)[0].queryProtein = 'MP*'; } };
+    }
+
+    const { validateHostModelInput, analyzeHostMetabolism, createHostFluxRecord } = await import('./analysis/host-metabolism');
+    // Conservation requires UP = R = BIO. R <= 2 fixes the optimum at 2;
+    // deleting either required subunit makes it zero; raising R to 5 gives 5.
+    const model = validateHostModelInput({ format: 'phage-explorer-host-model', version: 1,
+      source: { kind: 'demo', name: 'Hand-derived single route', version: '1', organism: 'Synthetic', strain: 'None',
+        accession: 'synthetic-route', reference: 'UP = R = BIO', license: 'CC0', fluxUnits: 'arbitrary', objectiveUnits: 'arbitrary' },
+      medium: { name: 'Ten units', reference: 'Explicit uptake cap', bounds: [] },
+      cobra: { id: 'single-route', genes: [{ id: 'a' }, { id: 'b' }],
+        metabolites: [{ id: 'S', compartment: 'c' }, { id: 'P', compartment: 'c' }], reactions: [
+          { id: 'UP', metabolites: { S: 1 }, lower_bound: 0, upper_bound: 10 },
+          { id: 'R', metabolites: { S: -1, P: 1 }, lower_bound: 0, upper_bound: 2,
+            gene_reaction_rule: 'a and b', annotation: { 'ec-code': ['1.1.1.1'] } },
+          { id: 'BIO', metabolites: { P: -1 }, lower_bound: 0, upper_bound: 100, objective_coefficient: 1 },
+        ] } });
+    for (const parsimonious of [false, true]) {
+      const result = analyzeHostMetabolism(model, { parsimonious });
+      const version = parsimonious ? '2' : '1';
+      fixtures['host flux v' + version] = { record: await createHostFluxRecord(model, result),
+        check: record => {
+          assert.equal(record.method.version, version);
+          const baseline = record.fields.baseline.value as unknown as typeof result.baseline;
+          close(baseline.objective!, 2);
+          if (parsimonious) close(baseline.parsimonious!.totalAbsoluteFlux!, 6, 1e-6);
+          assert.equal(record.fields.baseline.kind, 'demo');
+        }, alter: record => { (record.fields.baseline.value as unknown as typeof result.baseline).objective = 3; } };
+    }
+
+    const { analyzeHostGeneKnockouts, createHostGeneRecord } = await import('./analysis/host-gene-knockout');
+    const knockout = analyzeHostGeneKnockouts(model, { genes: ['a'], reference: 'Synthetic deletion of one required subunit' });
+    fixtures['host gene knockout'] = { record: await createHostGeneRecord(model, knockout),
+      check: record => {
+        const value = record.fields.experiment.value as unknown as typeof knockout;
+        close(value.baseline.objective!, 2); close(value.runs[0].scenario.objective!, 0);
+        assert.deepEqual(value.runs[0].disabled.map(row => row.reactionId), ['R']);
+        close(value.runs[0].objectiveDelta!, -2);
+      }, alter: record => { (record.fields.experiment.value as unknown as typeof knockout).runs[0].scenario.objective = 1; } };
+
+    const { validateHostAnnotationInput, mapHostAnnotations, analyzeHostAnnotationScenario,
+      createHostAnnotationRecord } = await import('./analysis/host-annotation-mapping');
+    const annotations = validateHostAnnotationInput({ format: 'phage-explorer-host-annotations', version: 1,
+      source: { reference: 'Explicit synthetic EC annotation', license: 'CC0' }, genbank: genbank() });
+    const mapping = await mapHostAnnotations(model, annotations);
+    const annotated = await analyzeHostAnnotationScenario(model, annotations, { choices: [{
+      mappingId: mapping.rows[0].id, reactionId: 'R', lowerBound: 0, upperBound: 5,
+      assumption: 'Explicit hypothetical cap of five; the annotation supplies no kinetics.',
+    }] });
+    fixtures['annotation-linked host flux'] = { record: await createHostAnnotationRecord(model, annotations, annotated),
+      check: record => {
+        const value = record.fields.experiment.value as unknown as typeof annotated;
+        close(value.flux.baseline.objective!, 2); close(value.flux.perturbed!.objective!, 5);
+        close(value.flux.objectiveDelta!, 3); assert.equal(value.report.rows[0].status, 'candidate');
+        assert.deepEqual(record.inputs[1].data, annotations);
+      }, alter: record => { (record.fields.experiment.value as unknown as typeof annotated).flux.perturbed!.objective = 6; } };
+
+    const { validateEnvironmentalDataset, analyzeEnvironmentalDataset, createEnvironmentalAnalysisRecord,
+      environmentalEvidenceTsv } = await import('./analysis/environmental-evidence');
+    const environment = validateEnvironmentalDataset({ format: 'phage-explorer-environmental', version: 1,
+      name: 'Independent missingness control', query: { id: 'private-query', label: 'Synthetic query', accession: null },
+      source: { kind: 'local', study: 'Hand-counted fixture, not empirical research', reference: null, version: '1', license: 'CC0' },
+      measurement: { type: 'counts', method: 'Supplied synthetic counts', normalization: 'Equal sample volume' },
+      samples: [['detected', 6], ['not-detected', 0], ['not-assayed', null]].map(([occurrence, abundance], index) => ({
+        id: 'sample-' + index, accession: null, biome: 'freshwater', country: null, location: null,
+        collectionDate: index === 0 ? '2024' : null, occurrence, abundance,
+      })) });
+    const observed = analyzeEnvironmentalDataset(environment);
+    fixtures['environmental observations'] = { record: await createEnvironmentalAnalysisRecord(environment, observed),
+      table: environmentalEvidenceTsv(environment, observed), check: record => {
+        const value = record.fields.environment.value as unknown as typeof observed;
+        assert.deepEqual(value.totals, { samples: 3, assayed: 2, detected: 1, notDetected: 1, notAssayed: 1, located: 0, dated: 1 });
+        close(value.biomes[0].detectionFraction!, .5); close(value.biomes[0].meanAbundance!, 3);
+        assert.equal(record.fields.environment.kind, 'observation');
+      }, alter: record => { (record.fields.environment.value as unknown as typeof observed).totals.detected = 2; } };
+
+    const { default: reference } = await import('../../../data/protein-references/lambda-lamb-v1.json');
+    const { createDepositedHostInteractionRecord, exportDepositedHostInteractionTsv } = await import('./analysis/host-interaction-evidence');
+    const deposited = await createDepositedHostInteractionRecord(reference);
+    fixtures['deposited protein interaction'] = { record: deposited.record, table: exportDepositedHostInteractionTsv(deposited.record),
+      check: record => {
+        const value = record.fields.interaction.value as unknown as typeof deposited.evidence;
+        assert.equal(value.evidence.experimentalHost, 'Shigella sonnei 3070');
+        assert.equal(value.phageProtein.accession, 'P03749'); assert.equal(value.hostProtein.accession, 'Q3YUU9');
+        assert.equal(record.fields.bindingAffinity.kind, 'unavailable');
+        assert.equal(record.fields.bindingFreeEnergy.kind, 'unavailable');
+      }, alter: record => { (record.fields.interaction.value as unknown as typeof deposited.evidence).evidence.experimentalHost = 'Substituted host'; } };
+
+    const { createResistanceExperimentRecord, exportResistanceExperimentTsv } = await import('./analysis/resistance-evolution');
+    const simulation = await createResistanceExperimentRecord({ cocktailSize: 1, initialBacteria: 1000, initialPhage: 1000,
+      carryingCap: 10000, growthRate: 0, infectionRate: 0, mutationRate: 0, multiResRate: 0, phageDecay: 0, seed: 17 });
+    fixtures['seeded resistance simulation'] = { record: simulation.record, table: exportResistanceExperimentTsv(simulation.record),
+      check: record => {
+        const value = record.fields.trajectory.value as unknown as typeof simulation.result;
+        assert.equal(record.seed, 17); assert.equal(record.fields.trajectory.kind, 'simulation');
+        assert.equal(value.durationHours, 48); assert.equal(value.steps, 4800);
+        assert.deepEqual(value.final, { sensitive: 1000, partialResistant: [0], fullyResistant: 0, infectedByPhage: [0], phage: [1000] });
+        assert(value.trajectory.every(row => row.sensitive === 1000 && row.totalPhage === 1000 && row.infected === 0));
+      }, alter: record => { (record.fields.trajectory.value as unknown as typeof simulation.result).final.sensitive = 999; } };
+    return fixtures;
+  }
+
+  let prepared: Promise<Record<string, Fixture>> | undefined;
+  const fixtures = () => prepared ??= makeFixtures();
+  for (const name of ['annotated CDS exports', 'coding consequences v1', 'coding consequences v2', 'host flux v1', 'host flux v2',
+    'host gene knockout', 'annotation-linked host flux', 'environmental observations', 'deposited protein interaction', 'seeded resistance simulation']) {
+    it('recomputes ' + name + ' and exports only its supported complete projections', async () => {
+      const fixture = (await fixtures())[name], canonical = serializeAnalysisRecord(fixture.record);
+      const submitted = '\uFEFF \r\n' + canonical + '\r\n ';
+      const replay = await replayAnalysisRecord(submitted);
+      assert.deepEqual(replay.record, fixture.record); fixture.check(replay.record);
+      assert.equal(replay.exportText, canonical);
+      assert.equal(replay.inputSha256, createHash('sha256').update(submitted, 'utf8').digest('hex'));
+      assert.deepEqual(replay.formats, fixture.table === undefined ? ['json'] : ['json', 'tsv']);
+      assert.equal((await replayAnalysisRecord(submitted, 'none')).exportText, null);
+      if (fixture.table !== undefined) {
+        assert.equal((await replayAnalysisRecord(submitted, 'tsv')).exportText, fixture.table);
+        if (name === 'annotated CDS exports') assert.equal(fixture.table.split('\n').filter(row => row && !row.startsWith('#')).length, 66);
+      } else await assert.rejects(replayAnalysisRecord(submitted, 'tsv'), /TSV export is not defined/);
+      await assert.rejects(replayAnalysisRecord(submitted, 'fasta'), /FASTA output/);
+
+      const changed = structuredClone(fixture.record); fixture.alter(changed);
+      const forged = serializeAnalysisRecord(await rehash(changed));
+      await parseAnalysisRecord(forged); // The altered output has valid hashes; replay must still recompute it.
+      await assert.rejects(replayAnalysisRecord(forged));
+      changed.method.version = 'unsupported-version';
+      await assert.rejects(replayAnalysisRecord(serializeAnalysisRecord(await rehash(changed))));
+      await assert.rejects(replayAnalysisRecord(JSON.stringify({ ...fixture.record, unverifiedClaim: 'Extra uncomputed result' })), /complete record|differs/);
+    }, 30000);
+  }
+});

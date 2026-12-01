@@ -35,7 +35,39 @@ export async function replayAnalysisRecord(
   let fresh: AnalysisRecord;
   let table: ((record: AnalysisRecord) => string) | undefined;
   let fasta: ((record: AnalysisRecord) => string) | undefined;
-  if (saved.method.id === 'sequence-dot-plot') {
+  if (saved.method.id === 'genome-annotated-cds-export') {
+    const { replayGenomeCdsExperiment, exportGenomeCdsTable } = await import('./genome-cds-export');
+    const experiment = await replayGenomeCdsExperiment(content);
+    fresh = experiment.record;
+    table = () => exportGenomeCdsTable(experiment);
+  } else if (saved.method.id === 'aligned-cds-consequences') {
+    const { replayCdsConsequenceExperiment, exportCdsConsequenceTable } = await import('./analysis/cds-consequences');
+    const experiment = await replayCdsConsequenceExperiment(content);
+    fresh = experiment.record;
+    table = () => exportCdsConsequenceTable(experiment);
+  } else if (saved.method.id === 'sourced-host-flux') {
+    const { replayHostFluxRecord } = await import('./analysis/host-metabolism');
+    fresh = (await replayHostFluxRecord(content)).record;
+  } else if (saved.method.id === 'host-gene-knockout') {
+    const { replayHostGeneRecord } = await import('./analysis/host-gene-knockout');
+    fresh = (await replayHostGeneRecord(content)).record;
+  } else if (saved.method.id === 'host-annotation-flux') {
+    const { replayHostAnnotationRecord } = await import('./analysis/host-annotation-mapping');
+    fresh = (await replayHostAnnotationRecord(content)).record;
+  } else if (saved.method.id === 'local-environmental-evidence') {
+    const { replayEnvironmentalAnalysisRecord, environmentalEvidenceTsv } = await import('./analysis/environmental-evidence');
+    const experiment = await replayEnvironmentalAnalysisRecord(content);
+    fresh = experiment.record;
+    table = () => environmentalEvidenceTsv(experiment.dataset, experiment.analysis);
+  } else if (saved.method.id === 'deposited-host-interaction-evidence') {
+    const { replayDepositedHostInteractionRecord, exportDepositedHostInteractionTsv } = await import('./analysis/host-interaction-evidence');
+    fresh = (await replayDepositedHostInteractionRecord(content)).record;
+    table = exportDepositedHostInteractionTsv;
+  } else if (saved.method.id === 'resistance-cocktail-simulation') {
+    const { replayResistanceExperimentRecord, exportResistanceExperimentTsv } = await import('./analysis/resistance-evolution');
+    fresh = (await replayResistanceExperimentRecord(content)).record;
+    table = exportResistanceExperimentTsv;
+  } else if (saved.method.id === 'sequence-dot-plot') {
     const { replayDotPlotExperiment, exportDotPlotExperimentTsv } = await import('./analysis/dot-plot');
     const source = saved.inputs[0];
     if (saved.inputs.length !== 1 || typeof source.data !== 'string' || (source.source !== 'local' && source.source !== 'catalog')) {

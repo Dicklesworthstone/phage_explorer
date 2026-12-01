@@ -168,6 +168,103 @@ describe('reference-codon standalone replay', () => {
   });
 });
 
+describe('native annotated-genome and host-model experiment replay', () => {
+  async function cdsFixture() {
+    const { createGenomeCdsExperiment } = await import('../../core/src/genome-cds-export');
+    return createGenomeCdsExperiment({ name: 'private native source.gb', text: '\uFEFF' + [
+      'LOCUS       PRIVATE 9 bp DNA linear', 'VERSION     PRIVATE.1', 'FEATURES             Location/Qualifiers',
+      ...Array.from({ length: 65 }, (_, index) => '     CDS             1..9\r\n                     /locus_tag="cds-'
+        + (index + 1) + '"\r\n                     /transl_table=11'),
+      'ORIGIN', '        1 atgaaataa', '//', '',
+    ].join('\r\n') });
+  }
+
+  it('recomputes all annotated CDS in the native worker and writes a complete non-overwriting TSV through the CLI', async () => {
+    const experiment = await cdsFixture(), canonical = serializeAnalysisRecord(experiment.record);
+    const content = '\uFEFF \r\n' + canonical + '\r\n ';
+    const replay = await runTerminalResearchWorker({ type: 'replay-experiment', content, outputFormat: 'json' }, signal());
+    assert(replay.type === 'experiment-replayed');
+    assert.equal(replay.exportText, canonical); assert.equal(replay.report.verified, true);
+    assert.equal(replay.report.inputRecordSha256, createHash('sha256').update(content).digest('hex'));
+    assert.equal(replay.report.resultId, experiment.record.resultId);
+    const result = (await parseAnalysisRecord(replay.exportText!)).fields.cds.value as unknown as typeof experiment.result;
+    assert.equal(result.rows.length, 65); assert(result.rows.every(row => row.cds === 'ATGAAATAA' && row.protein === 'MK*'));
+    assert(!JSON.stringify(replay.report).includes('atgaaataa'));
+
+    const dir = await workspace(), input = join(dir, 'cds.json'), output = join(dir, 'all-cds.tsv');
+    await writeFile(input, content);
+    const exported = await invoke(['replay-experiment', '--input', input, '--format', 'tsv', '--output', output]);
+    assert.equal(exported.code, 0, exported.error); assert.equal(JSON.parse(exported.output).verified, true);
+    const table = await readFile(output, 'utf8'), rows = table.split('\n').filter(line => line && !line.startsWith('#'));
+    assert.equal(rows.length, 66);
+    const header = rows[0].split('\t'), last = rows.at(-1)!.split('\t');
+    assert.equal(last[header.indexOf('locus_tag')], '"cds-65"');
+    assert.equal(last[header.indexOf('cds_bases')], '9');
+    assert.equal(last[header.indexOf('protein_symbols')], '3');
+    assert.equal((await stat(output)).mode & 0o777, 0o600);
+    assert.notEqual((await invoke(['replay-experiment', '--input', input, '--format', 'tsv', '--output', output])).code, 0);
+    assert.notEqual((await invoke(['replay-experiment', '--input', input, '--output', input])).code, 0);
+    assert.equal(await readFile(input, 'utf8'), content); assert.equal(await readFile(output, 'utf8'), table);
+
+    const badInput = join(dir, 'false-protein.json'), rejectedOutput = join(dir, 'must-not-exist.tsv');
+    const forged = await resign(experiment.record, copy => {
+      (copy.fields.cds.value as unknown as typeof experiment.result).rows[64].protein = 'MP*';
+    });
+    await parseAnalysisRecord(forged); await writeFile(badInput, forged);
+    const rejected = await invoke(['replay-experiment', '--input', badInput, '--format', 'tsv', '--output', rejectedOutput]);
+    assert.equal(rejected.code, 1); assert.equal(rejected.output, ''); assert.match(rejected.error, /differ/);
+    await absent(rejectedOutput);
+  }, 30000);
+
+  it('cancels an allocated host-model replay, preserves its source, and can retry the exact parsimonious experiment', async () => {
+    const { validateHostModelInput, analyzeHostMetabolism, createHostFluxRecord } = await import('../../core/src/analysis/host-metabolism');
+    // UP = R = BIO with UP <= 7: the exact primary optimum is 7 and
+    // the secondary L1 sum is three times its selected primary objective.
+    const inputModel = validateHostModelInput({ format: 'phage-explorer-host-model', version: 1,
+      source: { kind: 'demo', name: 'Native private hypothetical host', version: '1', organism: 'Synthetic', strain: 'None',
+        accession: 'synthetic', reference: 'Independent conservation control', license: 'CC0', fluxUnits: 'arbitrary', objectiveUnits: 'arbitrary' },
+      medium: { name: 'Seven units', reference: 'Exact supply bound', bounds: [] },
+      cobra: { id: 'native-route', metabolites: [{ id: 'S', compartment: 'c' }, { id: 'P', compartment: 'c' }], reactions: [
+        { id: 'UP', metabolites: { S: 1 }, lower_bound: 0, upper_bound: 7 },
+        { id: 'R', metabolites: { S: -1, P: 1 }, lower_bound: 0, upper_bound: 10 },
+        { id: 'BIO', metabolites: { P: -1 }, lower_bound: 0, upper_bound: 10, objective_coefficient: 1 },
+      ] } });
+    const result = analyzeHostMetabolism(inputModel, { parsimonious: true });
+    const record = await createHostFluxRecord(inputModel, result), content = serializeAnalysisRecord(record);
+    const dir = await workspace(), input = join(dir, 'host.json'), cancelledOutput = join(dir, 'cancelled.json');
+    await writeFile(input, content);
+    const controller = new AbortController(); let exited: Promise<number> | null = null;
+    const cancelled = await invoke(['replay-experiment', '--input', input, '--output', cancelledOutput], {
+      signal: controller.signal, createWorker: () => {
+        const worker = new Worker(new URL('./research-replay.worker.ts', import.meta.url));
+        exited = new Promise(resolve => worker.once('exit', resolve));
+        const post = worker.postMessage.bind(worker);
+        worker.postMessage = message => { post(message); controller.abort(new DOMException('Stop host replay', 'AbortError')); };
+        return worker;
+      },
+    });
+    assert.equal(cancelled.code, 130); assert.equal(cancelled.output, ''); await absent(cancelledOutput); assert(exited); await exited;
+    const output = join(dir, 'verified-host.json');
+    const successful = await invoke(['replay-experiment', '--input', input, '--output', output]);
+    assert.equal(successful.code, 0, successful.error); assert.equal(JSON.parse(successful.output).verified, true);
+    assert.equal(await readFile(output, 'utf8'), content); assert.equal(await readFile(input, 'utf8'), content);
+    const fresh = await parseAnalysisRecord(await readFile(output, 'utf8'));
+    const baseline = fresh.fields.baseline.value as unknown as typeof result.baseline;
+    assert.equal(fresh.method.version, '2'); assert.equal(fresh.fields.baseline.kind, 'demo');
+    assert.equal(baseline.objective, 7);
+    const selected = baseline.parsimonious!;
+    assert.equal(selected.status, 'optimal'); assert.equal(baseline.objectiveSlack, 7e-7);
+    assert.equal(selected.objectiveFloorTolerance, 7e-7);
+    assert(selected.primaryObjective! >= 7 - 1.4e-6 && selected.primaryObjective! <= 7 + 7e-7);
+    assert(Math.abs(selected.totalAbsoluteFlux! - 3 * selected.primaryObjective!) < 1e-9);
+    assert(selected.certificate!.maxBalanceResidual < 1e-9);
+    assert(!successful.output.includes('Native private hypothetical host'));
+    const unsupported = join(dir, 'unsupported.tsv');
+    const refused = await invoke(['replay-experiment', '--input', input, '--format', 'tsv', '--output', unsupported]);
+    assert.equal(refused.code, 1); assert.match(refused.error, /TSV export is not defined/); await absent(unsupported);
+  }, 30000);
+});
+
 describe('complete standalone motif projections', () => {
   it('exports all non-B candidates through the CLI without overwriting evidence or truncating the table', async () => {
     const experiment = await executeNonBDNARequest({ sequence: 'GGGGGN'.repeat(65),

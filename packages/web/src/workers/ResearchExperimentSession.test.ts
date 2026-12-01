@@ -59,6 +59,88 @@ async function excisionRecord() {
 }
 
 describe('standalone browser experiment execution', () => {
+  it('reopens annotated CDS and recoded consequences through real workers with exact sources and verified tables', async () => {
+    const { createGenomeCdsExperiment, exportGenomeCdsTable } = await import('../../../core/src/genome-cds-export');
+    const { createCdsConsequenceExperiment, exportCdsConsequenceTable } = await import('../../../core/src/analysis/cds-consequences');
+    // Table 4 initiates TTA as Met and translates internal TGA as Trp.
+    // ATG/TGG has the same protein, so both changed codons are synonymous.
+    const input = { name: 'private recoded α.gb', text: '\uFEFF' + [
+      'LOCUS       RECODED 9 bp DNA linear', 'VERSION     RECODED.1', 'FEATURES             Location/Qualifiers',
+      '     CDS             1..9', '                     /transl_table=4', 'ORIGIN', '        1 ttatgataa', '//', '',
+    ].join('\r\n') };
+    const cds = await createGenomeCdsExperiment(input);
+    const consequences = await createCdsConsequenceExperiment({ name: 'Explicit synonymous substitutions', source: 'local', sequences: [
+      { id: 'r', description: 'Supplied reference', sequence: 'TTATGATAA' },
+      { id: 'q', description: 'Both codons changed', sequence: 'ATGTGGTAA' },
+    ] }, input, { referenceId: 'r', terminalGaps: 'missing' });
+    const session = new ResearchExperimentSession(() => new Worker(new URL('./research-workflow.worker.ts', import.meta.url),
+      { type: 'module' }) as unknown as ResearchExperimentWorker);
+    session.activate();
+    try {
+      for (const [record, table] of [[cds.record, exportGenomeCdsTable(cds)],
+        [consequences.record, exportCdsConsequenceTable(consequences)]] as const) {
+        const original = '\uFEFF \r\n' + JSON.stringify(record) + '\r\n ', bytes = new TextEncoder().encode(original);
+        expect(await session.openFile({ name: 'private experiment.json', size: bytes.length, arrayBuffer: async () => bytes.slice().buffer })).toBe(true);
+        expect(session.getSnapshot().document?.verified).toBeNull();
+        expect(await session.export('original')).toBe(original);
+        expect(await session.verify()).toBe(true);
+        const verified = session.getSnapshot().document!.verified!;
+        expect(verified.record).toEqual(record); expect(verified.formats).toEqual(['json', 'tsv']);
+        expect(verified.record.inputs.some(source => JSON.stringify(source.data) === JSON.stringify(input))).toBe(true);
+        if (record.method.id === 'genome-annotated-cds-export') {
+          expect((verified.record.fields.cds.value as unknown as typeof cds.result).rows[0].protein).toBe('MW*');
+        } else {
+          const rows = verified.record.fields.consequences.value as unknown as typeof consequences.consequences;
+          expect(rows[0].queryProtein).toBe('MW*'); expect(rows[0].effects).toEqual(['synonymous']);
+        }
+        expect(await session.export('json')).toBe(serializeAnalysisRecord(record));
+        expect(await session.export('tsv')).toBe(table);
+        expect(await session.export('fasta')).toBeNull(); // CDS DNA versus protein requires an explicit molecule choice.
+        expect(session.getSnapshot().document!.verified).toBe(verified);
+      }
+      const changed = structuredClone(cds.record);
+      (changed.fields.cds.value as unknown as typeof cds.result).rows[0].protein = 'MA*';
+      const forged = serializeAnalysisRecord(await createAnalysisRecord(changed));
+      expect(await session.openText(forged, 'Altered protein')).toBe(true);
+      const inspected = session.getSnapshot().document;
+      expect(await session.verify()).toBe(false);
+      expect(session.getSnapshot().error).toMatch(/differ/);
+      expect(session.getSnapshot().document).toBe(inspected);
+      expect(session.getSnapshot().document?.verified).toBeNull();
+      expect(await session.export('original')).toBe(forged);
+    } finally { session.deactivate(); }
+  }, 30000);
+
+  it('restores environmental observations and exports missing samples without turning them into observed zeros', async () => {
+    const { validateEnvironmentalDataset, analyzeEnvironmentalDataset, createEnvironmentalAnalysisRecord,
+      environmentalEvidenceTsv } = await import('../../../core/src/analysis/environmental-evidence');
+    const dataset = validateEnvironmentalDataset({ format: 'phage-explorer-environmental', version: 1,
+      name: 'Hand-counted sample panel', query: { id: 'private', label: 'Explicit synthetic query', accession: null },
+      source: { kind: 'local', study: 'Arithmetic fixture, not empirical research', reference: null, version: '1', license: 'CC0' },
+      measurement: { type: 'counts', method: 'Declared fixture counts', normalization: 'Equal sample volumes' },
+      samples: [['detected', 8], ['not-detected', 0], ['not-assayed', null]].map(([occurrence, abundance], index) => ({
+        id: 'sample-' + index, accession: null, biome: 'freshwater', country: null, location: null,
+        collectionDate: index === 0 ? '2024-02' : null, occurrence, abundance,
+      })) });
+    const analysis = analyzeEnvironmentalDataset(dataset), record = await createEnvironmentalAnalysisRecord(dataset, analysis);
+    const session = new ResearchExperimentSession(() => new Worker(new URL('./research-workflow.worker.ts', import.meta.url),
+      { type: 'module' }) as unknown as ResearchExperimentWorker);
+    session.activate();
+    try {
+      expect(await session.openText(serializeAnalysisRecord(record))).toBe(true);
+      expect(await session.verify()).toBe(true);
+      const verified = session.getSnapshot().document!.verified!, result = verified.record.fields.environment.value as unknown as typeof analysis;
+      expect(result.totals).toEqual({ samples: 3, assayed: 2, detected: 1, notDetected: 1, notAssayed: 1, located: 0, dated: 1 });
+      expect(result.biomes[0].detectionFraction).toBe(.5); expect(result.biomes[0].meanAbundance).toBe(4);
+      expect(verified.record.inputs[0].data).toEqual(dataset);
+      const table = await session.export('tsv');
+      expect(table).toBe(environmentalEvidenceTsv(dataset, analysis));
+      expect(table).toContain('not-assayed'); expect(table).toContain('2024-02');
+      expect(await session.export('json')).toBe(serializeAnalysisRecord(record));
+      expect(session.getSnapshot().document!.verified).toBe(verified);
+    } finally { session.deactivate(); }
+  }, 30000);
+
   it('inspects an unknown method without running it, then retains the original when verification is unsupported', async () => {
     const record = await digestRecord();
     const unknown = await createAnalysisRecord({ ...record, method: { ...record.method, id: 'unsupported-method-from-another-version' } });
