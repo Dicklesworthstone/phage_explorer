@@ -14,6 +14,7 @@ import { readAbundanceFile, readAbundanceStdin } from './abundance';
 export const GENOME_CDS_HELP = `Annotated CDS and proteome export (local files only; no catalog or network required)
 
   phage-explorer genome-cds inspect INPUT
+  phage-explorer genome-cds prepare ANNOTATION_GFF3 --fasta SEQUENCE_FASTA [--output NEW_FILE]
   phage-explorer genome-cds export INPUT [--record ACCESSION_OR_CONTENT_ID] [--genes ID,ID]
   phage-explorer genome-cds replay SAVED_ANALYSIS
 
@@ -22,8 +23,15 @@ Common options:
   --output NEW_FILE                         write a new file instead of stdout
   -                                         read INPUT from stdin
 
-INPUT accepts local GenBank, FASTA, portable genome bundles and captured catalog
-genome snapshots. inspect lists record content IDs, mapped CDS IDs and import
+INPUT accepts local GenBank, FASTA, embedded-FASTA GFF3, paired GFF3 sources,
+portable genome bundles and captured catalog genome snapshots.
+prepare reads two explicit regular files (plain or gzip), validates their sequence
+IDs and annotation bounds, and exports a paired GFF3 source JSON. Both original
+filenames and exact decoded contents are retained. GFF3 must not also embed FASTA.
+The prepared source works with genome import, CDS exports and other annotation
+analyses; no network lookup, inferred genes or sequence replacement occurs.
+Both files together and the saved source must fit within 10 MiB.
+inspect lists record content IDs, mapped CDS IDs and import
 warnings. Multi-record inputs require --record; a duplicate accession requires
 the full content ID. --genes selects distinct mapped CDS IDs in that record.
 
@@ -41,7 +49,7 @@ Input, saved records and output are bounded to 10 MiB. At most 12,000 CDS and
 8,000,000 extracted bases are accepted in one result. Ctrl-C cancels before output.
 `;
 
-export type GenomeCdsOperation = 'inspect' | 'export' | 'replay';
+export type GenomeCdsOperation = 'inspect' | 'prepare' | 'export' | 'replay';
 export type GenomeCdsFormat = 'json' | 'tsv' | 'cds-fasta' | 'protein-fasta';
 export interface GenomeCdsCommand {
   operation: GenomeCdsOperation;
@@ -50,6 +58,7 @@ export interface GenomeCdsCommand {
   format: GenomeCdsFormat;
   record?: string;
   geneIds?: number[];
+  fasta?: string;
 }
 export interface GenomeCdsCommandIO {
   stdin: Readable;
@@ -86,14 +95,14 @@ function cleanError(cause: unknown): string {
 export function parseGenomeCdsCommand(args: string[]): GenomeCdsCommand | null {
   const { values, positionals } = parseArgs({ args, strict: true, allowPositionals: true, options: {
     record: { type: 'string' }, genes: { type: 'string' }, format: { type: 'string' },
-    output: { type: 'string' }, help: { type: 'boolean', short: 'h' },
+    output: { type: 'string' }, fasta: { type: 'string' }, help: { type: 'boolean', short: 'h' },
   } });
   if (values.help || args.length === 0) return null;
   const [operation, input] = positionals;
-  if (positionals.length !== 2 || !['inspect', 'export', 'replay'].includes(operation)) {
-    throw new Error('Expected genome-cds inspect|export|replay INPUT. See genome-cds --help.');
+  if (positionals.length !== 2 || !['inspect', 'prepare', 'export', 'replay'].includes(operation)) {
+    throw new Error('Expected genome-cds inspect|prepare|export|replay INPUT. See genome-cds --help.');
   }
-  if (!input.trim() || [values.record, values.genes, values.output].some(value => value !== undefined && !value.trim())) {
+  if (!input.trim() || [values.record, values.genes, values.output, values.fasta].some(value => value !== undefined && !value.trim())) {
     throw new Error('File paths and selections must not be empty.');
   }
   const format = values.format ?? 'json';
@@ -104,6 +113,10 @@ export function parseGenomeCdsCommand(args: string[]): GenomeCdsCommand | null {
     throw new Error('--record and --genes apply only to export; replay retains the exact saved selection.');
   }
   if (operation === 'inspect' && format !== 'json') throw new Error('inspect lists genome records as JSON; sequence and table formats require export or replay.');
+  if (operation === 'prepare') {
+    if (!values.fasta || input === '-' || values.fasta === '-') throw new Error('prepare requires an annotation file path and --fasta FILE; stdin is not a paired file.');
+    if (format !== 'json') throw new Error('prepare exports a paired source as JSON; analyze it before exporting CDS sequences.');
+  } else if (values.fasta !== undefined) throw new Error('--fasta applies only to prepare; saved sources and replay cannot be overridden.');
   let geneIds: number[] | undefined;
   if (values.genes !== undefined) {
     if (!/^[1-9]\d*(,[1-9]\d*)*$/.test(values.genes)) throw new Error('--genes must contain comma-separated positive mapped CDS IDs.');
@@ -113,7 +126,8 @@ export function parseGenomeCdsCommand(args: string[]): GenomeCdsCommand | null {
     }
   }
   return { operation: operation as GenomeCdsOperation, input, format: format as GenomeCdsFormat,
-    record: values.record, geneIds, output: values.output === '-' ? undefined : values.output };
+    record: values.record, geneIds, output: values.output === '-' ? undefined : values.output,
+    ...(values.fasta === undefined ? {} : { fasta: values.fasta }) };
 }
 
 function exportResult(experiment: GenomeCdsExperiment, format: GenomeCdsFormat): string {
@@ -132,30 +146,36 @@ export async function runGenomeCdsCommand(args: string[], io: GenomeCdsCommandIO
     check(io.signal);
     const destination = command.output ? resolve(command.output) : undefined;
     if (destination) await assertNewOutput(destination);
-    const limit = command.operation === 'replay' ? GENOME_CDS_LIMITS.recordBytes : GENOME_CDS_LIMITS.inputBytes;
-    const text = command.input === '-'
-      ? await readAbundanceStdin(io.stdin, limit, io.signal)
-      : await readAbundanceFile(command.input, limit, io.signal);
-    check(io.signal);
     let output: string;
-    if (command.operation === 'replay') {
-      output = exportResult(await replayGenomeCdsExperiment(text.replace(/^\uFEFF/, ''), io.signal), command.format);
+    if (command.operation === 'prepare') {
+      const { loadTerminalGenomePair } = await import('../local-genome-session');
+      const result = await loadTerminalGenomePair(command.input, command.fasta!, io.signal ?? new AbortController().signal);
+      output = result.genomes[0].original.text + '\n';
     } else {
-      const input = { name: command.input === '-' ? 'stdin genome' : basename(command.input), text };
-      if (command.operation === 'inspect') {
-        const { genomes } = await importLocalGenomes(input);
-        check(io.signal);
-        output = JSON.stringify({ records: genomes.map(genome => ({
-          name: genome.phage.name, accession: genome.phage.accession, contentId: genome.phage.localGenome!.contentId,
-          sequenceSha256: genome.phage.localGenome!.sequenceSha256, genomeLength: genome.sequence.length,
-          format: genome.phage.localGenome!.format, warnings: genome.warnings,
-          cds: genome.phage.genes.filter(gene => gene.type?.toUpperCase() === 'CDS').map(gene => ({
-            id: gene.id, name: gene.name, locusTag: gene.locusTag, product: gene.product,
-          })),
-        })) }, null, 2) + '\n';
+      const limit = command.operation === 'replay' ? GENOME_CDS_LIMITS.recordBytes : GENOME_CDS_LIMITS.inputBytes;
+      const text = command.input === '-'
+        ? await readAbundanceStdin(io.stdin, limit, io.signal)
+        : await readAbundanceFile(command.input, limit, io.signal);
+      check(io.signal);
+      if (command.operation === 'replay') {
+        output = exportResult(await replayGenomeCdsExperiment(text.replace(/^\uFEFF/, ''), io.signal), command.format);
       } else {
-        const experiment = await createGenomeCdsExperiment(input, { record: command.record, geneIds: command.geneIds }, io.signal);
-        output = exportResult(experiment, command.format);
+        const input = { name: command.input === '-' ? 'stdin genome' : basename(command.input), text };
+        if (command.operation === 'inspect') {
+          const { genomes } = await importLocalGenomes(input);
+          check(io.signal);
+          output = JSON.stringify({ records: genomes.map(genome => ({
+            name: genome.phage.name, accession: genome.phage.accession, contentId: genome.phage.localGenome!.contentId,
+            sequenceSha256: genome.phage.localGenome!.sequenceSha256, genomeLength: genome.sequence.length,
+            format: genome.phage.localGenome!.format, warnings: genome.warnings,
+            cds: genome.phage.genes.filter(gene => gene.type?.toUpperCase() === 'CDS').map(gene => ({
+              id: gene.id, name: gene.name, locusTag: gene.locusTag, product: gene.product,
+            })),
+          })) }, null, 2) + '\n';
+        } else {
+          const experiment = await createGenomeCdsExperiment(input, { record: command.record, geneIds: command.geneIds }, io.signal);
+          output = exportResult(experiment, command.format);
+        }
       }
     }
     check(io.signal);

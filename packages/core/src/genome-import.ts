@@ -3,6 +3,42 @@ import { analysisJson } from './analysis-result';
 
 export const GENOME_IMPORT_LIMITS = { bytes: 10 * 1024 * 1024, records: 100, bases: 5_000_000, features: 50_000, segments: 1000 } as const;
 export interface GenomeInput { name: string; text: string }
+/** One replayable source with both submitted files intact; no filesystem references. */
+export interface Gff3GenomeSource {
+  format: 'phage-explorer-gff3-source';
+  version: 1;
+  annotation: GenomeInput;
+  sequence: GenomeInput;
+}
+
+function validateGff3GenomeSource(value: unknown): Gff3GenomeSource {
+  if (!snapshotObject(value) || value.format !== 'phage-explorer-gff3-source' || value.version !== 1
+    || Object.keys(value).some(key => !['format', 'version', 'annotation', 'sequence'].includes(key))) {
+    throw new Error('Expected a version 1 paired GFF3 source with annotation and sequence inputs.');
+  }
+  let bytes = 0;
+  for (const key of ['annotation', 'sequence'] as const) {
+    const input = value[key];
+    if (!snapshotObject(input) || Object.keys(input).some(field => !['name', 'text'].includes(field))
+      || typeof input.name !== 'string' || !input.name.trim() || input.name.length > 2000 || typeof input.text !== 'string') {
+      throw new Error('Paired GFF3 ' + key + ' requires an original filename and complete text.');
+    }
+    bytes += new TextEncoder().encode(input.text).length;
+    if (bytes > GENOME_IMPORT_LIMITS.bytes) throw new Error('Combined GFF3 and FASTA sources exceed the 10 MiB limit.');
+  }
+  return value as unknown as Gff3GenomeSource;
+}
+
+/** Package exact decoded sources without concatenating, normalizing or parsing
+ * their contents. Import the returned input to validate every seqid/feature.
+ */
+export function createGff3GenomeInput(annotation: GenomeInput, sequence: GenomeInput): GenomeInput {
+  const source = validateGff3GenomeSource({ format: 'phage-explorer-gff3-source', version: 1, annotation, sequence });
+  const text = JSON.stringify(source, null, 2);
+  if (new TextEncoder().encode(text).length > GENOME_IMPORT_LIMITS.bytes) throw new Error('Paired GFF3 source exceeds the 10 MiB limit.');
+  return { name: 'paired-gff3-source.json', text };
+}
+
 export interface LocalGenome {
   phage: PhageFull;
   sequence: string;
@@ -554,16 +590,19 @@ function gff3MapFeature(group: Gff3Group, length: number, circularLandmark: bool
   feature.segments = segments;
 }
 
-/** GFF3 v3 + embedded DNA, bounded without external sequence or ontology retrieval.
+/** GFF3 v3 + supplied DNA, bounded without external sequence or ontology retrieval.
  * Phase/ID/circular semantics: https://github.com/The-Sequence-Ontology/Specifications/blob/master/gff3.md
  * Explicit partial bounds/part ordering/source code: https://www.ncbi.nlm.nih.gov/datasets/docs/v2/reference-docs/file-formats/annotation-files/about-ncbi-gff3/
  */
-function parseGff3Records(text: string, original: GenomeInput): ParsedRecord[] {
+function parseGff3Records(text: string, original: GenomeInput, externalFasta?: string): ParsedRecord[] {
   const lines = text.split('\n');
   if (!/^##gff-version 3(?:\.\d+){0,2}\s*$/.test(lines[0])) throw new Error('GFF3 must begin with a supported ##gff-version 3 declaration.');
-  const fastaIndex = lines.indexOf('##FASTA');
-  if (fastaIndex < 0) throw new Error('GFF3 import requires a trailing ##FASTA section with every referenced DNA sequence; annotation-only or paired files are unsupported.');
-  const records = parseFastaRecords({ name: original.name, text: lines.slice(fastaIndex + 1).join('\n') });
+  const embeddedFastaIndex = lines.indexOf('##FASTA');
+  if (externalFasta !== undefined && embeddedFastaIndex >= 0) throw new Error('Paired GFF3 annotations must not also contain an embedded ##FASTA section. Choose one sequence source.');
+  if (externalFasta === undefined && embeddedFastaIndex < 0) throw new Error('GFF3 import requires a trailing ##FASTA section or an explicitly paired FASTA source with every referenced DNA sequence.');
+  const fastaIndex = externalFasta === undefined ? embeddedFastaIndex : lines.length;
+  const records = parseFastaRecords({ name: original.name, text: externalFasta ?? lines.slice(fastaIndex + 1).join('\n') });
+  const sequenceSource = externalFasta === undefined ? 'embedded FASTA' : 'paired FASTA';
   const bySeqid = new Map<string, ParsedRecord>();
   for (const record of records) {
     record.accession = gff3Decode(record.accession, 'GFF3 FASTA identifier');
@@ -583,7 +622,7 @@ function parseGff3Records(text: string, original: GenomeInput): ParsedRecord[] {
         const seqid = gff3Decode(match[1], 'GFF3 line ' + (i + 1)), start = Number(match[2]), end = Number(match[3]);
         const record = bySeqid.get(seqid);
         if (!record || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start > end || end > record.sequence.length || regions.has(seqid)) {
-          throw new Error('GFF3 sequence-region must uniquely bind to coordinates within an embedded FASTA sequence.');
+          throw new Error('GFF3 sequence-region must uniquely bind to coordinates within ' + (externalFasta === undefined ? 'an ' : 'a ') + sequenceSource + ' sequence.');
         }
         regions.set(seqid, { start, end });
       }
@@ -602,7 +641,7 @@ function parseGff3Records(text: string, original: GenomeInput): ParsedRecord[] {
     const cds = type === 'CDS' || type === 'SO:0000316';
     if (cds && phase === '.' || !cds && phase !== '.') throw new Error('GFF3 line ' + (i + 1) + ': CDS requires phase 0, 1 or 2; other feature types require a dot.');
     const seqid = gff3Decode(rawSeqid, 'GFF3 line ' + (i + 1)), record = bySeqid.get(seqid);
-    if (!record) throw new Error('GFF3 line ' + (i + 1) + ': seqid ' + seqid + ' has no embedded FASTA sequence.');
+    if (!record) throw new Error('GFF3 line ' + (i + 1) + ': seqid ' + seqid + ' has no ' + sequenceSource + ' sequence.');
     const row: Gff3Row = { line: i + 1, seqid, source: gff3Decode(rawSource, 'GFF3 line ' + (i + 1)), type,
       start: Number(from), end: Number(to), score, strand: strand as Gff3Row['strand'],
       phase: phase === '.' ? null : Number(phase) as 0 | 1 | 2, attributes: gff3Attributes(attrs, i + 1) };
@@ -729,7 +768,7 @@ function parseGff3Records(text: string, original: GenomeInput): ParsedRecord[] {
     }
   }
   for (const record of records) {
-    if (!record.featureRows) record.warnings.push('No GFF3 annotations were supplied for this embedded FASTA sequence.');
+    if (!record.featureRows) record.warnings.push('No GFF3 annotations were supplied for this ' + sequenceSource + ' sequence.');
     if (record.features.some(feature => feature.type === 'CDS' && feature.segments && !Object.hasOwn(feature.qualifiers, 'transl_table'))) {
       record.warnings.push('No explicit translation table is supplied for some CDS features; existing translation tools use the standard code (table 1). Declare transl_table for an alternative code.');
     }
@@ -883,13 +922,13 @@ function parseInputRecords(input: GenomeInput): { records: ParsedRecord[]; view?
   let view: LocalGenomeView | undefined;
   if (text.startsWith('{')) {
     const bundle = JSON.parse(text) as Record<string, unknown>;
-    if (bundle.format !== 'phage-explorer-catalog-snapshot') {
+    if (bundle.format !== 'phage-explorer-catalog-snapshot' && bundle.format !== 'phage-explorer-gff3-source') {
       if (bundle.format !== 'phage-explorer-local-genomes' || bundle.version !== 1 || !Array.isArray(bundle.inputs)
         || !bundle.inputs.length || bundle.inputs.length > GENOME_IMPORT_LIMITS.records) throw new Error('Unsupported local genome bundle');
       inputs = bundle.inputs.map(item => {
         if (!item || typeof item !== 'object' || typeof item.name !== 'string' || item.name.length > 2000 || typeof item.text !== 'string') throw new Error('Invalid bundled input');
         if (item.text.replace(/^\uFEFF/, '').trimStart().startsWith('{') &&
-          JSON.parse(item.text.replace(/^\uFEFF/, '')).format !== 'phage-explorer-catalog-snapshot') {
+          !['phage-explorer-catalog-snapshot', 'phage-explorer-gff3-source'].includes(JSON.parse(item.text.replace(/^\uFEFF/, '')).format)) {
           throw new Error('Nested input bundles are not supported');
         }
         return { name: item.name, text: item.text };
@@ -899,7 +938,15 @@ function parseInputRecords(input: GenomeInput): { records: ParsedRecord[]; view?
   }
   const records = inputs.flatMap(source => {
     const normalized = source.text.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').trim();
-    if (normalized.startsWith('{')) return [parseCatalogRecord(source)];
+    if (normalized.startsWith('{')) {
+      const value: unknown = JSON.parse(normalized);
+      if (snapshotObject(value) && value.format === 'phage-explorer-gff3-source') {
+        const pair = validateGff3GenomeSource(value);
+        const normalize = (input: GenomeInput) => input.text.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').trim();
+        return parseGff3Records(normalize(pair.annotation), source, normalize(pair.sequence));
+      }
+      return [parseCatalogRecord(source)];
+    }
     if (normalized.startsWith('##gff-version')) return parseGff3Records(normalized, source);
     if (normalized.startsWith('>')) return parseFastaRecords({ name: source.name, text: normalized }).map(record => ({ ...record, original: source }));
     if (normalized.startsWith('LOCUS')) {
@@ -908,7 +955,7 @@ function parseInputRecords(input: GenomeInput): { records: ParsedRecord[]; view?
       if (raws.length - 1 > GENOME_IMPORT_LIMITS.records) throw new Error('Import requires 1–100 records');
       return raws.slice(0, -1).map(raw => ({ ...parseGenbankRecord(`${raw.trim()}\n//`, source.name), original: source }));
     }
-    throw new Error('Expected FASTA, GenBank, GFF3 with embedded ##FASTA, a catalog snapshot or a version 1 local genome bundle');
+    throw new Error('Expected FASTA, GenBank, GFF3 with embedded ##FASTA, a paired GFF3 source, a catalog snapshot or a version 1 local genome bundle');
   });
   if (!records.length || records.length > GENOME_IMPORT_LIMITS.records) throw new Error('Import requires 1–100 records');
   if (records.reduce((sum, record) => sum + (record.catalog?.genome.genes.length ?? record.featureRows ?? record.features.length), 0) > GENOME_IMPORT_LIMITS.features) throw new Error('Import exceeds the 50,000-feature total limit');

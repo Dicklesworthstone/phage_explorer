@@ -169,8 +169,8 @@ The full web experience is live at **https://phage-explorer.org**. It includes:
 - **Mobile-Friendly** — Touch gestures, bottom sheets, haptic feedback
 
 **Local genomes in the current source build:** Open the command palette and choose
-**Local genomes: import or export**. Paste or select DNA FASTA, GenBank, or GFF3
-files with an embedded `##FASTA` section,
+**Local genomes: import or export**. Paste or select DNA FASTA, GenBank, GFF3
+files with an embedded `##FASTA` section, or a prepared paired GFF3 source JSON,
 review their records and annotation warnings, then add them to the existing
 sequence viewer, gene map, comparison tools and sequence analyses. Different
 records with the same accession require an explicit choice; curated records are
@@ -181,9 +181,12 @@ GFF3 imports retain each contig, original feature rows, attributes and CDS phase
 Multipart CDS with the same feature ID are joined in transcript order on either
 strand. The first phase sets the reading offset once; later phases must agree
 with the joined frame. Invalid or unsupported annotations are rejected or reported
-as excluded, and no genes are inferred from bare FASTA. A GFF3 file without embedded
-sequence requires conversion to a self-contained source before import; the importer
-does not read a separate FASTA path. Imported GFF3 CDS can be inspected and exported,
+as excluded, and no genes are inferred from bare FASTA. For separately supplied
+GFF3 annotations and DNA FASTA, `genome-cds prepare` creates a portable source
+containing both original filenames and exact decoded texts. Sequence identifiers
+must match the annotation rows and declared coordinate bounds. An annotation
+file cannot also embed a second FASTA source. Unannotated contigs remain available
+with explicit warnings. Imported GFF3 CDS can be inspected and exported,
 counted into source-backed codon references, and used for exact-reference coding
 consequences and annotated pangenome workflows. Their original source travels with
 portable bundles and replayable experiments. The host enzyme-to-reaction annotation
@@ -226,6 +229,11 @@ bun run dev --import my-phage.gb.gz --no-catalog --export-bundle compressed-sess
 # Import supplied GFF3 annotations and their embedded sequences.
 bun run dev --import annotated-phage.gff3.gz --no-catalog --export-bundle annotated-session.json
 
+# Prepare separately supplied annotations and DNA, including gzip files.
+phage-explorer genome-cds prepare genomic.gff.gz --fasta genomic.fna.gz \
+  --output paired-source.json
+bun run dev --import paired-source.json --no-catalog
+
 # Reopen the exact inputs and selected view, without requiring a catalog database.
 bun run dev --import my-session.json --no-catalog --export-bundle next-session.json
 ```
@@ -248,7 +256,14 @@ product FASTA. Existing workflow drafts and results remain accessible. See the
 [standalone experiment guide](docs/TERMINAL_RESEARCH_REPLAY.md#inspect-a-standalone-experiment-in-the-terminal)
 for formats, verification states and cancellation.
 
-The native coding-consequence command also accepts self-contained GFF3 through
+The paired source is a versioned `phage-explorer-gff3-source` envelope, usable
+directly or inside ordinary local genome bundles. Both decoded files together,
+and the serialized envelope, must fit within 10 MiB. Neither file is rewritten
+or silently substituted. `genome-cds inspect paired-source.json` lists contigs
+and mapped CDS; `genome-cds export paired-source.json --record CONTIG_ID
+--format protein-fasta` exports the chosen contig's supplied annotations.
+
+The native coding-consequence command also accepts self-contained GFF3 or a paired source through
 `--annotation` (the existing `--genbank` flag remains accepted):
 
 ```bash

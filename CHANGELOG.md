@@ -6,6 +6,20 @@ All notable changes to [Phage Explorer](https://github.com/Dicklesworthstone/pha
 
 ## Unreleased
 
+### Paired GFF3 annotations and original FASTA sequences
+
+- Import a strict, portable source containing separate GFF3 annotations and DNA
+  FASTA. Preserve both original filenames and decoded texts, including BOMs and
+  line endings, through genome bundles and numerical replay.
+- Add `genome-cds prepare ANNOTATION --fasta SEQUENCE` with gzip decoding,
+  sequence-ID and coordinate checks, cancellable file loading, and new-file-only
+  output. The prepared source feeds existing CDS/protein export, coding
+  consequences, annotated pangenomes and source-backed codon analyses.
+- Reject conflicting embedded/external sequences, missing or duplicate sequence
+  IDs, invalid bounds, nested bundles and oversized inputs. Report unannotated
+  FASTA contigs explicitly; keep existing source identities unchanged.
+  [Paired-source preparation and import](README.md#option-3-web-app).
+
 ### Preserve scientific settings when editing phylogeny workflows
 
 - Author and edit excluded alignment regions and source-aware bootstrap block

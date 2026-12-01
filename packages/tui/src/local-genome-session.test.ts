@@ -5,8 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { importLocalGenomes, exportLocalGenomeBundle, GENOME_IMPORT_LIMITS, type GenomeImportResult } from '../../core/src/genome-import';
 import type { PhageRepository } from '../../db-runtime/src/types';
-import { TerminalGenomeSession, loadTerminalGenomeFile, terminalGenomeLabel, type TerminalGenomeAccepted } from './local-genome-session';
-import { readTerminalGenomeFile } from './local-genome-import.worker';
+import { TerminalGenomeSession, loadTerminalGenomeFile, loadTerminalGenomePair, terminalGenomeLabel, type TerminalGenomeAccepted } from './local-genome-session';
+import { readTerminalGenomeFile, readTerminalGenomePair } from './local-genome-import.worker';
 import { createHash } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
@@ -196,6 +196,63 @@ describe('interactive terminal local genome sessions', () => {
       assert.strictEqual(session.getSnapshot().repository, accepted);
       assert.equal(session.getSnapshot().localCount, 1);
       assert.deepEqual((await importLocalGenomes({ name: 'bundle.json', text: session.exportBundle() })).genomes, restored.genomes);
+    } finally { await session.close(); }
+  });
+  it('reviews paired gzip GFF3 and FASTA in an owned worker and retains both originals after acceptance and bundle export', async () => {
+    const { directory } = await fixture();
+    const annotation = '\ufeff##gff-version 3\r\nc\ttool\tCDS\t1\t9\t.\t-\t0\tID=reverse;transl_table=11\r\n';
+    const sequence = '\ufeff>c complete source\r\nTTATTTCAT\r\n';
+    const gff = join(directory, 'annotations α.gff3.gz'), fasta = join(directory, 'genomic β.fna.gz');
+    await writeFile(gff, gzipSync(annotation)); await writeFile(fasta, gzipSync(sequence));
+    const expected = { format: 'phage-explorer-gff3-source', version: 1,
+      annotation: { name: 'annotations α.gff3.gz', text: annotation }, sequence: { name: 'genomic β.fna.gz', text: sequence } };
+    const direct = await readTerminalGenomePair(gff, fasta);
+    const loaded = await loadTerminalGenomePair(gff, fasta, new AbortController().signal);
+    // Worker structured cloning turns the parser's null-prototype attribute maps
+    // into ordinary maps; every submitted value and content identity must match.
+    assert.deepEqual(loaded, structuredClone(direct));
+    const session = new TerminalGenomeSession(null), initial = session.getSnapshot().repository;
+    try {
+      await session.prepare(gff, fasta);
+      assert.equal(session.getSnapshot().error, null);
+      assert.equal(session.getSnapshot().localCount, 0);
+      assert.strictEqual(session.getSnapshot().repository, initial);
+      const review = session.getSnapshot().review!;
+      assert.deepEqual(review.genomes, loaded.genomes);
+      assert.deepEqual(JSON.parse(review.genomes[0].original.text), expected);
+      assert.equal(review.genomes[0].phage.genes[0].strand, '-');
+      assert.equal(await session.accept(false, () => {}), true);
+      const accepted = session.getSnapshot().repository;
+      const exported = session.exportBundle();
+      assert.deepEqual(structuredClone((await importLocalGenomes({ name: 'portable.json', text: exported })).genomes), review.genomes);
+      const broken = join(directory, 'broken.fna.gz'); await writeFile(broken, gzipSync(sequence).subarray(0, 12));
+      await session.prepare(gff, broken);
+      assert.match(session.getSnapshot().error!, /gzip/);
+      assert.equal(session.getSnapshot().review, null);
+      assert.strictEqual(session.getSnapshot().repository, accepted);
+      assert.equal(session.getSnapshot().localCount, 1);
+      assert.equal(session.exportBundle(), exported);
+    } finally { await session.close(); }
+  });
+  it('cancels paired loading promptly and never replaces a newer review with an abandoned pair', async () => {
+    const { source } = await fixture();
+    const cancelled = new AbortController(); cancelled.abort();
+    await assert.rejects(loadTerminalGenomePair(source, source, cancelled.signal), { name: 'AbortError' });
+    const pending = deferred<GenomeImportResult>(), imported = await parsed();
+    let pairSignal: AbortSignal | undefined;
+    const session = new TerminalGenomeSession(null, [], async () => imported, async (annotationPath, sequencePath, signal) => {
+      assert.equal(annotationPath, 'annotations.gff3'); assert.equal(sequencePath, 'sequence.fna');
+      pairSignal = signal; return pending.promise;
+    });
+    try {
+      const abandoned = session.prepare('annotations.gff3', 'sequence.fna');
+      session.cancel(); assert.equal(pairSignal?.aborted, true);
+      await session.prepare('new.gb');
+      const review = session.getSnapshot().review;
+      pending.resolve(await importLocalGenomes({ name: 'abandoned.fa', text: '>old\nCCCCCCCC\n' }));
+      await abandoned;
+      assert.strictEqual(session.getSnapshot().review, review);
+      assert.equal(session.getSnapshot().localCount, 0);
     } finally { await session.close(); }
   });
   it('requires an explicit collision decision and never replaces a catalog or earlier private record', async () => {

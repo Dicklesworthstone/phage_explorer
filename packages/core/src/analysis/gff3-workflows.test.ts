@@ -2,7 +2,7 @@ import { describe, it } from 'bun:test';
 import assert from 'node:assert/strict';
 import { createAnalysisRecord, serializeAnalysisRecord } from '../analysis-result';
 import { replayAnalysisRecord } from '../analysis-replay';
-import { exportLocalGenomeBundle, importLocalGenomes, isAnnotatedGenomeSource } from '../genome-import';
+import { createGff3GenomeInput, exportLocalGenomeBundle, importLocalGenomes, isAnnotatedGenomeSource } from '../genome-import';
 import { createGenomeCdsExperiment } from '../genome-cds-export';
 import { createCdsConsequenceExperiment, replayCdsConsequenceExperiment } from './cds-consequences';
 import { createAnnotatedAlignmentPangenome, replayAlignmentPangenome } from './alignment-pangenome';
@@ -19,6 +19,28 @@ const graphInput = (reference: string, query: string) => ({ ...alignment(referen
   format: 'phage-explorer-pangenome' as const, version: 1 as const });
 
 describe('embedded-FASTA GFF3 scientific workflows', () => {
+  it('replays paired named annotation and sequence sources through CDS, pangenome and reference-codon consumers', async () => {
+    const annotation = { name: 'separate.gff3', text: '\uFEFF##gff-version 3\r\n'
+      + 'REF\ttool\tCDS\t1\t4\t.\t+\t0\tID=coding;transl_table=11\r\n'
+      + 'REF\ttool\tCDS\t9\t13\t.\t+\t2\tID=coding;transl_table=11\r\n' };
+    const sequence = { name: 'separate.fna', text: '\uFEFF>REF original description\r\nATGAGGGGAATAA\r\n' };
+    const input = createGff3GenomeInput(annotation, sequence), genome = (await importLocalGenomes(input)).genomes[0];
+    const exported = await createGenomeCdsExperiment(input);
+    assert.equal(exported.result.rows[0].cds, 'ATGAAATAA'); assert.equal(exported.result.rows[0].protein, 'MK*');
+    const graph = await createAnnotatedAlignmentPangenome(graphInput(genome.sequence, 'ATGAGGGGAGTAA'),
+      { referenceId: 'ref', alignment: 'provided' }, input);
+    assert.deepEqual(graph.cds.consequences.map(row => [row.queryCds, row.queryProtein, row.effects]), [['ATGAAGTAA', 'MK*', ['synonymous']]]);
+    assert.deepEqual(graph.record.inputs.find(value => value.id === 'annotation')?.data, input);
+    const corpus = await createCodonReferenceCorpus(input, { ...metadata, geneticCode: 11 });
+    assert.equal(corpus.reference.counts.AAA, 1); assert.equal(corpus.reference.counts.ATG, 1); assert.equal(corpus.reference.counts.TAA, 1);
+    assert.deepEqual(JSON.parse((corpus.record.inputs[0].data as { text: string }).text), { format: 'phage-explorer-gff3-source', version: 1, annotation, sequence });
+    const cai = await createReferenceCodonExperiment(referenceGenomeFromPhage(genome.phage), genome.sequence, serializeAnalysisRecord(corpus.record));
+    assert.equal(cai.analysis.summary.cai, 1);
+    for (const experiment of [exported, graph, graph.cds, corpus, cai]) {
+      assert.deepEqual((await replayAnalysisRecord(serializeAnalysisRecord(experiment.record))).record, experiment.record);
+    }
+  });
+
   it('carries a phase-spanning joined CDS through DNA/protein exports, consequences, pangenome and replay', async () => {
     // The first row contributes ATGA, the second AATAA. Its phase 2 finishes
     // the interrupted AAA codon; those two bases must not be trimmed away.

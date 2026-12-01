@@ -1,8 +1,10 @@
 import { describe, expect, test } from 'bun:test';
 import { gzipSync } from 'node:zlib';
-import { decodeGenomeFile, exportLocalGenomeBundle, GENOME_IMPORT_LIMITS, getGeneMapSegments,
+import { createGff3GenomeInput, decodeGenomeFile, exportLocalGenomeBundle, GENOME_IMPORT_LIMITS, getGeneMapSegments,
   importLocalGenomes, isAnnotatedGenomeSource, validateLocalGenomeInputLimits, type GenomeInput } from './genome-import';
 import { extractCdsReferenceDna, reconstructCdsReference } from './analysis/cds-consequences';
+import { createGenomeCdsExperiment, replayGenomeCdsExperiment } from './genome-cds-export';
+import { serializeAnalysisRecord } from './analysis-result';
 
 function row(start: number, end: number, phase: string | number, attributes = 'ID=cds',
   strand = '+', type = 'CDS', seqid = 'c'): string {
@@ -17,6 +19,90 @@ async function cds(input: GenomeInput) {
   expect(gene).toBeDefined();
   return { genome, gene, dna: extractCdsReferenceDna(gene, genome.sequence), reference: reconstructCdsReference(gene, genome.sequence) };
 }
+
+describe('separate GFF3 and FASTA sources', () => {
+  test('maps by sequence ID, preserves both originals and reimports their bundle without invented source text', async () => {
+    const annotation = { name: 'private α.gff3.gz', text: '\uFEFF' + ['##gff-version 3', '##sequence-region c 1 12',
+      row(8, 12, 2, 'ID=joined;transl_table=11'), row(1, 4, 0, 'ID=joined;transl_table=11'),
+      row(1, 9, 0, 'ID=reverse;transl_table=11', '-', 'CDS', 'other'), ''].join('\r\n') };
+    const sequence = { name: 'genomic β.fna.gz', text: '\uFEFF>other reverse strand\r\nTTATTTCAT\r\n>c joined source\r\nATGACCCAATAA\r\n>unannotated\r\nACGT\r\n' };
+    const originals = structuredClone({ annotation, sequence });
+    const input = createGff3GenomeInput(annotation, sequence);
+    annotation.text = 'changed after packaging'; sequence.name = 'changed.fna';
+    const result = await importLocalGenomes(input);
+    expect(result.genomes.map(genome => genome.phage.accession)).toEqual(['other', 'c', 'unannotated']);
+    expect(result.genomes.map(genome => genome.phage.localGenome?.format)).toEqual(['gff3', 'gff3', 'gff3']);
+    for (const genome of result.genomes) {
+      expect(genome.original).toEqual(input);
+      expect(JSON.parse(genome.original.text)).toEqual({ format: 'phage-explorer-gff3-source', version: 1, ...originals });
+    }
+    expect(reconstructCdsReference(result.genomes[0].phage.genes[0], result.genomes[0].sequence).protein).toBe('MK*');
+    const joined = result.genomes[1];
+    expect(extractCdsReferenceDna(joined.phage.genes[0], joined.sequence).cds).toBe('ATGAAATAA');
+    expect(getGeneMapSegments(joined.phage.genes[0])).toEqual([{ start: 0, end: 4, strand: '+' }, { start: 7, end: 12, strand: '+' }]);
+    expect(joined.phage.genes[0].qualifiers?._gff3).toMatchObject({ rows: [{ line: 3 }, { line: 4 }] });
+    expect(result.genomes[2].warnings.join(' ')).toContain('No GFF3 annotations were supplied');
+    const bundle = exportLocalGenomeBundle(result.genomes);
+    expect(JSON.parse(bundle).inputs).toEqual([input]);
+    expect((await importLocalGenomes({ name: 'portable.json', text: bundle })).genomes).toEqual(result.genomes);
+  });
+
+  test('decodes each gzip before pairing and binds both named sources to replayable CDS evidence', async () => {
+    const annotation = await decodeGenomeFile(gzipSync('##gff-version 3\r\n' + row(1, 9, 0, 'ID=cds;transl_table=11') + '\r\n'), 'annotation.gff3.gz');
+    const sequence = await decodeGenomeFile(gzipSync('\uFEFF>c\r\nATGAAATAA\r\n'), 'genomic.fna.gz');
+    const input = createGff3GenomeInput(annotation, sequence), experiment = await createGenomeCdsExperiment(input);
+    expect(experiment.result.rows[0].cds).toBe('ATGAAATAA');
+    expect(experiment.result.rows[0].protein).toBe('MK*');
+    expect(experiment.record.inputs[0].data).toEqual(input);
+    expect(await replayGenomeCdsExperiment(serializeAnalysisRecord(experiment.record))).toEqual(experiment);
+    const renamed = await createGenomeCdsExperiment(createGff3GenomeInput({ ...annotation, name: 'other.gff3.gz' }, sequence));
+    expect(renamed.result.source.contentId).toBe(experiment.result.source.contentId);
+    expect(renamed.record.resultId).not.toBe(experiment.record.resultId);
+    const changed = await createGenomeCdsExperiment(createGff3GenomeInput(annotation, { ...sequence, text: sequence.text.replace('AAA', 'CCC') }));
+    expect(changed.result.rows[0].protein).toBe('MP*');
+    expect(changed.result.source.contentId).not.toBe(experiment.result.source.contentId);
+    expect(changed.record.resultId).not.toBe(experiment.record.resultId);
+  });
+
+  test('refuses ambiguous sequence sources, unmatched identifiers and malformed source envelopes', async () => {
+    const annotation = { name: 'a.gff3', text: '##gff-version 3\n' + row(1, 9, 0) + '\n' };
+    const sequence = { name: 's.fna', text: '>c\nATGAAATAA\n' };
+    const pair = JSON.parse(createGff3GenomeInput(annotation, sequence).text);
+    const cases = [
+      { ...pair, version: 2 }, { ...pair, extra: true }, { ...pair, annotation: { ...annotation, path: '/private' } },
+      { ...pair, sequence: { ...sequence, name: '' } }, { ...pair, sequence: null },
+      { ...pair, annotation: { ...annotation, text: annotation.text + '##FASTA\n' + sequence.text } },
+      { ...pair, sequence: { ...sequence, text: '>C\nATGAAATAA\n' } },
+      { ...pair, sequence: { ...sequence, text: sequence.text + sequence.text } },
+      { ...pair, sequence: { ...sequence, text: '>c\nATGAAA\n' }, annotation: { ...annotation, text: '##gff-version 3\n##sequence-region c 1 9\n' } },
+      { ...pair, annotation: { ...annotation, text: JSON.stringify(pair) } },
+      { ...pair, sequence: { ...sequence, text: JSON.stringify(pair) } },
+    ];
+    for (const value of cases) await expect(importLocalGenomes({ name: 'invalid.json', text: JSON.stringify(value) })).rejects.toThrow();
+    const nested = { name: 'nested.json', text: JSON.stringify({ format: 'phage-explorer-local-genomes', version: 1,
+      inputs: [{ name: 'inner.json', text: JSON.stringify({ format: 'phage-explorer-local-genomes', version: 1, inputs: [sequence] }) }] }) };
+    await expect(importLocalGenomes(nested)).rejects.toThrow('Nested input bundles');
+    await expect(importLocalGenomes(annotation)).rejects.toThrow('explicitly paired FASTA');
+  });
+
+  test('retains aggregate source, serialized-envelope, record and base limits', () => {
+    const annotation = { name: 'a.gff3', text: '##gff-version 3\n' };
+    expect(() => createGff3GenomeInput(annotation, { name: 's.fa', text: 'A'.repeat(GENOME_IMPORT_LIMITS.bytes) })).toThrow('Combined GFF3 and FASTA');
+    expect(() => createGff3GenomeInput({ ...annotation, text: '\n'.repeat(GENOME_IMPORT_LIMITS.bytes / 2) }, { name: 's.fa', text: '>c\nA' })).toThrow('Paired GFF3 source exceeds');
+    const many = createGff3GenomeInput(annotation, { name: 'many.fa', text: Array.from({ length: 101 }, (_, i) => `>s${i}\nA\n`).join('') });
+    expect(() => validateLocalGenomeInputLimits(many)).toThrow('1–100 records');
+    const bases = createGff3GenomeInput(annotation, { name: 'long.fa', text: '>first\n' + 'A'.repeat(2_500_001) + '\n>second\n' + 'C'.repeat(2_500_000) });
+    expect(() => validateLocalGenomeInputLimits(bases)).toThrow('5,000,000-base total');
+  });
+
+  test('preserves the published embedded-FASTA content and complete CDS result identities', async () => {
+    // Frozen from ced9e2d before the external-source transport was introduced.
+    const input = { name: 'old.gff3', text: '\uFEFF##gff-version 3\r\nc\ttool\tCDS\t1\t9\t.\t+\t0\tID=cds;transl_table=11\r\n##FASTA\r\n>c original description\r\nATGAAATAA\r\n' };
+    const genome = await imported(input), experiment = await createGenomeCdsExperiment(input);
+    expect(genome.phage.localGenome!.contentId).toBe('c8b5757299e6d59a698a53cb800919ef73a9573fbf6ee32ca5465be27d5ba73e');
+    expect(experiment.record.resultId).toBe('32563124a9f9cd7cdcc5b732f87c49427761506361a0accae4c2b247a2319455');
+  });
+});
 
 describe('native embedded-FASTA GFF3 import', () => {
   test('binds each seqid to its own FASTA record and preserves exact source through gzip and bundle export', async () => {

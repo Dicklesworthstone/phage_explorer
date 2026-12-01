@@ -37,10 +37,13 @@ function check(signal: AbortSignal): void {
 export function loadTerminalGenomeFile(path: string, signal: AbortSignal): Promise<GenomeImportResult> {
   return loadTerminalGenomeInput({ path }, signal);
 }
+export function loadTerminalGenomePair(annotationPath: string, sequencePath: string, signal: AbortSignal): Promise<GenomeImportResult> {
+  return loadTerminalGenomeInput({ annotationPath, sequencePath }, signal);
+}
 export function loadTerminalGenomeBundle(content: string, signal: AbortSignal): Promise<GenomeImportResult> {
   return loadTerminalGenomeInput({ content }, signal);
 }
-function loadTerminalGenomeInput(input: { path: string } | { content: string }, signal: AbortSignal): Promise<GenomeImportResult> {
+function loadTerminalGenomeInput(input: { path: string } | { content: string } | { annotationPath: string; sequencePath: string }, signal: AbortSignal): Promise<GenomeImportResult> {
   return new Promise((resolve, reject) => {
     if (signal.aborted) { reject(new DOMException('Local genome operation cancelled.', 'AbortError')); return; }
     let worker: Worker;
@@ -94,7 +97,8 @@ export class TerminalGenomeSession {
   private listeners = new Set<() => void>();
   private state: TerminalGenomeSnapshot;
   constructor(private readonly base: PhageRepository | null, initial: readonly LocalGenome[] = [],
-    private readonly load: (path: string, signal: AbortSignal) => Promise<GenomeImportResult> = loadTerminalGenomeFile) {
+    private readonly load: (path: string, signal: AbortSignal) => Promise<GenomeImportResult> = loadTerminalGenomeFile,
+    private readonly loadPair: (annotationPath: string, sequencePath: string, signal: AbortSignal) => Promise<GenomeImportResult> = loadTerminalGenomePair) {
     this.genomes = structuredClone([...initial]);
     this.state = { repository: this.repository(this.genomes), localCount: initial.length,
       localBases: initial.reduce((sum, genome) => sum + genome.sequence.length, 0),
@@ -127,12 +131,12 @@ export class TerminalGenomeSession {
     this.publish({ busy: null, ...(operation ? { notice: 'Cancelled; the accepted genomes and view are unchanged.' } : {}) });
   };
   discardReview = (): void => { this.cancel(); this.publish({ review: null, reviewGeneId: null, error: null }); };
-  prepare = async (path: string): Promise<void> => {
+  prepare = async (path: string, sequencePath?: string): Promise<void> => {
     const controller = this.begin('reading');
     // Never leave an old review under the name of a new, failed source.
     this.publish({ review: null, reviewGeneId: null });
     try {
-      const result = await this.load(path, controller.signal);
+      const result = sequencePath === undefined ? await this.load(path, controller.signal) : await this.loadPair(path, sequencePath, controller.signal);
       if (this.current(controller)) this.publish({ review: structuredClone(result), notice: 'Parsed for review only. Nothing has been added.' });
     } catch (cause) {
       if (this.current(controller)) this.publish({ error: terminalGenomeLabel(cause instanceof Error ? cause.message : String(cause)) });
