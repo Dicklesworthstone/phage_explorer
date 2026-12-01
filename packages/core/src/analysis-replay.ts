@@ -35,7 +35,10 @@ export async function replayAnalysisRecord(
   let fresh: AnalysisRecord;
   let table: ((record: AnalysisRecord) => string) | undefined;
   let fasta: ((record: AnalysisRecord) => string) | undefined;
-  if (saved.method.id === 'genome-annotated-cds-export') {
+  if (saved.method.id === 'genbank-codon-reference') {
+    const { replayCodonReferenceCorpus } = await import('./analysis/codon-reference-corpus');
+    fresh = (await replayCodonReferenceCorpus(content)).record;
+  } else if (saved.method.id === 'genome-annotated-cds-export') {
     const { replayGenomeCdsExperiment, exportGenomeCdsTable } = await import('./genome-cds-export');
     const experiment = await replayGenomeCdsExperiment(content);
     fresh = experiment.record;

@@ -7,7 +7,7 @@ import { analysisJson, createAnalysisRecord, parseAnalysisRecord, type AnalysisR
 import { GENOME_IMPORT_LIMITS, getGeneMapSegments, importLocalGenomes, parseLocalFeatureLocation,
   type GenomeInput, type LocalGenome } from '../../core/src/genome-import';
 import { reverseComplement } from '../../core/src/codons';
-import type { GeneInfo } from '../../core/src/types';
+import type { GeneInfo, PhageFull } from '../../core/src/types';
 import { WAVEFRONT_LIMITS } from '../../core/src/analysis/wavefront-alignment';
 import { computeSequenceDiff, type SequenceDiffRun, type SequenceDiffStats } from './sequence-diff';
 
@@ -53,7 +53,7 @@ export interface RegionComparisonSource {
   contentId: string;
   sequenceSha256: string;
   genomeLength: number;
-  format: 'fasta' | 'genbank' | 'catalog-snapshot';
+  format: NonNullable<PhageFull['localGenome']>['format'];
   topology: 'linear' | 'circular' | 'unknown';
 }
 export interface RegionAnnotationContext {

@@ -264,7 +264,7 @@ export class PangenomeSession {
       });
       if (current()) this.publish({ accepted: result,
         notice: result.verified ? `Verified pangenome replay: recomputed graph, paths, variants${result.cds ? ', coding transcripts and consequences' : ''} and complete result identity match.`
-          : result.cds ? 'Sequence graph and CDS consequences computed from the submitted genomes and exact-matched GenBank reference.'
+          : result.cds ? 'Sequence graph and CDS consequences computed from the submitted genomes and exact-matched annotated reference.'
           : result.graph ? 'Sequence graph computed from the submitted inputs and settings.' : 'Input loaded locally. Choose the reference and alignment settings, then build the graph.' });
     } catch (cause) {
       if (current()) this.publish({ error: cause instanceof Error ? cause.message : String(cause) });

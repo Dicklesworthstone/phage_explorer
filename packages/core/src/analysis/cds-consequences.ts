@@ -4,7 +4,7 @@
  * These descriptive sequence consequences are not functional/pathogenicity predictions.
  */
 import { getGeneticCode, isSupportedGeneticCode, reverseComplement, SUPPORTED_GENETIC_CODES, translateSequence, type GeneticCode } from '../codons';
-import { getGeneMapSegments, hasPartialFeatureBounds, importLocalGenomes, parseLocalFeatureLocation, type GenomeInput } from '../genome-import';
+import { getGeneMapSegments, hasPartialFeatureBounds, importLocalGenomes, isAnnotatedGenomeSource, parseLocalFeatureLocation, type GenomeInput } from '../genome-import';
 import { analysisJson, createAnalysisRecord, parseAnalysisRecord, type AnalysisRecord } from '../analysis-result';
 import type { GeneInfo } from '../types';
 
@@ -48,6 +48,8 @@ export const CDS_CONSEQUENCE_METHOD = { id: 'aligned-cds-consequences', version:
   implementation: 'reference-coordinate transcript projection; whole-haplotype translation and alignment-conditional indel runs' };
 const RECODED_METHOD = { id: CDS_CONSEQUENCE_METHOD.id, version: '2',
   implementation: 'reference-coordinate transcript projection; explicit NCBI tables 1/4/11/15/25; whole-haplotype translation and alignment-conditional indel runs' };
+const GFF3_METHOD = { id: CDS_CONSEQUENCE_METHOD.id, version: '3',
+  implementation: 'reference-coordinate GFF3 transcript projection; strand-aware CDS phase and explicit NCBI tables 1/4/11/15/25; whole-haplotype translation and alignment-conditional indel runs' };
 const LIMITATIONS = [
   'Consequences are conditional on the supplied alignment and reference annotations, not independently validated gene function or phenotype predictions.',
   'All query changes within a CDS are evaluated together. No isolated-variant attribution, donor, clinical impact, expression or host-range inference is made.',
@@ -273,21 +275,22 @@ function project(reference: CdsReference, ref: string, query: string, sequenceId
   return row;
 }
 
-/** Exact GenBank/reference identity is mandatory; accession equality is insufficient. */
+/** Exact annotated-source/reference identity is mandatory; accession equality is insufficient. */
 export async function createCdsConsequenceExperiment(input: CdsAlignment, annotation: GenomeInput,
   settings: CdsConsequenceOptions): Promise<CdsConsequenceExperiment> {
   const alignment = validateCdsAlignment(input), options = validateOptions(settings);
   const source = analysisJson(annotation) as unknown as GenomeInput; // capture before hashing/parsing awaits
-  if (!object(source)) throw new Error('GenBank annotation source is missing.');
+  if (!object(source)) throw new Error('GenBank or embedded-FASTA GFF3 annotation source is missing.');
   exactKeys(source, ['name', 'text']);
   const ref = alignment.sequences.find(row => row.id === options.referenceId);
   if (!ref) throw new Error('The CDS reference is not in the alignment.');
   const refSequence = ref.sequence.replaceAll('-', '');
   const parsed = await importLocalGenomes(source);
-  const matches = parsed.genomes.filter(g => g.phage.localGenome?.format === 'genbank' && g.sequence === refSequence
+  const matches = parsed.genomes.filter(g => isAnnotatedGenomeSource(g.phage) && g.sequence === refSequence
     && (options.annotationRecord === null || g.phage.accession === options.annotationRecord || g.phage.localGenome?.contentId === options.annotationRecord));
-  if (matches.length !== 1) throw new Error('Choose exactly one GenBank record whose bases and origin exactly match the aligned reference. Use its accession or content ID to disambiguate.');
+  if (matches.length !== 1) throw new Error('Choose exactly one GenBank or embedded-FASTA GFF3 record whose bases and origin exactly match the aligned reference. Use its accession or content ID to disambiguate.');
   const genome = matches[0]; options.annotationRecord = genome.phage.localGenome!.contentId;
+  const gff3 = genome.phage.localGenome!.format === 'gff3';
   const codingGenes = genome.phage.genes.filter(g => g.type === 'CDS');
   if (options.geneIds?.some(id => !codingGenes.some(g => g.id === id))) throw new Error('A selected CDS ID is absent from the matched annotation.');
   const chosen = codingGenes.filter(g => !options.geneIds || options.geneIds.includes(g.id));
@@ -323,9 +326,11 @@ export async function createCdsConsequenceExperiment(input: CdsAlignment, annota
   // Keep the established 1/11 record identity unchanged. New tables have their
   // own method/reference contract; old unavailable results cannot replay as new results.
   const recoded = genes.some(gene => [4, 15, 25].includes(gene.geneticCode));
-  const method = recoded ? RECODED_METHOD : CDS_CONSEQUENCE_METHOD;
-  const limitations = recoded ? LIMITATIONS.map(value => value.startsWith('Tables 1 and 11 only.')
+  const method = gff3 ? GFF3_METHOD : recoded ? RECODED_METHOD : CDS_CONSEQUENCE_METHOD;
+  const codeLimitations = recoded ? LIMITATIONS.map(value => value.startsWith('Tables 1 and 11 only.')
     ? value.replace('Tables 1 and 11 only.', 'Tables 1, 4, 11, 15 and 25 only; the declared GenBank code applies to each CDS.') : value) : LIMITATIONS;
+  const limitations = gff3 ? codeLimitations.map(value => value.replace('declared GenBank code', 'declared annotation code')
+    .replace('stored alignment and GenBank source', 'stored alignment and embedded-FASTA GFF3 source')) : codeLimitations;
   const field = (label: string, value: unknown) => alignment.source === 'demo'
     ? { label, value: analysisJson(value), kind: 'demo' as const, units: 'records' as const, coverage,
         limitations, assumptions: ['User explicitly marked the alignment as synthetic.'] }
@@ -333,9 +338,13 @@ export async function createCdsConsequenceExperiment(input: CdsAlignment, annota
   const record = await createAnalysisRecord({ method, seed: null,
     inputs: [
       { id: 'alignment', accession: null, source: alignment.source, description: 'Exact submitted aligned sequences; upstream alignment is conditional input.', data: analysisJson(alignment) },
-      { id: 'genbank', accession: genome.phage.accession, source: 'local', description: 'Original GenBank source, reparsed during replay; one exact sequence-matched record supplies CDS.', data: analysisJson(source) },
+      { id: gff3 ? 'annotation' : 'genbank', accession: genome.phage.accession, source: 'local', description: gff3
+        ? 'Original embedded-FASTA GFF3 source, reparsed during replay; one exact sequence-matched record supplies CDS.'
+        : 'Original GenBank source, reparsed during replay; one exact sequence-matched record supplies CDS.', data: analysisJson(source) },
     ], parameters: analysisJson(options) as AnalysisRecord['parameters'],
     references: [{ id: 'insdc-feature-table', version: 'CDS-codon-start-1-2-3', description: 'Transcript-order joined/complement locations; codon_start locates the first complete codon.' },
+      ...(gff3 ? [{ id: 'sequence-ontology-gff3', version: '3',
+        description: 'Embedded FASTA, strand-aware CDS phase and multipart feature identity. https://github.com/The-Sequence-Ontology/Specifications/blob/master/gff3.md' }] : []),
       recoded ? { id: 'ncbi-genetic-codes', version: 'tables-1-4-11-15-25', description: 'NCBI AAs and Starts rows: table 4 TGA=Trp; table 15 TAG=Gln; table 25 TGA=Gly; table-specific initiator methionine. https://www.ncbi.nlm.nih.gov/Taxonomy/Utils/wprintgc.cgi' }
         : { id: 'ncbi-genetic-codes', version: 'tables-1-and-11', description: 'Standard internal codon meanings and table-specific initiator methionine.' }],
     fields: { reference: field('Matched reference annotation and parser coverage warnings', reference),
@@ -345,12 +354,12 @@ export async function createCdsConsequenceExperiment(input: CdsAlignment, annota
 }
 export async function replayCdsConsequenceExperiment(content: string): Promise<CdsConsequenceExperiment> {
   const saved = await parseAnalysisRecord(content, { methodId: CDS_CONSEQUENCE_METHOD.id });
-  if (saved.method.version !== CDS_CONSEQUENCE_METHOD.version && saved.method.version !== RECODED_METHOD.version) {
+  if (![CDS_CONSEQUENCE_METHOD.version, RECODED_METHOD.version, GFF3_METHOD.version].includes(saved.method.version)) {
     throw new Error('Unsupported CDS consequence method version.');
   }
   if (saved.inputs.length !== 2) throw new Error('Unexpected CDS experiment inputs.');
   const alignment = saved.inputs.find(i => i.id === 'alignment')?.data;
-  const annotation = saved.inputs.find(i => i.id === 'genbank')?.data;
+  const annotation = saved.inputs.find(i => i.id === (saved.method.version === GFF3_METHOD.version ? 'annotation' : 'genbank'))?.data;
   const fresh = await createCdsConsequenceExperiment(alignment as unknown as CdsAlignment, annotation as unknown as GenomeInput,
     saved.parameters as unknown as CdsConsequenceOptions);
   if (fresh.record.cacheKey !== saved.cacheKey || fresh.record.resultId !== saved.resultId) throw new Error('Recomputed CDS inputs, method, transcripts or consequences differ from the saved result.');

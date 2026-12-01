@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { CODON_REFERENCE_LIMITS, parseCodonReference, buildCodonReferenceWeights, referenceGenomeFromPhage,
-  serializeAnalysisRecord, resolveCodonCorpusOptions, exportCodonCorpusReference, type CodonReferenceCorpus,
+  serializeAnalysisRecord, resolveCodonCorpusOptions, exportCodonCorpusReference, isAnnotatedGenomeSource, type CodonReferenceCorpus,
   type CodonCorpusOptions, type ReferenceCodonExperiment, type ZeroCountReplacement } from '@phage-explorer/core';
 import { useLocalGenomes } from '../../db/local-genomes';
 import { runCodonReferenceTask } from '../../workers/codon-reference.worker';
@@ -24,10 +24,10 @@ export function CodonReferencePanel(): React.ReactElement {
   const [sourceCode, setSourceCode] = useState('');
   const [unavailable, setUnavailable] = useState<'reject' | 'exclude'>('reject');
   const [storedCorpus, setStoredCorpus] = useState<{ text: string; corpus: CodonReferenceCorpus } | null>(null);
-  const sourceGenome = genomes.find(item => item.phage.localGenome?.contentId === sourceId && item.phage.localGenome.format === 'genbank') ?? null;
+  const sourceGenome = genomes.find(item => item.phage.localGenome?.contentId === sourceId && isAnnotatedGenomeSource(item.phage)) ?? null;
   const sourceReference = storedCorpus?.text === referenceText ? storedCorpus.corpus : null;
   const corpusDraft = useMemo(() => {
-    if (!sourceGenome) return { options: null, error: 'Choose an imported GenBank reference genome.' };
+    if (!sourceGenome) return { options: null, error: 'Choose an imported GenBank or embedded-FASTA GFF3 reference genome.' };
     try {
       const text = sourceGenes.trim();
       if (text && !/^[1-9]\d*(,[1-9]\d*)*$/.test(text)) throw new Error('Reference CDS IDs must be comma-separated positive integers.');
@@ -85,7 +85,7 @@ export function CodonReferencePanel(): React.ReactElement {
     if (operation.current === controller) { operation.current = null; setBusy(false); }
   };
   const run = async () => {
-    if (!genome) { setError('Import an annotated GenBank genome first.'); return; }
+    if (!genome) { setError('Import an annotated genome first.'); return; }
     const controller = begin(); setStatus('Extracting selected CDS and calculating reference-relative scores…');
     try {
       const experiment = await runCodonReferenceTask(
@@ -186,14 +186,14 @@ export function CodonReferencePanel(): React.ReactElement {
       capture={result ? () => serializeAnalysisRecord(result.experiment.record) : null} restore={restoreLocal} onActivityChange={setLibraryBusy} />
     <fieldset disabled={busy} style={{ display: 'grid', gap: '.5rem' }}><legend>Query and reference</legend>
       <label>Reference-analysis genome <select value={selected} onChange={event => { setSelected(event.target.value); setGeneId('all'); }}>
-        {!genomes.length && <option value="">Import an annotated GenBank genome above</option>}
+        {!genomes.length && <option value="">Import an annotated genome above</option>}
         {genomes.map(item => <option key={item.phage.id} value={item.phage.localGenome!.contentId}>{item.phage.name} · {item.phage.accession}</option>)}
       </select></label>
       <label>Reference-analysis CDS <select value={geneId} onChange={event => setGeneId(event.target.value)}>
         <option value="all">All annotated CDS</option>
         {genome?.phage.genes.filter(gene => !gene.type || gene.type === 'CDS').map(gene => <option key={gene.id} value={gene.id}>{gene.locusTag ?? gene.name ?? `CDS ${gene.id}`} · {gene.strand}</option>)}
       </select></label>
-      {genome && !genome.phage.genes.some(gene => !gene.type || gene.type === 'CDS') && <p>No CDS annotations are available. FASTA alone cannot define coding frames; import annotated GenBank instead.</p>}
+      {genome && !genome.phage.genes.some(gene => !gene.type || gene.type === 'CDS') && <p>No CDS annotations are available. Import GenBank or embedded-FASTA GFF3 with deposited CDS annotations.</p>}
       <label>Codon reference JSON file <input type="file" accept=".json,application/json" onChange={event => { const file = event.currentTarget.files?.[0]; event.currentTarget.value = ''; void load(file, 'reference'); }} /></label>
       <p>Accepts count-only JSON or a complete source corpus experiment; sources are verified before use.</p>
       <label>Paste codon reference JSON <textarea rows={6} value={sourceReference ? '' : referenceText} readOnly={!!sourceReference} placeholder={sourceReference ? 'Source-backed reference loaded. Clear it below to paste count-only JSON.' : 'Codon-count JSON'} spellCheck={false} onChange={event => {
@@ -216,12 +216,12 @@ export function CodonReferencePanel(): React.ReactElement {
       {reference?.value && <p>{reference.value.name} · {reference.value.organism} · {reference.value.source.version} · NCBI table {reference.value.geneticCode}. Covered synonymous families: {reference.coverage!.coveredFamilies.length}/{reference.coverage!.coveredFamilies.length + reference.coverage!.missingFamilies.length}. Attribution: {reference.value.source.citation}</p>}
       <button type="button" className="btn btn-primary" disabled={!genome || !reference?.value} onClick={() => void run()}>Analyze against reference</button>
     </fieldset>
-    <details><summary>Build reference counts from imported GenBank</summary>
+    <details><summary>Build reference counts from imported GenBank or GFF3</summary>
       <p>Select a justified reference CDS set and supply its attribution. The program counts sequences; it does not discover highly expressed genes or certify the source organism.</p>
       <fieldset disabled={busy} style={{ display: 'grid', gap: '.5rem' }}><legend>Reference corpus sources and policy</legend>
         <label>Corpus source genome <select value={sourceId} onChange={event => { setSourceId(event.target.value); setSourceGenes(''); }}>
-          <option value="">Choose imported GenBank</option>
-          {genomes.filter(g => g.phage.localGenome?.format === 'genbank').map(g => <option key={g.phage.localGenome!.contentId} value={g.phage.localGenome!.contentId}>{g.phage.name} · {g.phage.accession} · {g.phage.localGenome!.contentId.slice(0, 12)}</option>)}
+          <option value="">Choose imported GenBank or GFF3</option>
+          {genomes.filter(g => isAnnotatedGenomeSource(g.phage)).map(g => <option key={g.phage.localGenome!.contentId} value={g.phage.localGenome!.contentId}>{g.phage.name} · {g.phage.accession} · {g.phage.localGenome!.contentId.slice(0, 12)}</option>)}
         </select></label>
         <label>Corpus name <input value={corpusName} onChange={event => setCorpusName(event.target.value)} maxLength={300} /></label>
         <label>Corpus organism (your assertion) <input value={organism} onChange={event => setOrganism(event.target.value)} maxLength={300} /></label>

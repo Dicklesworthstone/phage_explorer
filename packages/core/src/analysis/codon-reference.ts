@@ -254,22 +254,23 @@ const limitations = [
 /** Synchronous envelope inspection for command validation. This does NOT verify
  * source counts: only resolveCodonReferenceInput's fresh replay can accept them.
  */
-export function inspectCodonReferenceInput(content: string): { geneticCode: GeneticCode; sourceBacked: boolean } {
+export function inspectCodonReferenceInput(content: string): { geneticCode: GeneticCode; sourceBacked: boolean; gff3?: true } {
   if (typeof content !== 'string' || content.length > 10 * 1024 * 1024 || new TextEncoder().encode(content).length > 10 * 1024 * 1024) throw new Error('Reference input exceeds 10 MiB.');
   const value: unknown = JSON.parse(content);
   if (object(value) && value.format === 'phage-explorer-analysis') {
     if (!object(value.method) || !object(value.parameters) || !isSupportedGeneticCode(value.parameters.geneticCode as number)) {
-      throw new Error('A source reference must be a supported GenBank codon corpus experiment.');
+      throw new Error('A source reference must be a supported GenBank or embedded-FASTA GFF3 codon corpus experiment.');
     }
     // Derive the expected method from original input parameters, never saved
     // output fields. The numerical worker independently reparses and recounts.
     const geneticCode = value.parameters.geneticCode as GeneticCode;
-    const expected = codonCorpusMethod(geneticCode);
+    const gff3 = value.method.version === '3';
+    const expected = codonCorpusMethod(geneticCode, gff3);
     if (value.method.id !== expected.id || value.method.version !== expected.version
       || value.method.implementation !== expected.implementation) {
-      throw new Error('A source reference must match its declared genetic code and supported GenBank codon corpus method.');
+      throw new Error('A source reference must match its declared genetic code and supported annotated codon corpus method.');
     }
-    return { geneticCode, sourceBacked: true };
+    return { geneticCode, sourceBacked: true, ...(gff3 ? { gff3: true as const } : {}) };
   }
   return { geneticCode: parseCodonReference(content).geneticCode, sourceBacked: false };
 }
@@ -284,8 +285,11 @@ export async function resolveCodonReferenceInput(content: string): Promise<{ ref
 export const CODON_REFERENCE_SOURCE_METHOD = { ...CODON_REFERENCE_METHOD, version: '2',
   implementation: 'reference-count CAI after fresh original-GenBank corpus replay' };
 /** Shared by producers and workflow consumers; no caller guesses a version. */
-export function referenceCodonMethod(code: GeneticCode, sourceBacked: boolean): AnalysisRecord['method'] {
+export function referenceCodonMethod(code: GeneticCode, sourceBacked: boolean, gff3 = false): AnalysisRecord['method'] {
   getGeneticCode(code);
+  if (sourceBacked && gff3) return { ...CODON_REFERENCE_SOURCE_METHOD, version: standardMeanings(code) ? '5' : '6',
+    implementation: standardMeanings(code) ? 'reference-count CAI after fresh original-GFF3 corpus replay'
+      : 'code-aware reference-count CAI after fresh original-GFF3 corpus replay' };
   const baseMethod = sourceBacked ? CODON_REFERENCE_SOURCE_METHOD : CODON_REFERENCE_METHOD;
   return standardMeanings(code) ? baseMethod : { ...baseMethod,
     version: sourceBacked ? '4' : '3', implementation: sourceBacked
@@ -299,17 +303,18 @@ export async function createReferenceCodonExperiment(genome: ReferenceCodonGenom
     genome: ReferenceCodonGenome; sequence: string; referenceText: string; options: ReturnType<typeof normalizeOptions>;
   };
   const { reference, corpus } = await resolveCodonReferenceInput(captured.referenceText);
+  const gff3 = corpus?.record.method.version === '3';
   const codeLimitations = standardMeanings(reference.geneticCode) ? limitations : limitations.map((limit, index) => index === 3
     ? 'Only singleton amino-acid families and terminal stops under the explicitly declared NCBI genetic code are excluded. Ambiguity, partial codons, internal stops, incompatible annotation codes and unsupported CDS prevent a full gene score. This is a code-aware extension of reference-relative CAI, not a calibrated expression model.'
     : limit);
   const evidenceLimits = corpus ? [
-    'Reference counts are recomputed from the embedded original GenBank corpus. Attribution and selection suitability remain author assertions.',
+    `Reference counts are recomputed from the embedded original ${gff3 ? 'GFF3' : 'GenBank'} corpus. Attribution and selection suitability remain author assertions.`,
     ...codeLimitations.slice(1), 'Corpus exclusions and overlapping-CDS policies remain those in the embedded source experiment.',
   ] : codeLimitations;
   // Existing standard-code records retain their method and evidence identity.
   // Expanded synonymous families have distinct versions, so earlier software
   // cannot accept a recoded score as a standard-code computation.
-  const method = referenceCodonMethod(reference.geneticCode, !!corpus);
+  const method = referenceCodonMethod(reference.geneticCode, !!corpus, gff3);
   const analysis = analyze(captured.genome, captured.sequence, reference, captured.options);
   const coverage = { available: analysis.summary.scoredGenes, total: analysis.summary.totalGenes, unit: 'genes' as const };
   const record = await createAnalysisRecord({ method, seed: null,
@@ -337,7 +342,7 @@ export async function createReferenceCodonExperiment(genome: ReferenceCodonGenom
 /** Re-run extraction and scoring from original inputs; never trust imported displayed scores. */
 export async function replayReferenceCodonExperiment(content: string): Promise<ReferenceCodonExperiment> {
   const record = await parseAnalysisRecord(content, { methodId: CODON_REFERENCE_METHOD.id });
-  if (![CODON_REFERENCE_METHOD.version, CODON_REFERENCE_SOURCE_METHOD.version, '3', '4'].includes(record.method.version)) throw new Error('Unsupported reference-analysis method version.');
+  if (![CODON_REFERENCE_METHOD.version, CODON_REFERENCE_SOURCE_METHOD.version, '3', '4', '5', '6'].includes(record.method.version)) throw new Error('Unsupported reference-analysis method version.');
   if (record.inputs.length !== 3) throw new Error('Unexpected reference-analysis inputs.');
   const sequence = record.inputs.find(input => input.id === 'genome')?.data;
   const genome = record.inputs.find(input => input.id === 'annotations')?.data;

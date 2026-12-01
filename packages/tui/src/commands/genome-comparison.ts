@@ -33,9 +33,9 @@ export const GENOME_COMPARISON_HELP = `Portable genome comparison (local files; 
   --format json|tsv|fasta   regions/replay output (default json)
   -                     read one input or parameter file from stdin
 
-run requires one accepted DNA genome per file: FASTA, GenBank or a local genome
+run requires one accepted DNA genome per file: FASTA, GenBank, embedded-FASTA GFF3 or a local genome
 bundle, up to 1 million bases and 20,000 annotations. The complete portable
-record must fit within 10 MiB. GenBank annotations are retained; FASTA does not acquire
+record must fit within 10 MiB. Supplied annotations are retained; FASTA does not acquire
 inferred genes. The comparison uses the same complete sequences, annotations and
 method as the browser. Its frame-zero sequence composition is not CDS translation
 or evidence of expression, and resemblance does not establish homology or function.

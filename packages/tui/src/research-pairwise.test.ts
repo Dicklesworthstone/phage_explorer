@@ -241,6 +241,40 @@ describe('source-bound native pairwise authoring', () => {
     await assert.rejects(executeTerminalResearchRequest({ ...request, content: bundle, contentId: null }), /explicit row/);
   });
 
+  it('accepts GFF3 source summaries and exact ordered mixed-format axes through the native worker', async () => {
+    const original = { name: 'same.gff3', text: '\ufeff' + [
+      '##gff-version 3', 'SAME.1\tsynthetic\tCDS\t1\t3\t.\t+\t0\tID=triplet',
+      '##FASTA', '>SAME.1', 'ACAA', '',
+    ].join('\r\n') };
+    const content = JSON.stringify({ format: 'phage-explorer-local-genomes', version: 1,
+      inputs: [original, { name: 'same.fa', text: '>SAME.1\nGTAANN\n' }] });
+    const inspection = await runTerminalResearchWorker({ type: 'inspect-genomes', content }, signal());
+    assert(inspection.type === 'genomes-inspected');
+    assert.deepEqual(inspection.report.genomes.map(genome => [genome.format, genome.bases, genome.mappedFeatures]),
+      [['gff3', 4, 1], ['fasta', 6, 0]]);
+    const request = await authorRequest(content);
+    assert.equal(request.contentId, inspection.report.genomes[0].contentId);
+    const made = await runTerminalResearchWorker(request, signal());
+    assert(made.type === 'experiment-analyzed');
+    assert.equal(made.report.genome.format, 'gff3');
+    assert.equal(made.report.genome.mappedFeatures, 1);
+    assert.equal(made.report.comparison!.format, 'fasta');
+    assert.equal(made.report.genome.accession, made.report.comparison!.accession);
+    assert.notEqual(made.report.genome.contentId, made.report.comparison!.contentId);
+    assert.equal(made.report.requestSha256, terminalAnalysisRequestSha256(request));
+    const record = await parseAnalysisRecord(made.exportText!);
+    // Y windows AC,AA; X windows GT,NN. Missing bases remain unresolved.
+    assert.deepEqual(record.fields.direct.value, [0, 0, 0, 0]);
+    assert.deepEqual(record.fields.inverted.value, [1, 0, 0.5, 0]);
+    assert.deepEqual(record.fields.rowResolvedPerWindow.value, [2, 2]);
+    assert.deepEqual(record.fields.columnResolvedPerWindow.value, [2, 0]);
+    const replayed = await runTerminalResearchWorker({ type: 'replay-experiment', content: made.exportText!, outputFormat: 'json' }, signal());
+    assert(replayed.type === 'experiment-replayed');
+    assert.equal(replayed.exportText, made.exportText);
+    const reparsed = await importLocalGenomes({ name: 'sources.json', text: content });
+    assert.deepEqual(reparsed.genomes[0].original, original);
+  });
+
   it('round-trips source inspection, authoring, native replay, TSV and browser-core restore using real files', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'phage-pairwise-author-')), input = join(dir, 'genomes.fa');
     await writeFile(input, pairFasta, { flag: 'wx' });

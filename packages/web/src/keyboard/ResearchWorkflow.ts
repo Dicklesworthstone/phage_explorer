@@ -1,7 +1,7 @@
 /** Content-bound adapters for canonical research actions; not a second keyboard registry. */
 import type { AnalysisRecord, GenomeInput, GenomeImportResult, LocalGenome, LocalGenomeView } from '@phage-explorer/core';
 import { analysisJson, parseAnalysisRecord, serializeAnalysisRecord } from '../../../core/src/analysis-result';
-import { exportLocalGenomeBundle } from '../../../core/src/genome-import';
+import { exportLocalGenomeBundle, isAnnotatedGenomeSource } from '../../../core/src/genome-import';
 import { inspectCodonReferenceInput, referenceCodonMethod, referenceGenomeFromPhage,
   type ReferenceCodonOptions, type ZeroCountReplacement } from '../../../core/src/analysis/codon-reference';
 import { EXACT_REPEAT_METHOD, CIRCULAR_EXACT_REPEAT_METHOD, resolveExactRepeatOptions, validateExactRepeatSourceTopology, type ResolvedExactRepeatOptions } from '../../../core/src/analysis/exact-repeat-pairs';
@@ -559,8 +559,8 @@ export class ResearchWorkflow {
           const options = { geneIds: values.geneIds === null ? null : [...values.geneIds].sort((a, b) => a - b), zeroCountReplacement: values.zeroCountReplacement };
           const record = await environment.referenceCodons!(structuredClone(genome), values.referenceText, structuredClone(options), signal);
           abort(signal);
-          const { geneticCode, sourceBacked } = inspectCodonReferenceInput(values.referenceText);
-          const expectedMethod = referenceCodonMethod(geneticCode, sourceBacked);
+          const { geneticCode, sourceBacked, gff3 } = inspectCodonReferenceInput(values.referenceText);
+          const expectedMethod = referenceCodonMethod(geneticCode, sourceBacked, gff3);
           const queryInput = record.inputs.find(i => i.id === 'genome'), annotationInput = record.inputs.find(i => i.id === 'annotations');
           const referenceInput = record.inputs.find(i => i.id === 'reference');
           if (!commandValuesEqual(analysisJson(record.method), analysisJson(expectedMethod))
@@ -875,7 +875,7 @@ export class ResearchWorkflow {
     let request: ResearchPangenomeRequest = { kind: 'analyze', input, options };
     if (values.annotation) {
       const annotation = await this.genome(values.annotation.contentId, signal);
-      if (annotation.phage.localGenome?.format !== 'genbank') throw new Error('Coding consequences require a bundled GenBank annotation.');
+      if (!isAnnotatedGenomeSource(annotation.phage)) throw new Error('Coding consequences require a bundled GenBank or embedded-FASTA GFF3 annotation.');
       if (annotation.sequence !== reference.sequence) throw new Error('Annotation bases and origin must exactly match the recorded reference.');
       values.annotation.geneIds?.forEach(id => this.checkSelection(annotation, id));
       genomes.push(annotation);
@@ -890,7 +890,7 @@ export class ResearchWorkflow {
       || !commandValuesEqual(values.annotation ? record.parameters.graph : record.parameters, analysisJson(options))) {
       throw new Error('Pangenome worker result does not match the submitted inputs or settings.');
     }
-    if (request.kind === 'annotate' && (!commandValuesEqual(record.inputs.find(i => i.id === 'genbank')?.data, analysisJson(request.annotation))
+    if (request.kind === 'annotate' && (!commandValuesEqual(record.inputs.find(i => i.id === 'genbank' || i.id === 'annotation')?.data, analysisJson(request.annotation))
       || record.parameters.annotationRecord !== request.selection!.annotationRecord
       || !commandValuesEqual(record.parameters.geneIds, request.selection!.geneIds === null ? null : [...request.selection!.geneIds!].sort((a, b) => a - b)))) {
       throw new Error('Coding evidence does not match the recorded annotation or CDS selection.');

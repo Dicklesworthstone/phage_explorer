@@ -280,9 +280,9 @@ export class TerminalResearchSession {
       }
       if (parameters.annotation) {
         const annotation = draft.sources.find(source => source.contentId === parameters.annotation!.contentId);
-        if (!annotation || annotation.format !== 'genbank') throw new Error('Coding consequences require a captured GenBank annotation.');
+        if (!annotation || !['genbank', 'gff3'].includes(annotation.format)) throw new Error('Coding consequences require a captured GenBank or embedded-FASTA GFF3 annotation.');
         if (annotation.sequenceSha256 !== reference.sequenceSha256 || annotation.bases !== reference.bases) {
-          throw new Error('The GenBank annotation must have exactly the reference bases and origin.');
+          throw new Error('The annotation must have exactly the reference bases and origin.');
         }
         if (parameters.annotation.geneIds?.some(id => !annotation.genes.some(gene => gene.id === id && gene.type === 'CDS'))) {
           throw new Error('Choose CDS features from the captured reference annotation.');

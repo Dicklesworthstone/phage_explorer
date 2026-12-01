@@ -254,8 +254,8 @@ export function GenomeImportOverlay({ repository = null, onSelectPhage }: {
           {currentPhage && !currentPhage.localGenome && <p>Selected: {currentPhage.name} · {currentPhage.accession}</p>}
           {currentPhage?.localGenome && <p>This selected record is already available in local research workflows. Select a catalog genome to capture another.</p>}
         </section>
-        <p>FASTA, GenBank, a catalog snapshot or a local genome bundle, including gzip (.gz) files. Both the compressed file and its expanded UTF-8 text must fit within 10 MiB; at most 100 records and 5,000,000 bases. Gzip files are expanded locally, and exports retain their exact decoded source text. IUPAC ambiguity codes are retained. FASTA topology is unknown unless the header contains [topology=circular] or [topology=linear].</p>
-        <label>Choose genome file <input aria-label="Choose genome file" type="file" accept=".fa,.fasta,.fna,.gb,.gbk,.genbank,.json,.txt,.gz" disabled={busy} onChange={event => void chooseFile(event.target.files?.[0])} /></label>
+        <p>FASTA, GenBank, GFF3 with embedded FASTA, a catalog snapshot or a local genome bundle, including gzip (.gz) files. Both the compressed file and its expanded UTF-8 text must fit within 10 MiB; at most 100 records and 5,000,000 bases. Gzip files are expanded locally, and exports retain their exact decoded source text. IUPAC ambiguity codes are retained. GFF3 annotations must include their sequences after a ##FASTA directive; a separate FASTA file is not read. FASTA topology is unknown unless the header contains [topology=circular] or [topology=linear].</p>
+        <label>Choose genome file <input aria-label="Choose genome file" type="file" accept=".fa,.fasta,.fna,.gb,.gbk,.genbank,.gff,.gff3,.json,.txt,.gz" disabled={busy} onChange={event => void chooseFile(event.target.files?.[0])} /></label>
         {filePreview ? <>
           <p>{name}: preview of the first 2,000 characters. Parsing and export use the complete file.</p>
           <pre role="region" aria-label="Genome file preview" style={{ maxHeight: '10rem', overflow: 'auto', whiteSpace: 'pre-wrap', margin: 0 }}>{text.slice(0, 2000)}</pre>

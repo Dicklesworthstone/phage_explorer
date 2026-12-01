@@ -63,6 +63,24 @@ describe('local genome file worker', () => {
     await expect(executeGenomeImportRequest({ type: 'parse', input: invalid.input })).rejects.toThrow();
   });
 
+  it('decodes and reparses GFF3 CDS with their complete source through the browser import boundary', async () => {
+    const text = '\ufeff##gff-version 3\r\n'
+      + 'REF\tsynthetic\tCDS\t1\t4\t.\t+\t0\tID=joined;transl_table=11\r\n'
+      + 'REF\tsynthetic\tCDS\t9\t13\t.\t+\t2\tID=joined;transl_table=11\r\n'
+      + '##FASTA\r\n>REF\r\nATGAGGGGAATAA\r\n';
+    const decoded = await decode(new File([gzipSync(text)], 'private.gff3.gz'));
+    expect(decoded).toEqual({ type: 'decoded', input: { name: 'private.gff3.gz', text } });
+    if (decoded.type !== 'decoded') throw new Error('Expected decoded source');
+    const parsed = await executeGenomeImportRequest({ type: 'parse', input: decoded.input });
+    if (parsed.type !== 'result') throw new Error('Expected parsed records');
+    const genome = parsed.result.genomes[0];
+    expect(genome.phage.localGenome?.format).toBe('gff3');
+    expect(genome.original).toEqual(decoded.input);
+    expect(extractGeneSequence(genome.phage.genes[0], genome.sequence)).toBe('ATGAAATAA');
+    const reopened = await importLocalGenomes({ name: 'portable.json', text: exportLocalGenomeBundle(parsed.result.genomes) });
+    expect(reopened.genomes).toEqual(parsed.result.genomes);
+  });
+
   it('refuses damaged, oversized and malformed-UTF-8 gzip sources and can recover with a valid file', async () => {
     const valid = gzipSync('>PRIVATE_GZIP\nACGT\n');
     const corrupt = new Uint8Array(valid);

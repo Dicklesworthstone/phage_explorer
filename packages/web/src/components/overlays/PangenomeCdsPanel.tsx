@@ -1,6 +1,6 @@
 /** Annotate through the existing producer/replay pipeline; never infer effects from variant labels. */
 import React, { useMemo, useState } from 'react';
-import { GENOME_IMPORT_LIMITS, type LocalGenome } from '../../../../core/src/genome-import';
+import { GENOME_IMPORT_LIMITS, isAnnotatedGenomeSource, type LocalGenome } from '../../../../core/src/genome-import';
 import { exportCdsConsequenceFasta, exportCdsConsequenceTable, parseCdsGeneIds,
   type CdsEffect } from '../../../../core/src/analysis/cds-consequences';
 import type { AlignmentGraphOptions } from '../../../../core/src/analysis/alignment-pangenome';
@@ -33,7 +33,7 @@ export function PangenomeCdsPanel({ accepted, options, localGenomes, busy, run }
   const reference = accepted.input.sequences.find(row => row.id === options.referenceId);
   const candidates = useMemo(() => {
     const sequence = reference?.sequence.replaceAll('-', '');
-    return localGenomes.filter(genome => genome.phage.localGenome?.format === 'genbank' && genome.sequence === sequence);
+    return localGenomes.filter(genome => isAnnotatedGenomeSource(genome.phage) && genome.sequence === sequence);
   }, [localGenomes, reference]);
   const local = candidates.find(genome => genome.phage.localGenome?.contentId === localId);
   const cds = accepted.cds;
@@ -56,7 +56,7 @@ export function PangenomeCdsPanel({ accepted, options, localGenomes, busy, run }
     if (!file || busy) return;
     try {
       setError(null);
-      if (file.size > GENOME_IMPORT_LIMITS.bytes) throw new Error('GenBank annotation exceeds 10 MiB.');
+      if (file.size > GENOME_IMPORT_LIMITS.bytes) throw new Error('Annotation source exceeds 10 MiB.');
       const selection = { annotationRecord: annotationRecord.trim() || null, geneIds: parseCdsGeneIds(geneIds) };
       const input = accepted.input, settings = { ...options };
       // Session ownership starts before File.text(): cancel/newer input cannot publish an old file.
@@ -83,14 +83,14 @@ export function PangenomeCdsPanel({ accepted, options, localGenomes, busy, run }
   };
   return <section aria-label="Pangenome coding consequences" style={{ display: 'grid', gap: '.6rem', borderTop: '1px solid var(--color-border)', paddingTop: '1rem' }}>
     <h3>Reference CDS and protein consequences</h3>
-    <p>Supply GenBank annotations for the selected reference. All substitutions and indels within each projected CDS are evaluated together,
+    <p>Supply GenBank or embedded-FASTA GFF3 annotations for the selected reference. All substitutions and indels within each projected CDS are evaluated together,
       rather than assigning independent effects to individual variant cards. These are alignment-conditional sequence changes, not functional or phenotype predictions.</p>
     <fieldset disabled={busy} style={{ display: 'grid', gap: '.5rem' }}>
       <legend>Build graph with coding annotations</legend>
-      <p>Next reference: {reference?.description || reference?.id}. The GenBank bases and starting coordinate must match it exactly;
+      <p>Next reference: {reference?.description || reference?.id}. The annotation's bases and starting coordinate must match it exactly;
         an accession match alone is insufficient. Alignment controls above apply to the next annotated build.</p>
       <label>CDS IDs (blank for all mapped CDS) <input value={geneIds} placeholder="1,2,3" onChange={event => setGeneIds(event.target.value)} /></label>
-      <label>Matching imported GenBank <select value={local?.phage.localGenome?.contentId ?? ''} onChange={event => setLocalId(event.target.value)}>
+      <label>Matching imported GenBank or GFF3 <select value={local?.phage.localGenome?.contentId ?? ''} onChange={event => setLocalId(event.target.value)}>
         <option value="">Choose an exact sequence-matched annotation</option>
         {candidates.map(genome => <option key={genome.phage.localGenome!.contentId} value={genome.phage.localGenome!.contentId}>
           {genome.phage.name} · {genome.phage.accession} · {genome.phage.localGenome!.contentId.slice(0, 12)}
@@ -102,10 +102,10 @@ export function PangenomeCdsPanel({ accepted, options, localGenomes, busy, run }
           <li key={gene.id}>{gene.id}: {gene.locusTag ?? gene.name ?? 'CDS'} · {gene.product ?? 'No product annotation'}</li>)}</ul></details>}
       <button type="button" disabled={!local || busy} onClick={useImportedAnnotation}>Build with imported CDS annotation</button>
       <label>Annotation record for file input (optional accession or full content ID) <input value={annotationRecord} onChange={event => setAnnotationRecord(event.target.value)} /></label>
-      <label>Build with GenBank annotation file <input type="file" accept=".gb,.gbk,.genbank,.json,text/plain,application/json" onChange={event => {
+      <label>Build with GenBank or GFF3 annotation file <input type="file" accept=".gb,.gbk,.genbank,.gff,.gff3,.json,text/plain,application/json" onChange={event => {
         const file = event.currentTarget.files?.[0]; event.currentTarget.value = ''; loadAnnotation(file);
       }} /></label>
-      <p>File input accepts GenBank or a local genome bundle, up to 10 MiB. Multiple exact matches require an explicit record.
+      <p>File input accepts GenBank, GFF3 with embedded FASTA, or a local genome bundle, up to 10 MiB. Multiple exact matches require an explicit record.
         Genetic codes 1, 4, 11, 15 and 25 use each CDS annotation's declared table, including its initiator and stop meanings.
         Parsing and rebuilding run in the existing cancellable worker. Unsupported annotations remain visible as unavailable, never assumed unchanged.</p>
     </fieldset>

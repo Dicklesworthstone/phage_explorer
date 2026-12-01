@@ -169,12 +169,25 @@ The full web experience is live at **https://phage-explorer.org**. It includes:
 - **Mobile-Friendly** — Touch gestures, bottom sheets, haptic feedback
 
 **Local genomes in the current source build:** Open the command palette and choose
-**Local genomes: import or export**. Paste or select DNA FASTA or GenBank files,
+**Local genomes: import or export**. Paste or select DNA FASTA, GenBank, or GFF3
+files with an embedded `##FASTA` section,
 review their records and annotation warnings, then add them to the existing
 sequence viewer, gene map, comparison tools and sequence analyses. Different
 records with the same accession require an explicit choice; curated records are
 preserved. GenBank complement/join segments retain their strand and coordinates.
 Unsupported locations remain in the original source and are excluded from the map.
+
+GFF3 imports retain each contig, original feature rows, attributes and CDS phases.
+Multipart CDS with the same feature ID are joined in transcript order on either
+strand. The first phase sets the reading offset once; later phases must agree
+with the joined frame. Invalid or unsupported annotations are rejected or reported
+as excluded, and no genes are inferred from bare FASTA. A GFF3 file without embedded
+sequence requires conversion to a self-contained source before import; the importer
+does not read a separate FASTA path. Imported GFF3 CDS can be inspected and exported,
+counted into source-backed codon references, and used for exact-reference coding
+consequences and annotated pangenome workflows. Their original source travels with
+portable bundles and replayable experiments. The host enzyme-to-reaction annotation
+workbench retains its separate GenBank input contract.
 
 Imports stay in browser memory for the session. Export a **local genome bundle**
 before reloading to preserve the exact original files and selected sequence view
@@ -193,7 +206,7 @@ probabilities or evidence of host switching. CDS without an unambiguous adjacent
 sense-codon pair, or with a declared translation table other than 1 or 11, are
 excluded. Missing sequence or CDS produces no inferred host scores.
 
-Local-file import also accepts gzip-compressed FASTA, GenBank, catalog snapshots
+Local-file import also accepts gzip-compressed FASTA, GenBank, embedded-FASTA GFF3, catalog snapshots
 and genome bundles in both browser and terminal. Gzip members are decoded in order
 with checksum validation; damaged archives, incomplete members and trailing data
 are rejected before any records are added. The 10 MiB limit applies separately to
@@ -209,6 +222,9 @@ bun run dev --import my-phage.gb --export-bundle my-session.json
 
 # Open a compressed genome directly; no manual decompression is needed.
 bun run dev --import my-phage.gb.gz --no-catalog --export-bundle compressed-session.json
+
+# Import supplied GFF3 annotations and their embedded sequences.
+bun run dev --import annotated-phage.gff3.gz --no-catalog --export-bundle annotated-session.json
 
 # Reopen the exact inputs and selected view, without requiring a catalog database.
 bun run dev --import my-session.json --no-catalog --export-bundle next-session.json
@@ -231,6 +247,15 @@ explicit numerical replay. **E** copies the original bytes; after verification,
 product FASTA. Existing workflow drafts and results remain accessible. See the
 [standalone experiment guide](docs/TERMINAL_RESEARCH_REPLAY.md#inspect-a-standalone-experiment-in-the-terminal)
 for formats, verification states and cancellation.
+
+The native coding-consequence command also accepts self-contained GFF3 through
+`--annotation` (the existing `--genbank` flag remains accepted):
+
+```bash
+phage-explorer cds-consequences analyze aligned-dna.json \
+  --annotation annotated-phage.gff3 --reference reference-id --terminal-gaps missing \
+  --output coding-consequences.json
+```
 
 Choose **Inspect CDS: DNA, protein and exports** in that palette to inspect the
 current genome's annotated coding sequences. Left/Right chooses a CDS; Tab moves
@@ -1487,8 +1512,11 @@ alignment settings and homology provenance, then choose p-distance, JC69 or K80,
 complete deletion, and a bootstrap count/seed. The browser recorder and terminal
 workflow editor both support this command. Replaying reconstructs the complete
 pangenome parent before verifying the unrooted tree; the accepted record includes
-both stages and supports Newick export. Reference backbones are limited to
-100,000 bases. See [recorded pangenome workflows](docs/RECORDED_PANGENOME_WORKFLOWS.md#record-a-linked-phylogeny)
+both stages and supports Newick export. The tree engine accepts up to 500,000
+alignment columns; pangenome parents retain their 250,000-column limit. The
+2 MiB aligned-FASTA and 100,000,000-work budgets still apply, so large inputs may
+need fewer taxa or bootstrap replicates. Ancestral reconstruction retains its
+separate 100,000-column input limit. See [recorded pangenome workflows](docs/RECORDED_PANGENOME_WORKFLOWS.md#record-a-linked-phylogeny)
 for controls, limits and the native replay commands.
 
 Record SHA-256 values identify canonical JSON content; they do not certify the
@@ -1826,6 +1854,10 @@ temporal parent. Unavailable diagnostics and boundary fits remain unavailable.
 | Ancestral reconstruction, JC69/reversible or linked | JSON |
 | Non-B DNA motifs | JSON and candidate-coordinate TSV |
 | Attachment integration or prophage excision | JSON and reconstructed-product FASTA |
+| Annotated CDS export and aligned coding consequences | JSON and complete CDS/consequence TSV |
+| Sourced host flux, gene knockouts and annotation-linked flux scenarios | JSON |
+| Environmental observations and deposited host interactions | JSON and evidence TSV |
+| Seeded resistance/cocktail simulations | JSON and trajectory TSV |
 
 Other methods expose only their implemented projections. An unsupported method
 can still be inspected and exported as its original JSON, but cannot be labeled

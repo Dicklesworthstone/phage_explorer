@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { usePhageStore } from '@phage-explorer/state';
-import { analysisJson, exportLocalGenomeBundle, serializeAnalysisRecord, type AnalysisRecord, type GenomeImportResult } from '@phage-explorer/core';
+import { analysisJson, exportLocalGenomeBundle, isAnnotatedGenomeSource, serializeAnalysisRecord, type AnalysisRecord, type GenomeImportResult } from '@phage-explorer/core';
 import { useLocalGenomes } from '../../db/local-genomes';
 import { ActionIds, ActionRegistry } from '../../keyboard/actionRegistry';
 import { ResearchWorkflow, researchPangenomeParameters, researchPhylogenyParameters, researchReferenceCodonParameters, validateResearchDotPlot,
@@ -453,8 +453,8 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
     const referenceText = record.inputs.find(input => input.id === 'reference')?.data;
     if (typeof referenceText !== 'string') return null;
     try {
-      const { geneticCode, sourceBacked } = inspectCodonReferenceInput(referenceText);
-      const expected = referenceCodonMethod(geneticCode, sourceBacked);
+      const { geneticCode, sourceBacked, gff3 } = inspectCodonReferenceInput(referenceText);
+      const expected = referenceCodonMethod(geneticCode, sourceBacked, gff3);
       if (record.method.version !== expected.version || record.method.implementation !== expected.implementation) return null;
       return { record, sourceBacked, geneticCode,
         summary: record.fields.summary.value as unknown as ReferenceCodonAnalysis['summary'],
@@ -490,7 +490,7 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
   const annotationGenome = graphGenomes.find(g => g.phage.localGenome?.contentId === graphReference);
   const graphDraft = useMemo(() => {
     try {
-      if (graphAnnotate && annotationGenome?.phage.localGenome?.format !== 'genbank') throw new Error('Choose an annotated GenBank reference for coding consequences.');
+      if (graphAnnotate && !isAnnotatedGenomeSource(annotationGenome?.phage)) throw new Error('Choose an annotated GenBank or embedded-FASTA GFF3 reference for coding consequences.');
       const number = (value: string) => value.trim() ? Number(value) : NaN;
       const parameters = researchPangenomeParameters(graphIds, {
         referenceId: `local-${graphReference}`, alignment: graphAlignment, terminalGaps: graphTerminals,
@@ -1257,7 +1257,7 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
       {codonReference && <p data-testid="workflow-reference-draft">Draft reference: {codonReference.name} · {codonReference.kind === 'corpus' ? 'source-corpus experiment; source replay required at execution' : 'user-supplied integer counts'}.
         Loading only reads the reference; it does not execute or record a command.</p>}
       <p>Use count JSON, or export a source-reference experiment from Reference-backed codon adaptation above.
-        A source experiment retains its original GenBank and CDS selection and is freshly recounted on every execution.
+        A source experiment retains its original GenBank or embedded-FASTA GFF3 and CDS selection and is freshly recounted on every execution.
         No reference file path is followed during replay. The exact JSON travels with each command; the whole tape must still fit 10 MiB.</p>
       <label>Workflow reference zero-count replacement <select value={referenceZeroPolicy} onChange={event => setReferenceZeroPolicy(Number(event.target.value) as ZeroCountReplacement)}>
         <option value={0.5}>Replace reported zeros with 0.5</option><option value={0}>Keep true zero weights</option>
@@ -1273,7 +1273,7 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
         CAI is a reference-relative sequence score, not expression, host range or infection probability.</p>
     </fieldset>
     <fieldset disabled={formLocked} style={{ display: 'grid', gap: '.5rem' }}><legend>Record a real pangenome experiment</legend>
-      <p>Select 2–24 imported genomes by content identity. Each run records its exact reference, alignment model and optional GenBank CDS subset; the original inputs are stored once in the workflow bundle.</p>
+      <p>Select 2–24 imported genomes by content identity. Each run records its exact reference, alignment model and optional annotated CDS subset; the original inputs are stored once in the workflow bundle.</p>
       <div style={{ maxHeight: 180, overflowY: 'auto' }}>{genomes.map(g => {
         const id = g.phage.localGenome!.contentId;
         return <label key={id} style={{ display: 'block' }}><input type="checkbox" aria-label={`Workflow graph genome ${g.phage.name} ${id.slice(0, 12)}`}
@@ -1300,7 +1300,7 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
       <label>Workflow terminal gaps <select id="workflow-graph-terminals" value={graphTerminals} onChange={event => setGraphTerminals(event.target.value as typeof graphTerminals)}>
         <option value="missing">Missing sequence coverage</option><option value="alleles">Alleles at complete sequence ends</option></select></label>
       <p>Equal lengths do not establish homology. Circular normalization asserts every input is a complete circle and requires terminal alleles. Non-identical normalization uses heuristic anchors; alignment scores are not biological likelihoods. All existing work limits apply.</p>
-      <label><input id="workflow-graph-annotate" type="checkbox" checked={graphAnnotate} onChange={event => setGraphAnnotate(event.target.checked)} /> Include the reference's GenBank coding consequences</label>
+      <label><input id="workflow-graph-annotate" type="checkbox" checked={graphAnnotate} onChange={event => setGraphAnnotate(event.target.checked)} /> Include the reference's GenBank or GFF3 coding consequences</label>
       {graphAnnotate && <>
         <label>Workflow graph CDS IDs (blank means all) <input id="workflow-graph-genes" value={graphGeneIds} onChange={event => setGraphGeneIds(event.target.value)} /></label>
         <details><summary>Reference mapped CDS identifiers</summary><p>{annotationGenome?.phage.genes.filter(g => g.type === 'CDS').map(g => `${g.id}: ${g.locusTag ?? g.name ?? 'CDS'}`).join('; ') || 'No mapped CDS in this reference.'}</p></details>

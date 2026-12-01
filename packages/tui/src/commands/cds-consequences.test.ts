@@ -32,6 +32,11 @@ describe('cds-consequences command contracts', () => {
     });
     assert.throws(() => parseCdsConsequencesCommand(['replay', 'saved.json', '--reference', 'ref']), /cannot override/i);
     assert.throws(() => parseCdsConsequencesCommand(['analyze', '-', '--genbank', '-', '--reference', 'ref', '--terminal-gaps', 'missing']), /Only one/);
+    assert.equal(parseCdsConsequencesCommand(['analyze', 'alignment.json', '--annotation', 'reference.gff3',
+      '--reference', 'ref', '--terminal-gaps', 'missing'])?.genbank, 'reference.gff3');
+    assert.throws(() => parseCdsConsequencesCommand(['analyze', 'alignment.json', '--annotation', 'reference.gff3',
+      '--genbank', 'reference.gb', '--reference', 'ref', '--terminal-gaps', 'missing']), /Choose one annotation/);
+    assert.throws(() => parseCdsConsequencesCommand(['replay', 'saved.json', '--annotation', 'reference.gff3']), /cannot override/i);
   });
 
   it('evaluates the complete haplotype and verified replay preserves exact evidence identity', async () => {
@@ -86,5 +91,23 @@ describe('cds-consequences command contracts', () => {
       operation: 'analyze', input: { name: 'alignment.json', text: alignment }, annotation: genbank('ATGAAATAA'),
       options: { referenceId: 'ref', terminalGaps: 'missing' }, format: 'json',
     }), /exactly match/);
+  });
+
+  it('projects embedded-FASTA GFF3 through the command producer and replay export', async () => {
+    const annotation = { name: 'reference.gff3', text: '##gff-version 3\n'
+      + 'REF\tsynthetic\tCDS\t1\t9\t.\t+\t0\tID=gene1;transl_table=11\n'
+      + '##FASTA\n>REF\nATGTCTTAA\n' };
+    const result = await executeCdsConsequencesJob({ operation: 'analyze', input: { name: 'alignment.json', text: alignment },
+      annotation, options: { referenceId: 'ref', terminalGaps: 'missing' }, format: 'json' });
+    const record = await parseAnalysisRecord(result.output);
+    assert.equal(record.method.version, '3');
+    assert.deepEqual(record.inputs.find(input => input.id === 'annotation')?.data, annotation);
+    const rows = record.fields.consequences.value as Array<{ effects: string[]; queryProtein: string; changedColumns: number }>;
+    assert.deepEqual(rows.map(row => [row.effects, row.queryProtein, row.changedColumns]), [[['synonymous'], 'MS*', 2]]);
+    const exported = await executeCdsConsequencesJob({ operation: 'replay',
+      input: { name: 'saved-gff3.json', text: result.output }, format: 'protein-fasta' });
+    assert.equal(exported.verified, true);
+    assert.equal(exported.identity, record.resultId);
+    assert.equal(exported.output.split('\n').filter(line => line === 'MS*').length, 2);
   });
 });

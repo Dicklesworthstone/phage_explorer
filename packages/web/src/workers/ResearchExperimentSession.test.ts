@@ -1,5 +1,5 @@
 import { describe, expect, it, spyOn } from 'bun:test';
-import { createAnalysisRecord, parseAnalysisRecord, serializeAnalysisRecord } from '../../../core/src/analysis-result';
+import { analysisJson, createAnalysisRecord, parseAnalysisRecord, serializeAnalysisRecord } from '../../../core/src/analysis-result';
 import { createRestrictionDigestRecord } from '../../../core/src/analysis/restriction-digest';
 import { reconstructProphageExcision, createProphageExcisionRecord, type ProphageExcisionInput } from '../../../core/src/analysis/prophage-excision';
 import { executeResearchRequest, type ResearchWorkerResult } from './research-workflow.worker';
@@ -132,7 +132,7 @@ describe('standalone browser experiment execution', () => {
       const verified = session.getSnapshot().document!.verified!, result = verified.record.fields.environment.value as unknown as typeof analysis;
       expect(result.totals).toEqual({ samples: 3, assayed: 2, detected: 1, notDetected: 1, notAssayed: 1, located: 0, dated: 1 });
       expect(result.biomes[0].detectionFraction).toBe(.5); expect(result.biomes[0].meanAbundance).toBe(4);
-      expect(verified.record.inputs[0].data).toEqual(dataset);
+      expect(verified.record.inputs[0].data).toEqual(analysisJson(dataset));
       const table = await session.export('tsv');
       expect(table).toBe(environmentalEvidenceTsv(dataset, analysis));
       expect(table).toContain('not-assayed'); expect(table).toContain('2024-02');

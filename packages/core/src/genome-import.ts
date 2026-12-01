@@ -98,6 +98,11 @@ export function resolveGenomeTopology(phage: Pick<PhageFull, 'localGenome' | 'to
   return topology === 'linear' || topology === 'circular' ? topology : 'unknown';
 }
 
+/** Formats that preserve supplied annotations; this does not assert that any CDS is present. */
+export function isAnnotatedGenomeSource(phage: Pick<PhageFull, 'localGenome'> | null | undefined): boolean {
+  return phage?.localGenome?.format === 'genbank' || phage?.localGenome?.format === 'gff3';
+}
+
 /** Read the deposited record declaration, never infer topology from a name or lifecycle.
  * NCBI ACCESSION can be unversioned; VERSION must own that accession and, when
  * the catalog pins a version, match it exactly. Malformed/foreign/legacy metadata
@@ -287,11 +292,22 @@ export interface GenBankFeature {
   /** Repeated values retain source order; valueless flags retain an empty string. */
   qualifiers: Record<string, string | string[]>;
 }
-interface Feature extends GenBankFeature { segments?: Segment[] }
+interface Gff3Row {
+  line: number; seqid: string; source: string; type: string; start: number; end: number;
+  score: string; strand: '+' | '-' | '.' | '?'; phase: 0 | 1 | 2 | null;
+  attributes: Record<string, string | string[]>;
+}
+interface Gff3FeatureMetadata {
+  version: 1; id: string | null; parents: string[]; rows: Gff3Row[];
+  grouping: 'ID' | 'single-row'; inherited: string[]; landmark?: true;
+}
+interface Feature extends GenBankFeature { segments?: Segment[]; gff3?: Gff3FeatureMetadata }
 interface ParsedRecord {
   name: string; accession: string; sequence: string; topology: 'linear' | 'circular' | 'unknown';
-  format: 'fasta' | 'genbank' | 'catalog-snapshot'; features: Feature[]; warnings: string[]; original: GenomeInput;
+  format: 'fasta' | 'genbank' | 'gff3' | 'catalog-snapshot'; features: Feature[]; warnings: string[]; original: GenomeInput;
   catalog?: CatalogGenomeSnapshot;
+  /** Discontinuous GFF3 features still consume one admission slot per source row. */
+  featureRows?: number;
 }
 
 /** INSDC locations are 1-based inclusive; internal intervals are 0-based half-open.
@@ -373,6 +389,352 @@ function parseFastaRecords(input: GenomeInput): ParsedRecord[] {
       original: { name: input.name, text: `${raw}\n` },
     };
   });
+}
+
+function gff3Values(attributes: Record<string, string | string[]>, key: string): string[] {
+  if (!Object.hasOwn(attributes, key)) return [];
+  const value = attributes[key];
+  return Array.isArray(value) ? value : [value];
+}
+
+function gff3Decode(value: string, context: string): string {
+  try { return decodeURIComponent(value); }
+  catch { throw new Error(context + ': malformed percent escape or UTF-8 in GFF3.'); }
+}
+
+/** Split delimiters before unescaping: an encoded comma is literal data, and + is not a space. */
+function gff3Attributes(text: string, line: number): Gff3Row['attributes'] {
+  const attributes: Gff3Row['attributes'] = Object.create(null);
+  if (text === '.') return attributes;
+  if (!text) throw new Error('GFF3 line ' + line + ': attributes must be tag=value or a dot.');
+  const fields = text.split(';');
+  if (fields[fields.length - 1] === '') fields.pop(); // Common legal trailing separator.
+  const listTags = new Set(['Parent', 'Alias', 'Note', 'Dbxref', 'Ontology_term']);
+  for (const field of fields) {
+    const equal = field.indexOf('=');
+    if (equal < 1) throw new Error('GFF3 line ' + line + ': attributes require tag=value; bare flags are unsupported.');
+    const key = gff3Decode(field.slice(0, equal), 'GFF3 line ' + line);
+    if (!/^[A-Za-z][A-Za-z0-9_]*$/.test(key)) throw new Error('GFF3 line ' + line + ': invalid attribute name.');
+    const raw = field.slice(equal + 1);
+    if (raw.includes('=')) throw new Error('GFF3 line ' + line + ': literal = in an attribute value must be percent-encoded.');
+    const values = (listTags.has(key) ? raw.split(',') : [raw]).map(value => gff3Decode(value, 'GFF3 line ' + line));
+    if (['ID', 'Parent'].includes(key) && values.some(value => !value || /[\u0000-\u001f\u007f]/.test(value))) {
+      throw new Error('GFF3 line ' + line + ': ID and Parent identifiers must be nonempty and contain no controls.');
+    }
+    if (key === 'ID' && raw.includes(',')) throw new Error('GFF3 line ' + line + ': a literal comma in ID must be percent-encoded.');
+    if (Object.hasOwn(attributes, key)) attributes[key] = [...gff3Values(attributes, key), ...values];
+    else attributes[key] = values.length === 1 ? values[0] : values;
+  }
+  return attributes;
+}
+
+function gff3Boolean(attributes: Gff3Row['attributes'], key: string, context: string): boolean | undefined {
+  const values = gff3Values(attributes, key);
+  if (!values.length) return undefined;
+  if (values.some(value => value !== 'true' && value !== 'false') || new Set(values).size !== 1) {
+    throw new Error(context + ': ' + key + ' must consistently be true or false.');
+  }
+  return values[0] === 'true';
+}
+
+interface Gff3Group {
+  feature: Feature; rows: Gff3Row[]; id: string | null; parents: string[];
+  unsupported?: string; wrap?: { start: number; end: number };
+}
+const GFF3_GUARDS = ['pseudo', 'pseudogene', 'exception', 'transl_except', 'ribosomal_slippage', 'trans_splicing', 'artificial_location'] as const;
+const GFF3_LANDMARKS = new Set(['region', 'chromosome', 'plasmid', 'contig', 'supercontig', 'sequence_feature']);
+
+/** Native GFF3 attributes are kept verbatim in metadata, separately from the small
+ * set of normalized qualifiers consumed by the existing transcript machinery.
+ */
+function gff3Qualifiers(rows: Gff3Row[]): GenBankFeature['qualifiers'] {
+  const qualifiers: GenBankFeature['qualifiers'] = Object.create(null);
+  const seen = new Map<string, Set<string>>();
+  for (const row of rows) {
+    for (const [key, value] of Object.entries(row.attributes)) {
+      const values = Array.isArray(value) ? value : [value];
+      if (!Object.hasOwn(qualifiers, key)) {
+        qualifiers[key] = Array.isArray(value) ? [...value] : value;
+        seen.set(key, new Set(values));
+      }
+      else {
+        // Repeating the same annotation on each part is not multiple conflicting
+        // translation tables. Repeated values within each native row remain intact.
+        for (const item of values) {
+          if (seen.get(key)!.has(item)) continue;
+          seen.get(key)!.add(item);
+          const previous = qualifiers[key];
+          if (Array.isArray(previous)) previous.push(item);
+          else qualifiers[key] = [previous, item];
+        }
+      }
+    }
+  }
+  const tables = [...new Set(gff3Values(qualifiers, 'transl_table'))];
+  if (tables.length > 1 || tables.some(value => !/^[1-9]\d{0,4}$/.test(value))) {
+    throw new Error('GFF3 feature at line ' + rows[0].line + ': transl_table must name one consistent positive NCBI table number.');
+  }
+  if (tables.length) qualifiers.transl_table = tables[0];
+  for (const key of ['partial', 'pseudo']) {
+    if (gff3Boolean(qualifiers, key, 'GFF3 feature at line ' + rows[0].line) === false) delete qualifiers[key];
+  }
+  for (const key of ['ribosomal_slippage', 'trans_splicing', 'artificial_location']) {
+    if (gff3Values(qualifiers, key).every(value => value === 'false')) delete qualifiers[key];
+  }
+  return qualifiers;
+}
+
+function gff3RowSegments(row: Gff3Row, length: number, circularLandmark: boolean): Segment[] {
+  if (row.strand !== '+' && row.strand !== '-') throw new Error('Unknown or unstranded feature orientation is unsupported');
+  if (row.start > length || row.end - row.start + 1 > length) throw new Error('Feature exceeds one complete sequence span');
+  if (row.end > length && !circularLandmark) throw new Error('Virtual end coordinates require an explicit whole-sequence Is_circular=true landmark');
+  const forward: Segment[] = row.end <= length
+    ? [{ start: row.start - 1, end: row.end, strand: row.strand }]
+    : [{ start: row.start - 1, end: length, strand: row.strand }, { start: 0, end: row.end - length, strand: row.strand }];
+  const segments = row.strand === '+' ? forward : forward.reverse();
+  for (const key of ['start_range', 'end_range']) {
+    const values = [...new Set(gff3Values(row.attributes, key))];
+    if (!values.length) continue;
+    const expected = key === 'start_range' ? '.,' + row.start : row.end + ',.';
+    if (values.length !== 1 || values[0] !== expected) throw new Error('Unsupported ' + key + ' uncertainty; only explicit open partial bounds at the stated coordinate are mapped');
+    const fivePrime = key === 'start_range' ? row.strand === '+' : row.strand === '-';
+    if (fivePrime) segments[0].partial5Prime = true;
+    else segments[segments.length - 1].partial3Prime = true;
+  }
+  return segments;
+}
+
+function gff3MapFeature(group: Gff3Group, length: number, circularLandmark: boolean): void {
+  const { rows, feature } = group;
+  if (group.unsupported) throw new Error(group.unsupported);
+  if (group.wrap && !circularLandmark) throw new Error('Virtual end coordinates require an explicit whole-sequence Is_circular=true landmark');
+  const parts = rows.map(row => gff3Values(row.attributes, 'part'));
+  let ordered: Gff3Row[];
+  if (parts.some(values => values.length)) {
+    const order = parts.map(values => values.length === 1 ? /^([1-9]\d*)\/([1-9]\d*)$/.exec(values[0]) : null);
+    if (order.some(value => !value || Number(value[2]) !== rows.length || Number(value[1]) > rows.length)
+      || new Set(order.map(value => Number(value?.[1]))).size !== rows.length) {
+      throw new Error('Multipart part=X/Y ordering must be complete, unique and consistent');
+    }
+    ordered = rows.map((row, i) => ({ row, order: Number(order[i]![1]) })).sort((a, b) => a.order - b.order).map(item => item.row);
+  } else {
+    const wrap = group.wrap;
+    const lifted = rows.map(row => {
+      const offset = wrap && row.start < wrap.start && row.end <= length ? length : 0;
+      if (wrap && (row.start + offset < wrap.start || row.end + offset > wrap.end)) {
+        throw new Error('Circular transcript order cannot be resolved within its declared wrapping parent');
+      }
+      return { row, start: row.start + offset, end: row.end + offset };
+    }).sort((a, b) => a.start - b.start || a.end - b.end);
+    ordered = lifted.map(item => item.row);
+    if (rows[0].strand === '-') ordered.reverse();
+  }
+  const segments = ordered.flatMap(row => gff3RowSegments(row, length, circularLandmark));
+  if (segments.length > GENOME_IMPORT_LIMITS.segments) throw new Error('Feature exceeds 1,000 location segments');
+  const genomic = [...segments].sort((a, b) => a.start - b.start);
+  if (genomic.some((segment, i) => i > 0 && segment.start < genomic[i - 1].end)) {
+    throw new Error('Overlapping feature parts or ribosomal-slippage geometry cannot be reconstructed as an ordinary transcript');
+  }
+  if (feature.type === 'CDS') {
+    const firstPhase = ordered[0].phase!;
+    let consumed = 0;
+    for (const [i, row] of ordered.entries()) {
+      // Internal phase counts bases completing the preceding codon, so it is
+      // checked, never removed from each part. The first offset may span a short part.
+      const expected = ((firstPhase - consumed) % 3 + 3) % 3;
+      if (i > 0 && row.phase !== expected) throw new Error('Inconsistent CDS phase at line ' + row.line + ': expected ' + expected + ', received ' + row.phase);
+      consumed += row.end - row.start + 1;
+    }
+    const supplied = rows.flatMap(row => gff3Values(row.attributes, 'codon_start'));
+    if (supplied.some(value => !/^[123]$/.test(value) || Number(value) !== firstPhase + 1)) {
+      throw new Error('codon_start conflicts with the first strand-relative GFF3 phase');
+    }
+    feature.qualifiers.codon_start = String(firstPhase + 1);
+  }
+  feature.segments = segments;
+}
+
+/** GFF3 v3 + embedded DNA, bounded without external sequence or ontology retrieval.
+ * Phase/ID/circular semantics: https://github.com/The-Sequence-Ontology/Specifications/blob/master/gff3.md
+ * Explicit partial bounds/part ordering/source code: https://www.ncbi.nlm.nih.gov/datasets/docs/v2/reference-docs/file-formats/annotation-files/about-ncbi-gff3/
+ */
+function parseGff3Records(text: string, original: GenomeInput): ParsedRecord[] {
+  const lines = text.split('\n');
+  if (!/^##gff-version 3(?:\.\d+){0,2}\s*$/.test(lines[0])) throw new Error('GFF3 must begin with a supported ##gff-version 3 declaration.');
+  const fastaIndex = lines.indexOf('##FASTA');
+  if (fastaIndex < 0) throw new Error('GFF3 import requires a trailing ##FASTA section with every referenced DNA sequence; annotation-only or paired files are unsupported.');
+  const records = parseFastaRecords({ name: original.name, text: lines.slice(fastaIndex + 1).join('\n') });
+  const bySeqid = new Map<string, ParsedRecord>();
+  for (const record of records) {
+    record.accession = gff3Decode(record.accession, 'GFF3 FASTA identifier');
+    if (bySeqid.has(record.accession)) throw new Error('GFF3 FASTA contains duplicate sequence identifier ' + record.accession + '.');
+    record.format = 'gff3'; record.original = original; record.warnings = []; record.featureRows = 0;
+    bySeqid.set(record.accession, record);
+  }
+  const rows: Gff3Row[] = [], regions = new Map<string, { start: number; end: number }>();
+  for (let i = 1; i < fastaIndex; i++) {
+    const line = lines[i];
+    if (!line.trim() || line === '###' || line.startsWith('#') && !line.startsWith('##')) continue;
+    if (line.startsWith('##')) {
+      if (line.startsWith('##gff-version')) throw new Error('GFF3 version may be declared only once, at the beginning.');
+      if (line.startsWith('##sequence-region')) {
+        const match = /^##sequence-region\s+(\S+)\s+([1-9]\d*)\s+([1-9]\d*)\s*$/.exec(line);
+        if (!match) throw new Error('GFF3 line ' + (i + 1) + ': malformed sequence-region directive.');
+        const seqid = gff3Decode(match[1], 'GFF3 line ' + (i + 1)), start = Number(match[2]), end = Number(match[3]);
+        const record = bySeqid.get(seqid);
+        if (!record || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start > end || end > record.sequence.length || regions.has(seqid)) {
+          throw new Error('GFF3 sequence-region must uniquely bind to coordinates within an embedded FASTA sequence.');
+        }
+        regions.set(seqid, { start, end });
+      }
+      // Other directives are preserved in the exact source; none trigger I/O.
+      continue;
+    }
+    const fields = line.split('\t');
+    if (fields.length !== 9) throw new Error('GFF3 line ' + (i + 1) + ': exactly nine tab-separated columns are required.');
+    const [rawSeqid, rawSource, type, from, to, score, strand, phase, attrs] = fields;
+    if (!rawSeqid || rawSeqid === '.' || /\s/.test(rawSeqid) || !rawSource || !/^[A-Za-z][A-Za-z0-9_.:-]*$/.test(type)
+      || !/^[1-9]\d*$/.test(from) || !/^[1-9]\d*$/.test(to) || !Number.isSafeInteger(Number(from)) || !Number.isSafeInteger(Number(to))
+      || Number(from) > Number(to) || score !== '.' && (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(score) || !Number.isFinite(Number(score)))
+      || !['+', '-', '.', '?'].includes(strand) || !['.', '0', '1', '2'].includes(phase)) {
+      throw new Error('GFF3 line ' + (i + 1) + ': invalid sequence identifier, type, coordinates, score, strand or phase.');
+    }
+    const cds = type === 'CDS' || type === 'SO:0000316';
+    if (cds && phase === '.' || !cds && phase !== '.') throw new Error('GFF3 line ' + (i + 1) + ': CDS requires phase 0, 1 or 2; other feature types require a dot.');
+    const seqid = gff3Decode(rawSeqid, 'GFF3 line ' + (i + 1)), record = bySeqid.get(seqid);
+    if (!record) throw new Error('GFF3 line ' + (i + 1) + ': seqid ' + seqid + ' has no embedded FASTA sequence.');
+    const row: Gff3Row = { line: i + 1, seqid, source: gff3Decode(rawSource, 'GFF3 line ' + (i + 1)), type,
+      start: Number(from), end: Number(to), score, strand: strand as Gff3Row['strand'],
+      phase: phase === '.' ? null : Number(phase) as 0 | 1 | 2, attributes: gff3Attributes(attrs, i + 1) };
+    for (const key of ['partial', 'pseudo', 'Is_circular']) gff3Boolean(row.attributes, key, 'GFF3 line ' + row.line);
+    rows.push(row); record.featureRows!++;
+    if (rows.length > GENOME_IMPORT_LIMITS.features) throw new Error('GFF3 exceeds the 50,000-feature row limit.');
+  }
+  const groups: Gff3Group[] = [], byId = new Map<string, Gff3Group>();
+  for (const row of rows) {
+    const ids = gff3Values(row.attributes, 'ID');
+    if (ids.length > 1) throw new Error('GFF3 line ' + row.line + ': ID must occur exactly once.');
+    const id = ids[0] ?? null, parents = [...new Set(gff3Values(row.attributes, 'Parent'))].sort();
+    let group = id === null ? undefined : byId.get(id);
+    if (group) {
+      const first = group.rows[0];
+      if (first.seqid !== row.seqid || first.type !== row.type || first.strand !== row.strand || JSON.stringify(group.parents) !== JSON.stringify(parents)) {
+        throw new Error('GFF3 repeated ID ' + id + ' must describe one feature with consistent seqid, type, strand and Parent references.');
+      }
+      group.rows.push(row);
+      if (group.rows.length > GENOME_IMPORT_LIMITS.segments) throw new Error('GFF3 feature exceeds 1,000 location segments.');
+    } else {
+      const feature: Feature = { type: row.type === 'SO:0000316' ? 'CDS' : row.type, location: 'GFF3 line ' + row.line, qualifiers: {} };
+      group = { feature, rows: [row], id, parents };
+      groups.push(group); if (id !== null) byId.set(id, group);
+      bySeqid.get(row.seqid)!.features.push(feature);
+    }
+  }
+  const children = new Map<Gff3Group, Gff3Group[]>(), indegree = new Map<Gff3Group, number>();
+  let edges = 0;
+  for (const group of groups) {
+    indegree.set(group, group.parents.length);
+    for (const id of group.parents) {
+      const parent = byId.get(id);
+      if (!parent) throw new Error('GFF3 Parent ' + id + ' is not defined by a feature ID.');
+      if (parent.rows[0].seqid !== group.rows[0].seqid) throw new Error('GFF3 Parent relationships across different sequence IDs are unsupported.');
+      const list = children.get(parent) ?? []; list.push(group); children.set(parent, list);
+      if (++edges > GENOME_IMPORT_LIMITS.features * 4) throw new Error('GFF3 exceeds the 200,000-parent-reference limit.');
+    }
+  }
+  const queue = groups.filter(group => !indegree.get(group));
+  for (let i = 0; i < queue.length; i++) {
+    for (const child of children.get(queue[i]) ?? []) {
+      const remaining = indegree.get(child)! - 1; indegree.set(child, remaining);
+      if (!remaining) queue.push(child);
+    }
+  }
+  if (queue.length !== groups.length) throw new Error('GFF3 Parent relationships contain a cycle.');
+  const circular = new Set<string>(), landmarkTables = new Map<string, string[]>(), topologyDeclarations = new Map<string, boolean>();
+  const anonymousParents = new Map<string, Gff3Group[]>();
+  for (const group of groups) {
+    const first = group.rows[0], record = bySeqid.get(first.seqid)!, q = gff3Qualifiers(group.rows);
+    group.feature.qualifiers = q;
+    group.feature.gff3 = { version: 1, id: group.id, parents: group.parents, rows: group.rows,
+      grouping: group.id === null ? 'single-row' : 'ID', inherited: [] };
+    const landmark = group.rows.length === 1 && !group.parents.length && GFF3_LANDMARKS.has(first.type)
+      && first.start === 1 && first.end === record.sequence.length;
+    if (landmark) {
+      group.feature.gff3.landmark = true;
+      const values = landmarkTables.get(first.seqid) ?? [];
+      values.push(...gff3Values(q, 'transl_table')); landmarkTables.set(first.seqid, values);
+    }
+    const declaration = gff3Boolean(q, 'Is_circular', 'GFF3 feature at line ' + first.line);
+    if (declaration !== undefined) {
+      if (!landmark) throw new Error('GFF3 Is_circular declarations require a single complete, parentless sequence landmark.');
+      if (topologyDeclarations.has(first.seqid) && topologyDeclarations.get(first.seqid) !== declaration
+        || record.topology !== 'unknown' && (record.topology === 'circular') !== declaration) throw new Error('GFF3 and FASTA topology declarations disagree.');
+      topologyDeclarations.set(first.seqid, declaration);
+      record.topology = declaration ? 'circular' : 'linear';
+      if (declaration) circular.add(first.seqid);
+    }
+    if (group.feature.type === 'CDS' && group.id === null) {
+      for (const parent of group.parents) {
+        const list = anonymousParents.get(parent) ?? []; list.push(group); anonymousParents.set(parent, list);
+      }
+    }
+  }
+  for (const list of anonymousParents.values()) {
+    if (list.length > 1) for (const group of list) group.unsupported = 'Multiple anonymous CDS rows share a Parent; a shared CDS ID is required to declare a multipart feature';
+  }
+  for (const [seqid, values] of landmarkTables) {
+    const tables = [...new Set(values)];
+    if (tables.length > 1) throw new Error('GFF3 complete sequence landmarks declare conflicting translation tables.');
+    landmarkTables.set(seqid, tables);
+  }
+  for (const group of queue) {
+    const first = group.rows[0], record = bySeqid.get(first.seqid)!, q = group.feature.qualifiers, meta = group.feature.gff3!;
+    const parents = group.parents.map(id => byId.get(id)!);
+    for (const key of GFF3_GUARDS) {
+      if (parents.some(parent => Object.hasOwn(parent.feature.qualifiers, key))) {
+        // The native parent rows hold the exact evidence. A bounded marker avoids
+        // multiplying a long exception string across every descendant feature.
+        if (!Object.hasOwn(q, key)) q[key] = 'Inherited GFF3 parent annotation';
+        meta.inherited.push(key);
+      }
+    }
+    const specialParents = parents.filter(parent => ['SO:1000069', 'SO:1001263', 'mRNA_with_minus_1_frameshift', 'mRNA_with_plus_1_frameshift'].includes(parent.rows[0].type));
+    if (specialParents.length) { q.exception = 'Explicit GFF3 frameshift transcript type'; meta.inherited.push('parent-frameshift-type'); }
+    if (!Object.hasOwn(q, 'transl_table')) {
+      const parentTables = parents.flatMap(parent => gff3Values(parent.feature.qualifiers, 'transl_table'));
+      const tables = [...new Set(parentTables.length ? parentTables : landmarkTables.get(first.seqid) ?? [])];
+      if (tables.length > 1) throw new Error('GFF3 feature inherits conflicting translation tables.');
+      if (tables.length) { q.transl_table = tables[0]; meta.inherited.push('transl_table'); }
+    }
+    const wraps = group.rows.filter(row => row.end > record.sequence.length).map(row => ({ start: row.start, end: row.end }));
+    if (!wraps.length) wraps.push(...parents.flatMap(parent => parent.wrap ? [parent.wrap] : []));
+    if (wraps.length) {
+      const start = Math.min(...wraps.map(value => value.start)), end = Math.max(...wraps.map(value => value.end));
+      if (end - start + 1 > record.sequence.length) group.unsupported = 'Wrapping transcript cannot exceed one complete sequence span';
+      group.wrap = { start, end };
+    }
+    if (meta.landmark) continue; // A sequence landmark is provenance, not a painted gene.
+    try {
+      const region = regions.get(first.seqid);
+      if (region && group.rows.some(row => row.start < region.start || row.start > region.end
+        || row.end > region.end && !(circular.has(first.seqid) && region.start === 1 && region.end === record.sequence.length))) {
+        throw new Error('Feature lies outside its declared sequence-region');
+      }
+      gff3MapFeature(group, record.sequence.length, circular.has(first.seqid));
+      if (group.feature.segments!.some(segment => segment.partial5Prime || segment.partial3Prime) || Object.hasOwn(q, 'partial')) {
+        record.warnings.push(group.feature.type + ' ' + (group.id ?? 'line ' + first.line) + ': partial annotation retains only stated spans; a complete protein is not inferred.');
+      }
+    } catch (error) {
+      record.warnings.push(group.feature.type + ' ' + (group.id ?? 'line ' + first.line) + ': ' + (error instanceof Error ? error.message : 'unsupported feature') + '; excluded from the gene map, retained in source.');
+    }
+  }
+  for (const record of records) {
+    if (!record.featureRows) record.warnings.push('No GFF3 annotations were supplied for this embedded FASTA sequence.');
+    if (record.features.some(feature => feature.type === 'CDS' && feature.segments && !Object.hasOwn(feature.qualifiers, 'transl_table'))) {
+      record.warnings.push('No explicit translation table is supplied for some CDS features; existing translation tools use the standard code (table 1). Declare transl_table for an alternative code.');
+    }
+  }
+  return records;
 }
 
 /** Shared INSDC feature reader for private imports and catalog acquisition.
@@ -538,6 +900,7 @@ function parseInputRecords(input: GenomeInput): { records: ParsedRecord[]; view?
   const records = inputs.flatMap(source => {
     const normalized = source.text.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').trim();
     if (normalized.startsWith('{')) return [parseCatalogRecord(source)];
+    if (normalized.startsWith('##gff-version')) return parseGff3Records(normalized, source);
     if (normalized.startsWith('>')) return parseFastaRecords({ name: source.name, text: normalized }).map(record => ({ ...record, original: source }));
     if (normalized.startsWith('LOCUS')) {
       const raws = normalized.split(/\n\/\/\s*(?:\n|$)/);
@@ -545,10 +908,10 @@ function parseInputRecords(input: GenomeInput): { records: ParsedRecord[]; view?
       if (raws.length - 1 > GENOME_IMPORT_LIMITS.records) throw new Error('Import requires 1–100 records');
       return raws.slice(0, -1).map(raw => ({ ...parseGenbankRecord(`${raw.trim()}\n//`, source.name), original: source }));
     }
-    throw new Error('Expected FASTA, GenBank, a catalog snapshot or a version 1 local genome bundle');
+    throw new Error('Expected FASTA, GenBank, GFF3 with embedded ##FASTA, a catalog snapshot or a version 1 local genome bundle');
   });
   if (!records.length || records.length > GENOME_IMPORT_LIMITS.records) throw new Error('Import requires 1–100 records');
-  if (records.reduce((sum, record) => sum + (record.catalog?.genome.genes.length ?? record.features.length), 0) > GENOME_IMPORT_LIMITS.features) throw new Error('Import exceeds the 50,000-feature total limit');
+  if (records.reduce((sum, record) => sum + (record.catalog?.genome.genes.length ?? record.featureRows ?? record.features.length), 0) > GENOME_IMPORT_LIMITS.features) throw new Error('Import exceeds the 50,000-feature total limit');
   if (records.reduce((sum, record) => sum + record.sequence.length, 0) > GENOME_IMPORT_LIMITS.bases) throw new Error('Input exceeds the 5,000,000-base total limit');
   return { records, ...(view ? { view } : {}) };
 }
@@ -572,7 +935,7 @@ export async function importLocalGenomes(input: GenomeInput, onProgress?: (compl
     const existing = genomes.find(genome => genome.phage.id === id);
     if (existing && existing.phage.localGenome?.contentId !== contentId) throw new Error('Local identifier collision; records were not imported');
     if (existing) continue;
-    const genes: GeneInfo[] = record.catalog ? catalogMappedGenes(record) : record.features.filter(feature => feature.segments && feature.type !== 'source').map((feature, index) => {
+    const genes: GeneInfo[] = record.catalog ? catalogMappedGenes(record) : record.features.filter(feature => feature.segments && feature.type !== 'source' && !feature.gff3?.landmark).map((feature, index) => {
       const segments = feature.segments!;
       const strands = new Set(segments.map(segment => segment.strand));
       const label = (key: string): string | null => {
@@ -580,11 +943,13 @@ export async function importLocalGenomes(input: GenomeInput, onProgress?: (compl
         return Array.isArray(value) ? value[0] : value ?? null;
       };
       return {
-        id: index + 1, name: label('gene'), locusTag: label('locus_tag'),
+        id: index + 1, name: label('gene') ?? (feature.gff3 ? label('Name') ?? label('ID') : null), locusTag: label('locus_tag'),
         type: feature.type, product: label('product'),
         startPos: Math.min(...segments.map(segment => segment.start)), endPos: Math.max(...segments.map(segment => segment.end)),
         strand: strands.size === 1 ? segments[0].strand : null,
-        qualifiers: { ...feature.qualifiers, _location: feature.location, ...(segments.length > 1 || segments.some(segment => segment.partial5Prime || segment.partial3Prime) ? { _segments: segments } : {}) },
+        qualifiers: { ...feature.qualifiers, _location: feature.location,
+          ...(feature.gff3 || segments.length > 1 || segments.some(segment => segment.partial5Prime || segment.partial3Prime) ? { _segments: segments } : {}),
+          ...(feature.gff3 ? { _gff3: feature.gff3 } : {}) },
       };
     });
     let known = 0;

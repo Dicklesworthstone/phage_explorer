@@ -224,6 +224,80 @@ describe('recorded pangenome-backed phylogenies', () => {
 });
 
 describe('recorded real pangenome and CDS commands', () => {
+  it('records an exact GFF3 source through browser workers and preserves joined coding evidence in native archive replay', async () => {
+    // A phase-2 second row continues AAA across the gap between two CDS
+    // segments. The query changes it to AAG: both translate to MK*.
+    const original = { name: 'joined-reference.gff3', text: '\ufeff' + [
+      '##gff-version 3',
+      'SAME\tsynthetic\tCDS\t1\t4\t.\t+\t0\tID=known;Name=known;transl_table=11',
+      'SAME\tsynthetic\tCDS\t9\t13\t.\t+\t2\tID=known;Name=known;transl_table=11',
+      '##FASTA', '>SAME', 'ATGAGGGGAATAA', '',
+    ].join('\r\n') };
+    const reference = (await importLocalGenomes(original)).genomes[0];
+    const query = (await importLocalGenomes({ name: 'query.fa', text: '>SAME\nATGAGGGGAGTAA\n' })).genomes[0];
+    const contentIds = [reference, query].map(genome => genome.phage.localGenome!.contentId);
+    assert.equal(reference.phage.localGenome!.format, 'gff3');
+    assert.equal(reference.phage.accession, query.phage.accession);
+    assert.notEqual(contentIds[0], contentIds[1]);
+    const geneId = reference.phage.genes.find(gene => gene.type === 'CDS')!.id;
+    const parameters = researchPangenomeParameters(contentIds,
+      { referenceId: `local-${contentIds[0]}`, alignment: 'affine', terminalGaps: 'alleles' },
+      { contentId: contentIds[0], geneIds: [geneId] });
+    const { createBrowserResearchWorkflow } = await import('../components/overlays/ResearchWorkflowPanel');
+    const { useLocalGenomes } = await import('../db/local-genomes');
+    const before = useLocalGenomes.getState();
+    useLocalGenomes.setState({ genomes: [reference, query], requestedId: null });
+    const binding = createBrowserResearchWorkflow(async () => { throw new Error('An annotation analysis must not navigate'); });
+    binding.activate();
+    try {
+      const browser = binding.workflow;
+      browser.start('Private GFF3 coding comparison');
+      await browser.commands.dispatch(ActionIds.OverlayPangenomeGraph, analysisJson(parameters));
+      const record = browser.getSnapshot().lastAnalysis!;
+      assert.equal(record.method.version, '8');
+      assert.deepEqual(record.inputs.find(input => input.id === 'annotation')?.data, analysisJson(original));
+      const fresh = await replayAlignmentPangenome(serializeAnalysisRecord(record));
+      assert.equal(fresh.cds!.record.method.version, '3');
+      assert.deepEqual(fresh.cds!.genes.map(gene => [gene.cds, gene.protein]), [['ATGAAATAA', 'MK*']]);
+      assert.deepEqual(fresh.cds!.consequences.map(row => [row.queryCds, row.queryProtein, row.effects]),
+        [['ATGAAGTAA', 'MK*', ['synonymous']]]);
+      assert.deepEqual(fresh.graph.variants.map(variant => [variant.referenceStart, variant.reference, variant.alternate]), [[9, 'A', 'G']]);
+      await assert.rejects(browser.commands.dispatch(ActionIds.OverlayPangenomeGraph, analysisJson({ ...parameters,
+        annotation: { contentId: contentIds[1], geneIds: null } })), /annotation/);
+      assert.strictEqual(browser.getSnapshot().lastAnalysis, record, 'a FASTA source cannot supply the selected annotation');
+      browser.commands.stop();
+      const content = browser.commands.export(), tape = parseCommandTape(content);
+      assert.equal(tape.commands.length, 1);
+      assert.deepEqual(tape.commands[0].parameters, analysisJson(parameters));
+      const archive = await browser.replayWithResults(2);
+      const native = await runTerminalResearchWorker({ type: 'replay', content, repetitions: 2,
+        exportAnalysis: false, captureResults: true }, new AbortController().signal);
+      assert.equal(native.type, 'replayed');
+      if (native.type !== 'replayed') throw new Error('Expected native GFF3 workflow replay');
+      assert.equal(native.report.completed, 2);
+      assert.equal(native.allResultsJson, archive);
+      const results = await parseWorkflowResults(archive);
+      assert.deepEqual(workflowAnalysisAt(results, 1), record);
+      assert.deepEqual(workflowAnalysisAt(results, 2), record);
+
+      // Line endings and filenames may change in a user's current import;
+      // replay still uses the exact original source embedded in the tape.
+      const equivalent = (await importLocalGenomes({ name: 'renamed.gff', text: original.text.replaceAll('\r\n', '\n') })).genomes[0];
+      assert.deepEqual(equivalent.phage, reference.phage);
+      useLocalGenomes.setState({ genomes: [equivalent, query], requestedId: null });
+      await browser.loadResultsAndReview(archive, new AbortController().signal);
+      assert.equal(await browser.verifyCompleteResults(archive), archive);
+      assert.deepEqual(browser.getSnapshot().lastAnalysis, record);
+      assert.deepEqual(equivalent.original, { name: 'renamed.gff', text: original.text.replaceAll('\r\n', '\n') });
+
+      // Cached annotation IDs cannot hide an edited source after inspection.
+      const accepted = browser.getSnapshot().lastAnalysis;
+      equivalent.original.text = equivalent.original.text.replaceAll('Name=known', 'Name=changed');
+      await assert.rejects(browser.commands.replay(), /changed original source/);
+      assert.strictEqual(browser.getSnapshot().lastAnalysis, accepted);
+    } finally { binding.dispose(); useLocalGenomes.setState(before); }
+  }, 30000);
+
   it('records affine defaults, exact content IDs and a real synonymous CDS result; exports a independently replayable experiment', async () => {
     const f = await fixture(); await run(f); f.workflow.commands.stop();
     const tape = parseCommandTape(f.workflow.commands.export());

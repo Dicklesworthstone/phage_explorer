@@ -262,7 +262,7 @@ export function isTerminalGenomeSummary(value: unknown): value is TerminalGenome
     && Number.isSafeInteger(row.resolvedBases) && Number(row.resolvedBases) >= 0 && Number(row.resolvedBases) <= Number(row.bases)
     && Number.isSafeInteger(row.mappedFeatures) && Number(row.mappedFeatures) >= 0 && Number(row.mappedFeatures) <= GENOME_IMPORT_LIMITS.features
     && Number.isSafeInteger(row.warningCount) && Number(row.warningCount) >= 0
-    && ['fasta', 'genbank', 'catalog-snapshot'].includes(String(row.format)) && ['linear', 'circular', 'unknown'].includes(String(row.topology));
+    && ['fasta', 'genbank', 'gff3', 'catalog-snapshot'].includes(String(row.format)) && ['linear', 'circular', 'unknown'].includes(String(row.topology));
 }
 function genomeSummary(genome: LocalGenome): TerminalGenomeSummary {
   const local = genome.phage.localGenome!;

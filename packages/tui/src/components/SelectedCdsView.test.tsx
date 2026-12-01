@@ -80,7 +80,7 @@ describe('native terminal CDS inspection and complete exports', () => {
     const test = terminal(<LocalGenomeApp session={session} initiallyOpen />);
     try {
       await waitFor(test.ready);
-      test.input('i'); await waitFor(() => test.last().includes('FASTA, GenBank or portable bundle path'), test.output);
+      test.input('i'); await waitFor(() => test.last().includes('FASTA, GenBank, GFF3 or portable bundle path'), test.output);
       test.input(inputPath); await pause(); test.input('\r');
       await waitFor(() => !!session.getSnapshot().review && !session.getSnapshot().busy, test.output);
       test.input('\r'); await waitFor(() => !!usePhageStore.getState().currentPhage && !usePhageStore.getState().isLoadingPhage

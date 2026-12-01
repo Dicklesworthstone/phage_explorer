@@ -459,14 +459,15 @@ export async function createAlignmentPangenomeRecord(input: PangenomeInput, grap
 }
 export async function replayAlignmentPangenome(content: string): Promise<{ input: PangenomeInput; graph: AlignmentPangenome; record: AnalysisRecord; cds?: CdsConsequenceExperiment }> {
   const saved = await parseAnalysisRecord(content, { methodId: METHOD.id });
-  if (saved.method.version === ANNOTATED_METHOD.version || saved.method.version === RECODED_ANNOTATED_METHOD.version) {
-    const annotatedMethod = saved.method.version === ANNOTATED_METHOD.version ? ANNOTATED_METHOD : RECODED_ANNOTATED_METHOD;
+  const annotatedMethod = [ANNOTATED_METHOD, RECODED_ANNOTATED_METHOD, GFF3_ANNOTATED_METHOD]
+    .find(method => method.version === saved.method.version);
+  if (annotatedMethod) {
     if (saved.method.implementation !== annotatedMethod.implementation || saved.seed !== null || saved.inputs.length !== 2
       || !isObject(saved.parameters.graph) || Object.keys(saved.parameters).some(key => !['graph', 'annotationRecord', 'geneIds'].includes(key))) {
       throw new Error('Annotated pangenome method or parameter contract differs.');
     }
     const data = saved.inputs.find(i => i.id === 'sequences')?.data;
-    const annotation = saved.inputs.find(i => i.id === 'genbank')?.data;
+    const annotation = saved.inputs.find(i => i.id === (annotatedMethod === GFF3_ANNOTATED_METHOD ? 'annotation' : 'genbank'))?.data;
     const fresh = await createAnnotatedAlignmentPangenome(validatePangenomeInput(data), saved.parameters.graph as Partial<AlignmentGraphOptions>,
       annotation as unknown as GenomeInput, { annotationRecord: saved.parameters.annotationRecord as string | null,
         geneIds: saved.parameters.geneIds as number[] | null });
@@ -488,6 +489,8 @@ const ANNOTATED_METHOD = { id: 'alignment-pangenome', version: '5',
   implementation: 'reproducible sequence graph and reference-GenBank whole-haplotype CDS consequences' };
 const RECODED_ANNOTATED_METHOD = { id: 'alignment-pangenome', version: '7',
   implementation: 'reproducible sequence graph and reference-GenBank whole-haplotype CDS consequences with explicit NCBI tables 1/4/11/15/25' };
+const GFF3_ANNOTATED_METHOD = { id: 'alignment-pangenome', version: '8',
+  implementation: 'reproducible sequence graph and reference-GFF3 whole-haplotype CDS consequences with strand-aware phase and explicit NCBI tables 1/4/11/15/25' };
 export type PangenomeCdsSelection = Pick<CdsConsequenceOptions, 'annotationRecord' | 'geneIds'>;
 /** Compose the complete producer pipeline; never annotate a caller-supplied stale graph.
  * Unannotated v2/v3/v4 methods retain their existing identities and replay behavior.
@@ -501,14 +504,15 @@ export async function createAnnotatedAlignmentPangenome(value: PangenomeInput, s
   const cds = await createCdsConsequenceExperiment({ name: input.name, source: input.source, sequences: graph.alignment }, annotation,
     { ...selection, referenceId: graph.options.referenceId, terminalGaps: graph.options.terminalGaps });
   const base = await createAlignmentPangenomeRecord(input, graph);
+  const gff3 = cds.record.inputs.some(i => i.id === 'annotation');
   const codingFields = Object.fromEntries(Object.entries(cds.record.fields).map(([key, field]) => [
     `coding${key[0].toUpperCase()}${key.slice(1)}`, { ...field, limitations: field.limitations.map(limit =>
       limit.startsWith('Replay recomputes CDS projection')
-        ? 'This integrated experiment replays normalization/alignment, graph construction and CDS consequences from original sequence input and GenBank.' : limit) },
+        ? `This integrated experiment replays normalization/alignment, graph construction and CDS consequences from original sequence input and ${gff3 ? 'embedded-FASTA GFF3' : 'GenBank'}.` : limit) },
   ]));
-  const record = await createAnalysisRecord({ method: cds.record.method.version === CDS_CONSEQUENCE_METHOD.version
+  const record = await createAnalysisRecord({ method: gff3 ? GFF3_ANNOTATED_METHOD : cds.record.method.version === CDS_CONSEQUENCE_METHOD.version
     ? ANNOTATED_METHOD : RECODED_ANNOTATED_METHOD, seed: null,
-    inputs: [...base.inputs, cds.record.inputs.find(i => i.id === 'genbank')!],
+    inputs: [...base.inputs, cds.record.inputs.find(i => i.id === (gff3 ? 'annotation' : 'genbank'))!],
     parameters: { graph: analysisJson(graph.options), annotationRecord: cds.reference.contentId,
       geneIds: cds.record.parameters.geneIds },
     references: [...base.references, ...cds.record.references,

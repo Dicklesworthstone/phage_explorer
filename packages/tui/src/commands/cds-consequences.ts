@@ -1,4 +1,4 @@
-/** Database-free exact GenBank-backed coding consequences for supplied aligned DNA haplotypes. */
+/** Database-free annotated coding consequences for supplied aligned DNA haplotypes. */
 import { parseArgs, stripVTControlCharacters } from 'node:util';
 import { basename, resolve } from 'node:path';
 import { lstat, writeFile } from 'node:fs/promises';
@@ -23,7 +23,7 @@ export const CDS_CONSEQUENCES_HELP = `Aligned haplotype → annotated CDS conseq
   phage-explorer cds-consequences inspect ALIGNMENT_JSON
 
   phage-explorer cds-consequences analyze ALIGNMENT_JSON
-    --genbank REFERENCE_GB --reference ID --terminal-gaps missing|alleles
+    --annotation REFERENCE_GB_OR_GFF3 --reference ID --terminal-gaps missing|alleles
     [--annotation-record ACCESSION_OR_CONTENT_ID] [--genes 1,2,3]
     [--format json|table|cds-fasta|protein-fasta] [--output NEW_FILE]
 
@@ -35,21 +35,22 @@ whitespace-delimited header token is the sequence ID; the rest is a description.
 Alignment equality or sequence names do NOT prove homology; all consequences
 remain conditional on the supplied alignment.
 
-analyze requires one exact GenBank record whose bases match the ungapped aligned
-reference. Accession equality is insufficient. --annotation-record disambiguates
+analyze requires one exact GenBank or embedded-FASTA GFF3 record whose bases match
+the ungapped aligned reference. --genbank remains an alias for --annotation.
+Accession equality is insufficient. --annotation-record disambiguates
 multi-record files by accession or imported content ID. --terminal-gaps is explicit:
 missing treats uncovered terminal query gaps as missing evidence; alleles treats
 them as deletion alleles. --genes blank is not accepted here; omit it for all CDS.
 
 The method evaluates the complete query haplotype in each reference CDS, including
-joined/complement locations, codon_start and explicit NCBI genetic codes 1, 4, 11,
-15 and 25. Table-specific start/stop meanings come from each GenBank CDS. It reports
+joined/complement locations, codon_start, strand-aware GFF3 phase and explicit NCBI
+genetic codes 1, 4, 11, 15 and 25. Start/stop meanings come from each CDS. It reports
 frameshift/frame-restoration, in-frame indels, synonymous/amino-acid changes and
 stop/start consequences while preserving unsupported annotations as unavailable.
 
 These are alignment-conditional sequence consequences, NOT isolated-variant
 attribution, gene-function, phenotype, pathogenicity, fitness or host-range predictions.
-Replay reparses the original embedded GenBank bytes and recomputes the full result.
+Replay reparses the original embedded annotation bytes and recomputes the full result.
 `;
 
 export type CdsConsequencesOperation = 'prepare' | 'inspect' | 'analyze' | 'replay';
@@ -113,13 +114,13 @@ export async function executeCdsConsequencesJob(job: CdsConsequencesJob,
   let experiment, verified = false;
   if (job.operation === 'replay') {
     if (job.annotation !== undefined || job.options !== undefined) throw new Error('Replay cannot override saved annotation or CDS settings.');
-    progress('Reparsing embedded GenBank and recomputing whole-haplotype CDS consequences');
+    progress('Reparsing embedded annotation and recomputing whole-haplotype CDS consequences');
     experiment = await replayCdsConsequenceExperiment(job.input.text.replace(/^\uFEFF/, ''));
     verified = true;
   } else {
-    if (!job.annotation || !job.options) throw new Error('CDS analysis requires exact GenBank annotation and explicit settings.');
-    if (new TextEncoder().encode(job.annotation.text).length > GENOME_IMPORT_LIMITS.bytes) throw new Error('GenBank annotation exceeds 10 MiB.');
-    progress('Validating aligned DNA and exact sequence-matched GenBank annotation');
+    if (!job.annotation || !job.options) throw new Error('CDS analysis requires exact annotation and explicit settings.');
+    if (new TextEncoder().encode(job.annotation.text).length > GENOME_IMPORT_LIMITS.bytes) throw new Error('Annotation source exceeds 10 MiB.');
+    progress('Validating aligned DNA and exact sequence-matched annotation');
     const alignment = validateCdsAlignment(JSON.parse(job.input.text.replace(/^\uFEFF/, '')));
     progress('Projecting complete query haplotypes through mapped reference CDS annotations');
     experiment = await createCdsConsequenceExperiment(alignment, job.annotation, job.options);
@@ -191,7 +192,7 @@ function parseAlignedFasta(content: string, name: string, source: CdsAlignment['
 export function parseCdsConsequencesCommand(args: string[]): CdsConsequencesCommand | null {
   const { values, positionals } = parseArgs({ args, strict: true, allowPositionals: true, options: {
     output: { type: 'string' }, name: { type: 'string' }, demo: { type: 'boolean', default: false },
-    genbank: { type: 'string' }, reference: { type: 'string' }, 'terminal-gaps': { type: 'string' },
+    annotation: { type: 'string' }, genbank: { type: 'string' }, reference: { type: 'string' }, 'terminal-gaps': { type: 'string' },
     'annotation-record': { type: 'string' }, genes: { type: 'string' }, format: { type: 'string' },
     help: { type: 'boolean', short: 'h' },
   } });
@@ -200,7 +201,9 @@ export function parseCdsConsequencesCommand(args: string[]): CdsConsequencesComm
   if (positionals.length !== 2 || !['prepare', 'inspect', 'analyze', 'replay'].includes(operation)) {
     throw new Error('Expected cds-consequences prepare|inspect|analyze|replay INPUT.');
   }
-  if (!input.trim() || [values.output, values.name, values.genbank, values.reference, values['terminal-gaps'],
+  if (values.annotation !== undefined && values.genbank !== undefined) throw new Error('Choose one annotation input: --annotation or --genbank.');
+  const annotation = values.annotation ?? values.genbank;
+  if (!input.trim() || [values.output, values.name, annotation, values.reference, values['terminal-gaps'],
     values['annotation-record'], values.genes, values.format].some(value => value !== undefined && !value.trim())) {
     throw new Error('CDS consequence paths, IDs and options must not be empty.');
   }
@@ -209,7 +212,7 @@ export function parseCdsConsequencesCommand(args: string[]): CdsConsequencesComm
     throw new Error('--format must be json, table, cds-fasta or protein-fasta.');
   }
   const importFlags = values.name !== undefined || values.demo;
-  const analysisFlags = values.genbank !== undefined || values.reference !== undefined || values['terminal-gaps'] !== undefined
+  const analysisFlags = annotation !== undefined || values.reference !== undefined || values['terminal-gaps'] !== undefined
     || values['annotation-record'] !== undefined || values.genes !== undefined;
   if (operation === 'prepare') {
     if (values.name === undefined) throw new Error('prepare requires --name.');
@@ -223,19 +226,19 @@ export function parseCdsConsequencesCommand(args: string[]): CdsConsequencesComm
     return { operation: 'inspect', input, output: values.output === '-' ? undefined : values.output, demo: false, format: 'json' };
   }
   if (operation === 'replay') {
-    if (analysisFlags) throw new Error('Replay cannot override saved GenBank annotation or CDS settings.');
+    if (analysisFlags) throw new Error('Replay cannot override saved annotation or CDS settings.');
     return { operation: 'replay', input, output: values.output === '-' ? undefined : values.output, demo: false,
       format: format as CdsConsequencesFormat };
   }
-  if (values.genbank === undefined || values.reference === undefined || values['terminal-gaps'] === undefined) {
-    throw new Error('analyze requires --genbank, --reference and --terminal-gaps.');
+  if (annotation === undefined || values.reference === undefined || values['terminal-gaps'] === undefined) {
+    throw new Error('analyze requires --annotation (or --genbank), --reference and --terminal-gaps.');
   }
   if (values['terminal-gaps'] !== 'missing' && values['terminal-gaps'] !== 'alleles') {
     throw new Error('--terminal-gaps must be missing or alleles.');
   }
-  if ([input, values.genbank].filter(value => value === '-').length > 1) throw new Error('Only one CDS consequence input may read from stdin (-).');
+  if ([input, annotation].filter(value => value === '-').length > 1) throw new Error('Only one CDS consequence input may read from stdin (-).');
   return { operation: 'analyze', input, output: values.output === '-' ? undefined : values.output, demo: false,
-    genbank: values.genbank, referenceId: values.reference, terminalGaps: values['terminal-gaps'],
+    genbank: annotation, referenceId: values.reference, terminalGaps: values['terminal-gaps'],
     annotationRecord: values['annotation-record'], geneIds: values.genes === undefined ? null : parseCdsGeneIds(values.genes),
     format: format as CdsConsequencesFormat };
 }

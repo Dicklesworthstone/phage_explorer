@@ -158,7 +158,7 @@ async function validateReply(value: RegionComparisonWorkResult, request: RegionC
       || !object(source) || typeof source.name !== 'string' || typeof source.accession !== 'string'
       || !digest(source.contentId) || !digest(source.sequenceSha256)
       || !integer(source.genomeLength, GENOME_IMPORT_LIMITS.bases, 1)
-      || !['fasta', 'genbank', 'catalog-snapshot'].includes(source.format)
+      || !['fasta', 'genbank', 'gff3', 'catalog-snapshot'].includes(source.format)
       || !['linear', 'circular', 'unknown'].includes(source.topology)
       || side.record !== source.contentId || !object(region) || !object(selected)
       || !integer(region.start, source.genomeLength) || !integer(region.end, source.genomeLength, region.start + 1)

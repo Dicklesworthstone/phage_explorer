@@ -957,7 +957,7 @@ describe('Ink research workflow workspace', () => {
       await press('\r', 'Select 2–24 distinct captured genomes');
       await down(); await press(' ', '2 selected genomes');
       const annotationStart = test.output().length;
-      await press('\r', 'Choose exact-reference GenBank annotations');
+      await press('\r', 'Choose exact-reference GenBank or GFF3 annotations');
       assert(!test.output().slice(annotationStart).includes('unrelated'), 'different annotation bases are never offered as a reference');
       await down(); await press('\r', 'Choose reference CDS');
       await down(); await press(' ', '[x] first');
@@ -981,7 +981,7 @@ describe('Ink research workflow workspace', () => {
 
       // Reopening the form preserves every selected source, CDS and penalty.
       await press('e', 'Choose a workflow action'); await press('\r', 'Choose the captured reference genome');
-      await press('\r', 'Choose comparison genomes'); await press('\r', 'Choose exact-reference GenBank annotations');
+      await press('\r', 'Choose comparison genomes'); await press('\r', 'Choose exact-reference GenBank or GFF3 annotations');
       await press('\r', 'Choose reference CDS'); await press('\r', 'Choose the alignment method');
       await press('\r', 'Terminal gaps (missing or alleles)'); await press('\r', 'Input normalization');
       await press('\r', 'Mismatch penalty'); await press('\r', 'Gap-opening penalty');
@@ -1033,7 +1033,7 @@ describe('Ink research workflow workspace', () => {
       await down(); await press(' ', '2 selected genomes');
       await press('\r', 'Select 3–24 distinct captured genomes');
       await down(); await press(' ', '3 selected genomes');
-      await press('\r', 'Choose exact-reference GenBank annotations');
+      await press('\r', 'Choose exact-reference GenBank or GFF3 annotations');
       await press('\r', 'Choose the alignment method');
       for (let index = 0; index < 3; index++) await down();
       await press('\r', 'Terminal gaps (missing or alleles)');
@@ -1059,7 +1059,7 @@ describe('Ink research workflow workspace', () => {
       assert(test.output().includes('3 genomes; reference'));
 
       await press('e', 'Choose a workflow action'); await press('\r', 'Choose the captured reference genome');
-      await press('\r', 'Choose comparison genomes'); await press('\r', 'Choose exact-reference GenBank annotations');
+      await press('\r', 'Choose comparison genomes'); await press('\r', 'Choose exact-reference GenBank or GFF3 annotations');
       await press('\r', 'Choose the alignment method'); await press('\r', 'Terminal gaps (missing or alleles)');
       await press('\r', 'Phylogeny name'); await press('\r', 'Why are these backbone columns homologous?');
       await press('\r', 'Distance model'); await press('\r', 'Site-bootstrap replicates');

@@ -78,7 +78,7 @@ export function LocalGenomeApp({ session, initiallyOpen = false, catalogPath }: 
   useEffect(() => {
     registerCommand({ id: IMPORT_COMMAND, label: 'Local genomes: import, restore or export',
       description: 'Import private files, capture a catalog genome for research, or save accepted inputs and view.',
-      keywords: ['file', 'fasta', 'genbank', 'bundle', 'private', 'import', 'export', 'catalog', 'capture', 'snapshot'], category: 'Research',
+      keywords: ['file', 'fasta', 'genbank', 'gff3', 'bundle', 'private', 'import', 'export', 'catalog', 'capture', 'snapshot'], category: 'Research',
       action: () => { session.discardReview(); setResearchOpen(false); setOpen(true); } });
     registerCommand({ id: WORKFLOW_COMMAND, label: 'Research workflows: create, record and replay',
       description: 'Build a private analysis workflow, record complete results, or verify a saved recording.',
@@ -179,7 +179,7 @@ export function TerminalGenomeView({ session, onReturn, onWorkflow }: {
       <Text>Working: {state.busy}. Press Esc to cancel.</Text>
       {state.busy === 'saving' && <Text color={colors.textDim}>An interrupted disk write can leave a partial new file. Existing files are never overwritten.</Text>}
     </> : mode !== 'menu' ? <>
-      <Text bold>{mode === 'import' ? 'FASTA, GenBank or portable bundle path:' : 'New portable bundle destination:'}</Text>
+      <Text bold>{mode === 'import' ? 'FASTA, GenBank, GFF3 or portable bundle path:' : 'New portable bundle destination:'}</Text>
       <TextInput value={path} onChange={setPath} onSubmit={submitPath} />
       <Text color={colors.textDim}>Enter submits · Esc returns · Paths are literal (~/ is supported; do not add shell quotes).</Text>
     </> : review ? <>

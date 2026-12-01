@@ -140,7 +140,7 @@ function PangenomeStepEditor({ draft, initial, rows, phylogeny = false, onSave, 
   const [settings, setSettings] = useState<Setting[]>([]), [values, setValues] = useState<Record<string, string>>({});
   const [settingIndex, setSettingIndex] = useState(0), [error, setError] = useState<string | null>(null);
   const reference = draft.sources[referenceIndex], alignment = graphAlignments[alignmentIndex].value;
-  const annotations = draft.sources.filter(source => source.format === 'genbank'
+  const annotations = draft.sources.filter(source => ['genbank', 'gff3'].includes(source.format)
     && source.sequenceSha256 === reference.sequenceSha256 && source.bases === reference.bases);
   const annotation = annotations.find(source => source.contentId === annotationId);
   const genes = annotation?.genes.filter(gene => gene.type === 'CDS') ?? [];
@@ -270,12 +270,12 @@ function PangenomeStepEditor({ draft, initial, rows, phylogeny = false, onSave, 
     </> : <>
       <Text bold>{stage === 'reference' ? 'Choose the captured reference genome'
         : stage === 'members' ? 'Choose comparison genomes (Space toggles)'
-          : stage === 'annotation' ? 'Choose exact-reference GenBank annotations'
+          : stage === 'annotation' ? 'Choose exact-reference GenBank or GFF3 annotations'
             : stage === 'cds' ? 'Choose reference CDS (Space selects a subset)' : 'Choose the alignment method'}</Text>
       {choices.slice(start, start + pageSize).map((text, offset) => <Text key={start + offset} wrap="truncate-end" color={start + offset === cursor ? colors.accent : colors.text}>
         {start + offset === cursor ? '›' : ' '} {start + offset + 1}. {text}
       </Text>)}
-      {stage === 'annotation' && <Text color={colors.textDim}>Only captured GenBank records with identical reference bases and origin are offered.</Text>}
+      {stage === 'annotation' && <Text color={colors.textDim}>Only captured GenBank or embedded-FASTA GFF3 records with identical reference bases and origin are offered.</Text>}
       {stage === 'cds' && <Text color={colors.textDim}>Space on a CDS starts/toggles a subset; Space on All restores the full CDS selection.</Text>}
       <Text color={colors.textDim}>Up/Down select · Left/Right page · Enter continues · Esc discards</Text>
     </>}

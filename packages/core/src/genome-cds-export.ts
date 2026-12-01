@@ -5,6 +5,7 @@
 import { importLocalGenomes, GENOME_IMPORT_LIMITS, type GenomeInput } from './genome-import';
 import { extractCdsReferenceDna, reconstructCdsReference } from './analysis/cds-consequences';
 import { analysisJson, createAnalysisRecord, parseAnalysisRecord, type AnalysisRecord } from './analysis-result';
+import type { PhageFull } from './types';
 
 export const GENOME_CDS_LIMITS = {
   inputBytes: GENOME_IMPORT_LIMITS.bytes, recordBytes: 10 * 1024 * 1024,
@@ -30,7 +31,7 @@ export interface GenomeCdsOptions { record?: string | null; geneIds?: number[] |
 export interface GenomeCdsResult {
   source: {
     name: string; accession: string; contentId: string; sequenceSha256: string;
-    genomeLength: number; format: 'fasta' | 'genbank' | 'catalog-snapshot';
+    genomeLength: number; format: NonNullable<PhageFull['localGenome']>['format'];
   };
   rows: Array<{
     id: string; geneId: number; name: string | null; locusTag: string | null; product: string | null;

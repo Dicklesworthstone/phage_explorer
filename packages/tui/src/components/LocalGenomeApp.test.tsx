@@ -141,7 +141,7 @@ describe('native Ink private-genome input and review', () => {
     const test = terminal(session, () => { returned++; });
     try {
       await waitFor(test.ready);
-      test.input('i'); await waitFor(() => test.output().includes('FASTA, GenBank or portable bundle path'));
+      test.input('i'); await waitFor(() => test.output().includes('FASTA, GenBank, GFF3 or portable bundle path'));
       test.input(inputPath); await new Promise(resolve => setTimeout(resolve, 30));
       test.input('\r');
       await waitFor(() => !!session.getSnapshot().review && !session.getSnapshot().busy);
@@ -169,7 +169,7 @@ describe('native Ink private-genome input and review', () => {
     const test = terminal(session, () => { returned++; });
     try {
       await waitFor(test.ready);
-      test.input('i'); await waitFor(() => test.output().includes('FASTA, GenBank or portable bundle path'));
+      test.input('i'); await waitFor(() => test.output().includes('FASTA, GenBank, GFF3 or portable bundle path'));
       test.input('pending.fa'); await new Promise(resolve => setTimeout(resolve, 30)); test.input('\r');
       await waitFor(() => session.getSnapshot().busy === 'reading');
       test.input('\u001b'); await waitFor(() => session.getSnapshot().busy === null);

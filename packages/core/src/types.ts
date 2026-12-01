@@ -52,7 +52,7 @@ export interface PhageSummary {
   localGenome?: {
     contentId: string;
     sequenceSha256: string;
-    format: 'fasta' | 'genbank' | 'catalog-snapshot';
+    format: 'fasta' | 'genbank' | 'gff3' | 'catalog-snapshot';
     topology: GenomeTopology;
   };
   id: number;
@@ -78,7 +78,8 @@ export interface GeneInfo {
   product: string | null;
   type: string | null;
   domains?: string[];
-  /** Original GenBank qualifiers, including deposited translation and CDS exceptions. */
+  /** Source annotations and importer metadata, including deposited translation and CDS exceptions.
+   * Native GFF3 rows remain in _gff3; normalized CDS offsets/segments are explicit. */
   qualifiers?: Record<string, unknown> | null;
 }
 
