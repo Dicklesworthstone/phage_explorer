@@ -156,7 +156,7 @@ export class ProgressiveDatabaseLoader implements RepositoryLoader {
     let manifest: ProgressiveManifest | null = null;
     let etag: string | null = null;
     let fromCache = false;
-    let publishedManifestUnavailable = false;
+    let manifestBodyError: Error | undefined;
     let recovery: string | undefined;
     try {
       this.assertOpen();
@@ -174,9 +174,7 @@ export class ProgressiveDatabaseLoader implements RepositoryLoader {
         manifest = cached.manifest; etag = cached.etag; fromCache = true;
       } else if (!response?.ok) {
         if (forceDownload) throw new Error(`Dataset manifest download failed${response ? ` (HTTP ${response.status})` : ''}.`);
-        publishedManifestUnavailable = true;
-        if (cached) { manifest = cached.manifest; etag = cached.etag; fromCache = true; }
-        // No known v3 snapshot: let the existing v2 loader use its verified offline cache.
+        // Try the prepared dataset and the accepted startup pointer below.
       } else {
         let value: unknown;
         try {
@@ -186,12 +184,11 @@ export class ProgressiveDatabaseLoader implements RepositoryLoader {
           value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
         } catch (error) {
           this.assertOpen();
-          if (forceDownload || !cached) throw error;
-          publishedManifestUnavailable = true;
-          manifest = cached.manifest; etag = cached.etag; fromCache = true;
-          recovery = error instanceof Error ? error.message : 'Dataset manifest transfer failed.';
+          if (forceDownload) throw error;
+          manifestBodyError = error instanceof Error ? error : new Error('Dataset manifest transfer failed.');
+          recovery = manifestBodyError.message;
         }
-        if (!manifest) {
+        if (!manifestBodyError) {
           if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid dataset manifest.');
           if ('version' in value && value.version === 2) return await this.legacyLoad(forceDownload);
           // Invalid identities and unsupported layouts remain errors; they are
@@ -205,30 +202,38 @@ export class ProgressiveDatabaseLoader implements RepositoryLoader {
       clearTimeout(timer); this.lifetime.signal.removeEventListener('abort', cancel);
     }
     this.assertOpen();
-    if (publishedManifestUnavailable) {
-      const reserved = await this.reservedStartup(cached?.manifest.contentVersion);
-      if (reserved) {
-        try {
-          return await this.openGeneration(reserved.manifest, reserved.etag, true, cache, cached, false, undefined, true);
-        } catch (error) {
-          this.assertOpen();
-          if (!cached || !(error instanceof ProgressiveCatalogLoadError)) throw error;
-          recovery = error.message;
-        }
+    let catalogError: ProgressiveCatalogLoadError | undefined;
+    if (manifest) {
+      try {
+        return await this.openGeneration(manifest, etag, fromCache, cache, cached, forceDownload);
+      } catch (error) {
+        this.assertOpen();
+        if (forceDownload || !(error instanceof ProgressiveCatalogLoadError)) throw error;
+        catalogError = error;
+        recovery = error.message;
       }
     }
-    if (!manifest) return this.legacyLoad(forceDownload);
-    try {
-      return await this.openGeneration(manifest, etag, fromCache, cache, cached, forceDownload, recovery);
-    } catch (error) {
-      this.assertOpen();
-      // A partial deployment or corrupt transfer must not strand an already
-      // usable offline dataset. Reopen the entire previous generation: never
-      // combine its catalog with the candidate's genome or projection index.
-      if (forceDownload || !cached || manifest.contentVersion === cached.manifest.contentVersion ||
-          !(error instanceof ProgressiveCatalogLoadError)) throw error;
-      return this.openGeneration(cached.manifest, cached.etag, true, cache, cached, false, error.message);
+    // The published manifest can arrive just before connectivity is lost.
+    // Recover a whole generation, preferring the user's prepared selection.
+    const reserved = await this.reservedStartup(cached?.manifest.contentVersion);
+    if (reserved && reserved.manifest.contentVersion !== manifest?.contentVersion) {
+      try {
+        return await this.openGeneration(reserved.manifest, reserved.etag, true, cache, cached, false, recovery, true);
+      } catch (error) {
+        this.assertOpen();
+        if (!(error instanceof ProgressiveCatalogLoadError)) throw error;
+        catalogError = error;
+        recovery ??= error.message;
+      }
     }
+    if (cached && cached.manifest.contentVersion !== manifest?.contentVersion) {
+      return this.openGeneration(cached.manifest, cached.etag, true, cache, cached, false, recovery);
+    }
+    if (catalogError) throw catalogError;
+    if (manifestBodyError) throw manifestBodyError;
+    // Only an absent descriptor and no known progressive generation can
+    // delegate to the legacy loader's verified offline snapshot.
+    return this.legacyLoad(forceDownload);
   }
 
   private async openGeneration(manifest: ProgressiveManifest, etag: string | null, fromCache: boolean,

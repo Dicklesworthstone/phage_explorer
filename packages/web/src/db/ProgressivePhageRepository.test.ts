@@ -739,6 +739,46 @@ describe('user-selectable offline datasets through the application repository', 
     } finally { await reopened.close(); }
   });
 
+  test('an interrupted publication reopens the prepared generation before the latest browsed catalog', async () => {
+    for (const failure of ['missing catalog', 'truncated descriptor with evicted pointer', '304 with evicted catalog']) {
+      const h = await offlineFixture();
+      const savedVersion = h.f.manifest.contentVersion;
+      await h.offline.prepare(selection([2]));
+      await h.loader.close();
+
+      const latest = publishChangedGeneration(h.f, 2);
+      const online = h.create();
+      await online.load();
+      await online.close();
+      if (failure === 'missing catalog') {
+        publishChangedGeneration(h.f, 3);
+      } else if (failure === 'truncated descriptor with evicted pointer') {
+        await h.manifestCache.delete(BASE);
+        h.service.respond = async () => new Response('{"version":');
+      } else {
+        await h.f.cache.delete(dataArtifactUrl(BASE, h.f.manifest.catalog));
+        h.service.respond = async () => new Response(null, { status: 304 });
+      }
+      h.f.responses.clear();
+      const loader = h.create();
+      try {
+        const repo = await loader.load();
+        const access = repo.getOfflineDataset!()!;
+        assert.equal(access.describe().contentVersion, savedVersion);
+        assert.equal((await access.inspect(selection([2]))).ready, true);
+        const transfers = h.f.network.length;
+        assert.equal((await repo.getGenes(2))[0].id, 20);
+        assert.equal(h.f.network.length, transfers, 'the selected shard is served from saved bytes');
+        assert.equal(h.progress.at(-1)?.cacheStatus, 'saved-selection');
+        assert.equal(h.progress.at(-1)?.updateStatus, 'failed');
+        const startup = await h.manifestCache.match(BASE);
+        if (failure === 'truncated descriptor with evicted pointer') assert.equal(startup, undefined);
+        else assert.equal((await startup!.json()).contentVersion, latest);
+        assert.deepEqual(h.legacyOptions, []);
+      } finally { await loader.close(); }
+    }
+  });
+
   test('discarding the reserved manifest write cannot displace a prepared offline selection', async () => {
     const h = await offlineFixture();
     const original = h.f.manifest.contentVersion;
