@@ -78,6 +78,7 @@ async function getStructureWorkerCtor(): Promise<StructureWorkerCtor> {
 
 interface PooledWorker {
   worker: Worker;
+  onDispose?: () => void;
   busy: boolean;
   lastUsed: number;
 }
@@ -86,16 +87,20 @@ interface PooledWorker {
  * Pool of structure parsing workers.
  * Reuses workers instead of creating/destroying for each load.
  */
-class StructureWorkerPool {
+export class StructureWorkerPool {
   private static instance: StructureWorkerPool | null = null;
   private pool: PooledWorker[] = [];
   private maxWorkers: number;
   private idleTimeout: number;
   private cleanupInterval: ReturnType<typeof setInterval> | null = null;
-  private waiters: Array<{ resolve: (worker: PooledWorker) => void; reject: (error: Error) => void }> = [];
+  private disposed = false;
+
+  get isDisposed(): boolean { return this.disposed; }
+  private waiters: Array<{ wake: () => void; cancel: () => void }> = [];
   private workerCtorPromise: Promise<StructureWorkerCtor> | null = null;
 
-  private constructor(maxWorkers = 2, idleTimeout = 60000) {
+  constructor(maxWorkers = 2, idleTimeout = 60000,
+    private readonly loadWorkerCtor: () => Promise<StructureWorkerCtor> = getStructureWorkerCtor) {
     this.maxWorkers = maxWorkers;
     this.idleTimeout = idleTimeout;
 
@@ -113,55 +118,69 @@ class StructureWorkerPool {
   /**
    * Acquire a worker from the pool or create a new one if under capacity.
    */
-  async acquire(): Promise<PooledWorker> {
-    // Find an available worker
-    const available = this.pool.find(pw => !pw.busy);
-    if (available) {
-      available.busy = true;
-      available.lastUsed = Date.now();
-      return available;
-    }
-
-    // Create new worker if under capacity
-    if (this.pool.length < this.maxWorkers) {
-      if (!this.workerCtorPromise) {
-        this.workerCtorPromise = getStructureWorkerCtor();
-      }
-      const WorkerCtor = await this.workerCtorPromise;
-      const worker = new WorkerCtor();
-      const pooledWorker: PooledWorker = {
-        worker,
-        busy: true,
-        lastUsed: Date.now(),
-      };
-      this.pool.push(pooledWorker);
-      return pooledWorker;
-    }
-
-    // At capacity - queue waiter (avoid busy-wait polling).
-    return new Promise((resolve, reject) => {
-      this.waiters.push({ resolve, reject });
+  async acquire(signal?: AbortSignal): Promise<PooledWorker> {
+    this.workerCtorPromise ??= this.loadWorkerCtor().catch(error => {
+      this.workerCtorPromise = null;
+      throw error;
     });
+    const WorkerCtor = await this.workerCtorPromise;
+    // Capacity is claimed synchronously after the asynchronous worker import.
+    while (true) {
+      if (this.disposed) throw new Error('StructureWorkerPool disposed');
+      if (signal?.aborted) {
+        this.waiters.shift()?.wake();
+        throw new DOMException('Aborted', 'AbortError');
+      }
+      const available = this.pool.find(slot => !slot.busy);
+      if (available) {
+        available.busy = true;
+        return available;
+      }
+      if (this.pool.length < this.maxWorkers) {
+        try {
+          const slot = { worker: new WorkerCtor(), busy: true, lastUsed: Date.now() };
+          this.pool.push(slot);
+          return slot;
+        } catch (error) {
+          this.waiters.shift()?.wake();
+          throw error;
+        }
+      }
+      await new Promise<void>((resolve, reject) => {
+        const waiter = {
+          wake: () => {
+            signal?.removeEventListener('abort', waiter.cancel);
+            resolve();
+          },
+          cancel: () => {
+            signal?.removeEventListener('abort', waiter.cancel);
+            const index = this.waiters.indexOf(waiter);
+            if (index >= 0) this.waiters.splice(index, 1);
+            reject(this.disposed ? new Error('StructureWorkerPool disposed') : new DOMException('Aborted', 'AbortError'));
+          },
+        };
+        signal?.addEventListener('abort', waiter.cancel, { once: true });
+        this.waiters.push(waiter);
+      });
+    }
   }
 
-  /**
-   * Release a worker back to the pool.
-   */
-  release(pooledWorker: PooledWorker): void {
-    pooledWorker.lastUsed = Date.now();
-    // Reset message handlers to clean up previous listeners
-    pooledWorker.worker.onmessage = null;
-    pooledWorker.worker.onerror = null;
-
-    const next = this.waiters.shift();
-    if (next) {
-      pooledWorker.busy = true;
-      pooledWorker.lastUsed = Date.now();
-      next.resolve(pooledWorker);
-      return;
+  release(slot: PooledWorker, discard = false): void {
+    slot.onDispose = undefined;
+    slot.worker.onmessage = null;
+    slot.worker.onerror = null;
+    slot.worker.onmessageerror = null;
+    if (discard) {
+      // An interrupted worker can still deliver events from the previous file.
+      // Never install the next file's handlers on that worker.
+      slot.worker.terminate();
+      const index = this.pool.indexOf(slot);
+      if (index >= 0) this.pool.splice(index, 1);
+    } else {
+      slot.lastUsed = Date.now();
+      slot.busy = false;
     }
-
-    pooledWorker.busy = false;
+    this.waiters.shift()?.wake();
   }
 
   /**
@@ -198,18 +217,13 @@ class StructureWorkerPool {
       clearInterval(this.cleanupInterval);
       this.cleanupInterval = null;
     }
-    if (this.waiters.length > 0) {
-      const error = new Error('StructureWorkerPool disposed');
-      for (const waiter of this.waiters) {
-        waiter.reject(error);
-      }
-      this.waiters = [];
+    this.disposed = true;
+    for (const waiter of this.waiters.splice(0)) waiter.cancel();
+    for (const slot of this.pool.splice(0)) {
+      if (slot.onDispose) slot.onDispose();
+      else slot.worker.terminate();
     }
-    for (const pw of this.pool) {
-      pw.worker.terminate();
-    }
-    this.pool = [];
-    StructureWorkerPool.instance = null;
+    if (StructureWorkerPool.instance === this) StructureWorkerPool.instance = null;
   }
 
   /**
@@ -407,25 +421,25 @@ export async function loadStructure(
 
   // Use worker pool instead of creating/destroying workers each time
   const pool = StructureWorkerPool.getInstance();
-  const pooledWorker = await pool.acquire();
+  const pooledWorker = await pool.acquire(signal);
+  if (pool.isDisposed) throw new Error('StructureWorkerPool disposed');
   const worker = pooledWorker.worker;
 
   // Offload to worker
   return new Promise((resolve, reject) => {
     let settled = false;
 
-    function cleanup() {
+    function cleanup(discard = false) {
       if (signal) {
         signal.removeEventListener('abort', onAbort);
       }
-      // Release worker back to pool instead of terminating
-      pool.release(pooledWorker);
+      pool.release(pooledWorker, discard);
     }
 
     function onAbort() {
       if (settled) return;
       settled = true;
-      cleanup();
+      cleanup(true);
       reject(new DOMException('Aborted', 'AbortError'));
     }
 
@@ -438,6 +452,7 @@ export async function loadStructure(
     }
 
     worker.onmessage = (e) => {
+      if (settled) return;
       const { type, data, error, stage, percent } = e.data;
 
       // Handle progress messages from worker
@@ -447,7 +462,6 @@ export async function loadStructure(
       }
 
       if (type === 'error') {
-        if (settled) return;
         settled = true;
         cleanup();
         reject(new Error(error));
@@ -455,60 +469,70 @@ export async function loadStructure(
       }
 
       if (type === 'success') {
-        if (settled) return;
         settled = true;
-        // Hydrate plain objects back to Three.js types
-        const atoms = data.atoms;
-        const bonds = data.bonds;
-        const chains = data.chains;
+        try {
+          // Hydrate plain objects back to Three.js types
+          const atoms = data.atoms;
+          const bonds = data.bonds;
+          const chains = data.chains;
 
-        const center = new Vector3(data.center.x, data.center.y, data.center.z);
-        const radius = data.radius;
+          const center = new Vector3(data.center.x, data.center.y, data.center.z);
+          const radius = data.radius;
 
-        const backboneTraces = data.backboneTraces.map((trace: any[]) =>
-          trace.map((pt: any) => new Vector3(pt.x, pt.y, pt.z))
-        );
+          const backboneTraces = data.backboneTraces.map((trace: any[]) =>
+            trace.map((pt: any) => new Vector3(pt.x, pt.y, pt.z))
+          );
 
-        const functionalGroups = data.functionalGroups.map((fg: any) => ({
-          type: fg.type,
-          atomIndices: fg.atomIndices,
-          color: new Color(fg.colorHex),
-        }));
+          const functionalGroups = data.functionalGroups.map((fg: any) => ({
+            type: fg.type,
+            atomIndices: fg.atomIndices,
+            color: new Color(fg.colorHex),
+          }));
 
-        const timings = data.timings as WorkerTimings | undefined;
-        if (import.meta.env.DEV && timings) {
-          console.log('[structure-loader] timings', {
-            pdbId,
-            format,
+          const timings = data.timings as WorkerTimings | undefined;
+          if (import.meta.env.DEV && timings) {
+            console.log('[structure-loader] timings', {
+              pdbId,
+              format,
+              fromCache,
+              ...timings,
+            });
+          }
+
+          resolve({
+            atoms,
+            bonds,
+            backboneTraces,
+            chains,
+            center,
+            radius,
+            atomCount: atoms.length,
+            functionalGroups,
             fromCache,
-            ...timings,
+            timings,
           });
+        } catch (error) {
+          reject(error);
+        } finally {
+          cleanup();
         }
-
-        cleanup();
-        resolve({
-          atoms,
-          bonds,
-          backboneTraces,
-          chains,
-          center,
-          radius,
-          atomCount: atoms.length,
-          functionalGroups,
-          fromCache,
-          timings,
-        });
       }
     };
 
-    worker.onerror = (e) => {
+    const failWorker = (error: unknown) => {
       if (settled) return;
       settled = true;
-      cleanup();
-      reject(new Error(e.message));
+      cleanup(true);
+      reject(error);
     };
-
-    worker.postMessage({ text, format, options: resolvedOptions });
+    pooledWorker.onDispose = () => failWorker(new Error('StructureWorkerPool disposed'));
+    worker.onerror = event => failWorker(new Error(event.message));
+    worker.onmessageerror = () => failWorker(new Error('Invalid structure worker message'));
+    try {
+      worker.postMessage({ text, format, options: resolvedOptions });
+    } catch (error) {
+      failWorker(error);
+    }
   });
 }
 

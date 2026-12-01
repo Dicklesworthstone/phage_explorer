@@ -4,7 +4,7 @@ import { reverseComplement, type GeneInfo } from '@phage-explorer/core';
 import { BunSqliteRepository } from '@phage-explorer/db-runtime';
 import lambdaReference from '../../../../data/protein-references/lambda-lamb-v1.json';
 import { buildStructureResidueMappings, structureResidueKey } from './structure-sequence';
-import { parsePDB, parseMMCIF, getStructureWorkerPool, loadStructure, type AtomRecord } from './structure-loader';
+import { parsePDB, parseMMCIF, StructureWorkerPool, getStructureWorkerPool, loadStructure, type AtomRecord } from './structure-loader';
 import type { WorkerOutput } from './structure.worker';
 import * as structureCache from '../db/structure-cache';
 
@@ -252,3 +252,72 @@ describe('structure download format and cache identity', () => {
   }, 20_000);
 });
 
+
+describe('structure worker ownership', () => {
+  it('retires interrupted work before reassigning capacity and excludes its queued messages from the next file', async () => {
+    const workers: FakeWorker[] = [];
+    const started: (() => void)[] = [];
+    class FakeWorker {
+      onmessage: ((event: { data: unknown }) => void) | null = null;
+      terminated = false;
+      constructor() { workers.push(this); }
+      postMessage() { started.shift()?.(); }
+      terminate() { this.terminated = true; }
+    }
+    const pool = new StructureWorkerPool(1, 60000, async () => FakeWorker as unknown as new () => Worker);
+    const instance = spyOn(StructureWorkerPool, 'getInstance').mockReturnValue(pool);
+    const read = spyOn(structureCache, 'getCachedStructure').mockResolvedValue(null);
+    const write = spyOn(structureCache, 'cacheStructure').mockResolvedValue(undefined);
+    const fetch = spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response('first coordinate fixture'))
+      .mockResolvedValueOnce(new Response('second coordinate fixture'));
+    try {
+      const firstStarted = new Promise<void>(resolve => started.push(resolve));
+      const abort = new AbortController();
+      const first = loadStructure('first.cif', abort.signal);
+      await firstStarted;
+      const stale = workers[0].onmessage!;
+      const secondStarted = new Promise<void>(resolve => started.push(resolve));
+      const progress: number[] = [];
+      const second = loadStructure('second.cif', undefined, value => progress.push(value.percent));
+      const rejected = expect(first).rejects.toThrow('Aborted');
+      abort.abort();
+      await rejected;
+      await secondStarted;
+      expect(workers).toHaveLength(2);
+      expect(workers[0].terminated).toBe(true);
+      expect(pool.getStats()).toEqual({ total: 1, busy: 1, idle: 0 });
+      stale({ data: { type: 'progress', stage: 'parsing', percent: 97 } });
+      stale({ data: { type: 'error', error: 'stale failure' } });
+      const site = { x: 13, y: 7, z: 5 };
+      workers[1].onmessage!({ data: { type: 'success', data: {
+        atoms: [site], bonds: [], chains: [], backboneTraces: [], center: site, radius: 1, functionalGroups: [],
+      } } });
+      const loaded = await second;
+      expect(loaded.atoms).toEqual([site]);
+      expect(progress).not.toContain(97);
+      expect(pool.getStats()).toEqual({ total: 1, busy: 0, idle: 1 });
+    } finally {
+      pool.dispose();
+      instance.mockRestore(); read.mockRestore(); write.mockRestore(); fetch.mockRestore();
+    }
+  });
+
+  it('reserves capacity after worker import, removes an aborted waiter and wakes another on release', async () => {
+    class FakeWorker { terminate() {} }
+    const pool = new StructureWorkerPool(1, 60000, async () => FakeWorker as unknown as new () => Worker);
+    try {
+      const abort = new AbortController();
+      const first = pool.acquire();
+      const skipped = pool.acquire(abort.signal);
+      const last = pool.acquire();
+      const slot = await first;
+      const rejected = expect(skipped).rejects.toThrow('Aborted');
+      abort.abort();
+      await rejected;
+      expect(pool.getStats().total).toBe(1);
+      pool.release(slot);
+      expect(await last).toBe(slot);
+    } finally { pool.dispose(); }
+  });
+});
