@@ -284,31 +284,9 @@ function suggestInitialRenderMode(options: {
   return 'ball';
 }
 
-/**
- * Format a number with K/M suffix for readability
- */
-function formatAtomEstimate(n: number): string {
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
-  if (n >= 1_000) return `${(n / 1_000).toFixed(0)}K`;
-  return n.toLocaleString();
-}
-
 const DEFAULT_VIEW_DIR = new Vector3(1, 0.7, 1).normalize();
 const HIGHLIGHT_VIEW_DIR = new Vector3(1, 0.8, 1).normalize();
 const TEMP_NDC = new Vector2();
-
-/**
- * Generate tooltip content explaining asymmetric unit vs full virion.
- * Shows estimated full virion atom counts based on common icosahedral symmetries.
- */
-function getAsymmetricUnitTooltip(atomCount: number): string {
-  // Common icosahedral symmetries for bacteriophages:
-  // T=1: 60 copies, T=3: 180 copies (MS2, Qβ), T=7: 420 copies (T7, P22)
-  const t3Estimate = atomCount * 180;  // Most common for small phages
-  const t7Estimate = atomCount * 420;  // Common for larger phages
-
-  return `This shows the asymmetric unit from PDB (${atomCount.toLocaleString()} atoms) — the unique protein chains deposited in the structure.\n\nFull icosahedral virion estimates:\n• T=3 capsid (MS2-like): ~${formatAtomEstimate(t3Estimate)} atoms\n• T=7 capsid (T7-like): ~${formatAtomEstimate(t7Estimate)} atoms\n\nActual count depends on capsid symmetry and whether RNA/DNA is included.`;
-}
 
 function Model3DViewBase({ phage, repository }: Model3DViewProps): React.ReactElement {
   const coarsePointer = useMemo(() => isCoarsePointerDevice(), []);
@@ -496,7 +474,6 @@ function Model3DViewBase({ phage, repository }: Model3DViewProps): React.ReactEl
   const [loadState, setLoadState] = useState<LoadState>('idle');
   const [progress, setProgress] = useState<number>(0);
   const [error, setError] = useState<string | null>(null);
-  const [atomCount, setAtomCount] = useState<number | null>(null);
   const [fps, setFps] = useState<number>(0);
   const frameCounterRef = useRef<{ count: number; lastSample: number }>({
     count: 0,
@@ -600,6 +577,9 @@ function Model3DViewBase({ phage, repository }: Model3DViewProps): React.ReactEl
     includeFunctionalGroups: showFunctionalGroups,
   });
 
+  const atomCount = structureData?.atomCount ?? null;
+  const atomCountLabel = atomCount === null ? null
+    : `${atomCount.toLocaleString()} atom coordinate record${atomCount === 1 ? '' : 's'}`;
   const mappingScope = useMemo(() => ({ phage, repository, structure: structureData }), [phage, repository, structureData]);
   currentMappingScopeRef.current = mappingScope;
   const pickedResidue = pickedResidueState?.scope === mappingScope ? pickedResidueState : null;
@@ -1061,30 +1041,24 @@ function Model3DViewBase({ phage, repository }: Model3DViewProps): React.ReactEl
   // Load structure via TanStack Query
   useEffect(() => {
     if (!show3DModel) return;
+    if (!pdbId || structureError || initialModeForPdbRef.current !== pdbId) {
+      if (structureRef.current) {
+        sceneRef.current?.remove(structureRef.current);
+        disposeGroup(structureRef.current);
+        structureRef.current = null;
+        requestRender();
+      }
+      structureDataRef.current = null;
+    }
     if (!pdbId) {
       setLoadState('idle');
       setError(null);
       setProgress(0);
-      setAtomCount(null);
-      structureDataRef.current = null;
-      if (structureRef.current && sceneRef.current) {
-        sceneRef.current.remove(structureRef.current);
-      }
-      disposeGroup(structureRef.current);
-      structureRef.current = null;
       return;
     }
-
     if (structureError) {
       setLoadState('error');
       setError(getStructureErrorMessage(structureErr));
-      setAtomCount(null);
-      structureDataRef.current = null;
-      if (structureRef.current && sceneRef.current) {
-        sceneRef.current.remove(structureRef.current);
-      }
-      disposeGroup(structureRef.current);
-      structureRef.current = null;
       return;
     }
 
@@ -1154,7 +1128,6 @@ function Model3DViewBase({ phage, repository }: Model3DViewProps): React.ReactEl
       } else {
         rebuildStructure(renderModeRef.current);
       }
-      setAtomCount(structureData.atomCount);
       setProgress(100);
       setLoadState('ready');
       requestRender();
@@ -1380,17 +1353,17 @@ function Model3DViewBase({ phage, repository }: Model3DViewProps): React.ReactEl
         <h3>3D Structure</h3>
         <div className="badge-row">
           <Badge>{hasNoStructure && !rendererError ? 'No Data' : stateLabel}</Badge>
-          {atomCount !== null && (
+          {atomCountLabel && (
             <Tooltip
               content={
                 <div style={{ whiteSpace: 'pre-line', maxWidth: '280px', textAlign: 'left' }}>
-                  {getAsymmetricUnitTooltip(atomCount)}
+                  Coordinate records with finite positions in the first model read from the structure file. The file may represent one component of the particle.
                 </div>
               }
               position="bottom"
               hintType="definition"
             >
-              <SubtleBadge>{atomCount.toLocaleString()} atoms (asymmetric unit)</SubtleBadge>
+              <SubtleBadge>{atomCountLabel}</SubtleBadge>
             </Tooltip>
           )}
           {!hasNoStructure && <SubtleBadge>FPS {fps || '—'}</SubtleBadge>}
@@ -1779,9 +1752,9 @@ function Model3DViewBase({ phage, repository }: Model3DViewProps): React.ReactEl
                   {manualQuality ? quality : `auto (${quality})`}
                 </SubtleBadge>
               </div>
-              {atomCount && (
+              {atomCount !== null && (
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <span className="text-dim" style={{ fontSize: '11px' }}>Atoms</span>
+                  <span className="text-dim" style={{ fontSize: '11px' }}>Atom coordinate records</span>
                   <SubtleBadge>{atomCount.toLocaleString()}</SubtleBadge>
                 </div>
               )}
@@ -1831,7 +1804,7 @@ function Model3DViewBase({ phage, repository }: Model3DViewProps): React.ReactEl
 
       <div className="panel-footer text-dim">
         {pdbId
-          ? `Source: ${pdbId}${atomCount ? ` · ${atomCount.toLocaleString()} atoms (asymmetric unit) · Full virion: ~${formatAtomEstimate(atomCount * 180)}` : ''}`
+          ? `Source: ${pdbId}${atomCountLabel ? ` · ${atomCountLabel} in the first model` : ''}`
           : 'No PDB/mmCIF structure available for this phage'}
       </div>
     </div>

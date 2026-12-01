@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   loadStructure,
@@ -43,18 +43,11 @@ export function useStructureQuery(options: UseStructureQueryOptions): StructureQ
 
   const [progress, setProgress] = useState(0);
   const [loadingStage, setLoadingStage] = useState<LoadingStage | null>(null);
-  const lastIdRef = useRef<string | null>(null);
   // Create a stable progress callback
   const onProgress = useCallback((info: ProgressInfo) => {
     setProgress(info.percent);
     setLoadingStage(info.stage);
   }, []);
-
-  // Keep previous data only when the structure ID stays the same (e.g. toggling options).
-  const keepPreviousData = lastIdRef.current !== null && lastIdRef.current === idOrUrl;
-  useEffect(() => {
-    lastIdRef.current = idOrUrl ?? null;
-  }, [idOrUrl]);
 
   const query = useQuery<LoadedStructure>({
     queryKey: ['structure', idOrUrl, includeBonds, includeFunctionalGroups],
@@ -73,7 +66,10 @@ export function useStructureQuery(options: UseStructureQueryOptions): StructureQ
     staleTime: staleTimeMs,
     gcTime: STRUCTURE_GC_TIME,
     retry: 1,
-    placeholderData: keepPreviousData ? (prev) => prev : undefined,
+    // A detail change can reuse the same structure while it loads. The previous
+    // query key identifies its source even after this hook re-renders.
+    placeholderData: (previous, previousQuery) =>
+      previousQuery?.queryKey[1] === idOrUrl ? previous : undefined,
   });
 
   // Reset progress when query succeeds, update cache status

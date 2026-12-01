@@ -41,9 +41,11 @@ _atom_site.type_symbol
 _atom_site.Cartn_x
 _atom_site.Cartn_y
 _atom_site.Cartn_z
-ATOM 1 C 40 30 20
-ATOM 2 O 41 31 20
-ATOM 3 N 39 32 22
+_atom_site.pdbx_PDB_model_num
+ATOM 1 C 40 30 20 1
+ATOM 2 O 41 31 20 1
+ATOM 3 N 39 32 22 1
+ATOM 4 C 50 60 70 2
 #`;
   let structureRequests = 0;
   await page.route('https://files.rcsb.org/download/7VI9.cif', route => {
@@ -61,7 +63,8 @@ ATOM 3 N 39 32 22
     const welcome = page.getByRole('dialog', { name: 'Welcome to Phage Explorer' });
     if (await welcome.isVisible()) await welcome.getByRole('button', { name: 'Skip', exact: true }).click();
     const panel = page.locator('[aria-label="3D structure viewer"]');
-    await expect(panel.getByText('3 atoms (asymmetric unit)')).toBeVisible();
+    await expect(panel.getByText('3 atom coordinate records', { exact: true })).toBeVisible();
+    await expect(panel.locator('.panel-footer')).toHaveText('Source: 7VI9 · 3 atom coordinate records in the first model');
     const pause = panel.getByTitle('Pause rotation', { exact: true });
     if (await pause.isVisible()) await pause.click();
 
