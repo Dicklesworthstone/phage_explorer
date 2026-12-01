@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from 'bun:test';
 import { usePhageStore } from '@phage-explorer/state';
 import { importLocalGenomes } from '@phage-explorer/core';
 import type { StructureGenomeResidue } from '../visualization/structure-sequence';
-import { applyThreeFullscreenClass, navigateToStructureResidue, THREE_FULLSCREEN_CLASS } from './Model3DView';
+import { applyThreeFullscreenClass, bindNativeViewerFullscreen, navigateToStructureResidue, THREE_FULLSCREEN_CLASS } from './Model3DView';
 
 describe('3D fullscreen regressions (o5y7)', () => {
   afterEach(() => {
@@ -38,6 +38,62 @@ describe('3D fullscreen regressions (o5y7)', () => {
 
     applyThreeFullscreenClass(fakeRoot, false);
     expect(applied.has(THREE_FULLSCREEN_CLASS)).toBe(false);
+  });
+
+  it('retains CSS fullscreen on missing or denied API and leaves other fullscreen elements alone', async () => {
+    const doc = Object.assign(new EventTarget(), { fullscreenElement: null as HTMLElement | null });
+    const element = { ownerDocument: doc } as unknown as HTMLElement;
+    let exits = 0;
+    const begin = () => bindNativeViewerFullscreen(element, () => { exits++; }, () => true);
+    begin()();
+    let attempts = 0;
+    element.requestFullscreen = async () => { attempts++; throw new Error('Not allowed'); };
+    const cleanup = begin();
+    await Promise.resolve();
+    doc.fullscreenElement = {} as HTMLElement;
+    doc.dispatchEvent(new Event('fullscreenchange'));
+    cleanup();
+    begin()();
+    expect(attempts).toBe(1);
+    expect(exits).toBe(0);
+  });
+
+  it('handles browser exit once and releases an owned native request that finishes after dismissal', async () => {
+    let releases = 0;
+    let exits = 0;
+    const doc = Object.assign(new EventTarget(), {
+      fullscreenElement: null as HTMLElement | null,
+      async exitFullscreen() { releases++; this.fullscreenElement = null; },
+    });
+    const element = { ownerDocument: doc } as unknown as HTMLElement;
+    let entered!: () => void;
+    element.requestFullscreen = () => new Promise<void>(resolve => {
+      entered = () => {
+        doc.fullscreenElement = element;
+        doc.dispatchEvent(new Event('fullscreenchange'));
+        resolve();
+      };
+    });
+    let requested = true;
+    const begin = () => bindNativeViewerFullscreen(element, () => { exits++; }, () => requested);
+    const cleanup = begin();
+    entered();
+    await Promise.resolve();
+    doc.fullscreenElement = null;
+    doc.dispatchEvent(new Event('fullscreenchange'));
+    doc.dispatchEvent(new Event('fullscreenchange'));
+    expect(exits).toBe(1);
+    cleanup();
+    expect(releases).toBe(0);
+
+    const dismiss = begin();
+    requested = false;
+    dismiss();
+    entered();
+    await Promise.resolve();
+    expect(releases).toBe(1);
+    expect(doc.fullscreenElement).toBeNull();
+    expect(exits).toBe(1);
   });
 
   it('navigates a verified residue in genomic coordinates and refuses a stale same-ID genome', async () => {

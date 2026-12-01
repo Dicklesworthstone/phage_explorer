@@ -308,10 +308,10 @@ export class KeyboardManager {
       if (this.state.pendingSequence !== null) this.clearSequence();
       return;
     }
-    // The native picker owns its keyboard until the exit animation finishes.
+    // The native picker and the fullscreen 3D viewer handle their own keys.
     // This check runs before the manager's capture-phase shortcut dispatch.
     if (typeof Element !== 'undefined' && event.target instanceof Element &&
-      event.target.closest?.('dialog.bottom-sheet-dialog[open]')) {
+      event.target.closest?.('dialog.bottom-sheet-dialog[open], .three-container--fullscreen')) {
       if (this.state.pendingSequence !== null) this.clearSequence();
       return;
     }

@@ -105,12 +105,26 @@ test('mobile: welcome sheet visible and Lenis disabled', async ({ page }, testIn
   await expect(fullscreenHud).toBeVisible();
   await expect(page.locator('.three-overlay', { hasText: 'FPS' })).toHaveCount(0);
 
-  // Exit fullscreen so it doesn't intercept subsequent mobile interactions (FAB, bottom sheets).
-  await page.evaluate(() => {
-    const btn = document.querySelector('button[title="Fullscreen"]');
-    if (btn instanceof HTMLButtonElement) btn.click();
+  // Exit using the actual control inside the fullscreen subtree on a touch device.
+  const viewer = page.getByRole('dialog', { name: 'Fullscreen 3D viewer' });
+  const exit = viewer.getByRole('button', { name: 'Exit fullscreen' });
+  await expect(exit).toBeInViewport();
+  await exit.tap();
+  await expect(viewer).toHaveCount(0);
+  await expect(fullscreen3D).toBeFocused();
+
+  // Some touch browsers have no element fullscreen API. Exercise the CSS
+  // fallback from the same opener and verify Tab/Escape ownership and return.
+  await threePanel.locator('.three-container').evaluate(element => {
+    Object.defineProperty(element, 'requestFullscreen', { configurable: true, value: undefined });
   });
-  await expect(page.locator('.three-container--fullscreen')).toHaveCount(0);
+  await fullscreen3D.click();
+  await expect(viewer).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(exit).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(viewer).toHaveCount(0);
+  await expect(fullscreen3D).toBeFocused();
 
   // ActionDrawer opens and launches a representative analysis overlay.
   const fab = page.getByRole('button', { name: 'Open control menu' });

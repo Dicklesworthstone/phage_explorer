@@ -375,7 +375,7 @@ body {
 }
 
 /* CSS-based fullscreen fallback for iOS/browsers without Fullscreen API support */
-.three-container--fullscreen:not(:fullscreen) {
+.three-container--fullscreen {
   position: fixed !important;
   inset: 0 !important;
   z-index: 9999 !important;
@@ -436,6 +436,14 @@ body {
   justify-content: center;
   gap: var(--space-2);
   background: linear-gradient(180deg, rgba(11, 16, 33, 0.8), rgba(11, 16, 33, 0.7));
+}
+
+.three-exit-fullscreen {
+  position: absolute;
+  right: max(1rem, env(safe-area-inset-right));
+  bottom: max(1rem, env(safe-area-inset-bottom));
+  z-index: 4;
+  min-height: 44px;
 }
 
 .three-overlay.error {

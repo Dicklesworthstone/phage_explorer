@@ -34,8 +34,6 @@ import {
 } from '../visualization/structure-loader';
 import { buildStructureResidueMappings, structureResidueKey, type StructureGenomeResidue } from '../visualization/structure-sequence';
 import { useStructureQuery, usePrefetchAdjacentStructures } from '../hooks/useStructureQuery';
-import { getKeyboardManager, type HotkeyDefinition } from '../keyboard';
-import { useOverlay } from './overlays/OverlayProvider';
 
 type LoadState = 'idle' | 'loading' | 'ready' | 'error';
 type RenderMode = 'ball' | 'ribbon' | 'surface';
@@ -52,6 +50,48 @@ export function applyThreeFullscreenClass(
   } else {
     root.classList.remove(THREE_FULLSCREEN_CLASS);
   }
+}
+
+/** Request native fullscreen when supported. CSS fullscreen remains usable on denial. */
+export function bindNativeViewerFullscreen(
+  container: HTMLElement,
+  onNativeExit: () => void,
+  stillRequested: () => boolean,
+): () => void {
+  const doc = container.ownerDocument;
+  let owned = doc.fullscreenElement === container;
+  let exiting = false;
+  const release = async () => {
+    if (exiting || doc.fullscreenElement !== container) return;
+    exiting = true;
+    try {
+      await doc.exitFullscreen();
+    } catch {
+      // The browser may already be leaving fullscreen.
+    }
+  };
+  const changed = () => {
+    const wasOwned = owned;
+    owned = doc.fullscreenElement === container;
+    if (wasOwned && !owned) onNativeExit();
+  };
+  doc.addEventListener('fullscreenchange', changed);
+  const enter = async () => {
+    if (doc.fullscreenElement || !container.requestFullscreen) return;
+    try {
+      await container.requestFullscreen();
+      // A prompt may finish after the user exits or unmounts this viewer.
+      if (!stillRequested()) await release();
+      else if (doc.fullscreenElement === container) owned = true;
+    } catch {
+      // Unsupported elements, denied permission and inactive tabs use the CSS view.
+    }
+  };
+  void enter();
+  return () => {
+    doc.removeEventListener('fullscreenchange', changed);
+    void release();
+  };
 }
 
 interface Model3DViewProps {
@@ -272,14 +312,6 @@ function getAsymmetricUnitTooltip(atomCount: number): string {
 
 function Model3DViewBase({ phage, repository }: Model3DViewProps): React.ReactElement {
   const coarsePointer = useMemo(() => isCoarsePointerDevice(), []);
-  const supportsDvh = useMemo(() => {
-    if (typeof CSS === 'undefined') return false;
-    try {
-      return CSS.supports('height', '1dvh');
-    } catch {
-      return false;
-    }
-  }, []);
   const webglSupport = useMemo(() => detectWebGLSupport(), []);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const rendererRef = useRef<WebGLRenderer | null>(null);
@@ -323,8 +355,11 @@ function Model3DViewBase({ phage, repository }: Model3DViewProps): React.ReactEl
   const toggleFullscreen = usePhageStore(s => s.toggle3DModelFullscreen);
   const togglePause = usePhageStore(s => s.toggle3DModelPause);
 
-  const { stack: overlayStack } = useOverlay();
-  const overlaysOpen = overlayStack.length > 0;
+  const fullscreenButtonRef = useRef<HTMLButtonElement>(null);
+  const closeFullscreen = useCallback(() => {
+    const state = usePhageStore.getState();
+    if (state.model3DFullscreen) state.toggle3DModelFullscreen();
+  }, []);
 
   // Auto-quality: start at 'high' and adapt based on performance
   const [autoQuality, setAutoQuality] = useState<QualityLevel>(() => (coarsePointer ? 'medium' : 'high'));
@@ -1166,47 +1201,33 @@ function Model3DViewBase({ phage, repository }: Model3DViewProps): React.ReactEl
     return () => window.cancelAnimationFrame(raf);
   }, [fullscreen, requestRender, show3DModel]);
 
-  // Fullscreen management: sync store state with DOM fullscreen API
   useEffect(() => {
     const container = containerRef.current;
-    if (!container) return;
+    if (!fullscreen || !container) return;
+    const opener = fullscreenButtonRef.current;
+    const unbind = bindNativeViewerFullscreen(container, closeFullscreen, () =>
+      container.isConnected && usePhageStore.getState().model3DFullscreen
+    );
+    container.focus({ preventScroll: true });
 
-    const handleFsChange = () => {
-      const domFullscreen = document.fullscreenElement === container;
-      // If DOM exited but store still true, flip store flag back
-      if (!domFullscreen && fullscreen) {
-        toggleFullscreen();
-      }
-    };
-    const handleKeyEsc = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && fullscreen) {
-        toggleFullscreen();
-      }
-    };
-
-    document.addEventListener('fullscreenchange', handleFsChange);
-    document.addEventListener('keydown', handleKeyEsc);
-
-    if (fullscreen && !document.fullscreenElement) {
-      // Try native fullscreen, but fall back to CSS fullscreen on iOS/unsupported browsers
-      void container.requestFullscreen().catch((err) => {
-        if (import.meta.env.DEV) {
-          console.warn('Fullscreen request failed (using CSS fallback)', err);
+    // CSS fullscreen needs the same background isolation as native fullscreen.
+    // Keep pre-existing inert siblings (including other dialogs) under their owner's control.
+    const background: HTMLElement[] = [];
+    for (let node: HTMLElement | null = container; node?.parentElement && node !== document.body; node = node.parentElement) {
+      for (const sibling of node.parentElement.children) {
+        if (sibling instanceof HTMLElement && sibling !== node && !sibling.inert) {
+          sibling.inert = true;
+          background.push(sibling);
         }
-        // Don't revert - CSS fullscreen class will handle the visual fullscreen
-      });
-    } else if (!fullscreen && document.fullscreenElement === container) {
-      void document.exitFullscreen();
-    }
-
-    return () => {
-      document.removeEventListener('fullscreenchange', handleFsChange);
-      document.removeEventListener('keydown', handleKeyEsc);
-      if (document.fullscreenElement === container) {
-        void document.exitFullscreen();
       }
+    }
+    return () => {
+      unbind();
+      for (const element of background) element.inert = false;
+      if (opener?.isConnected) opener.focus({ preventScroll: true });
+      if (!container.isConnected) closeFullscreen();
     };
-  }, [fullscreen, toggleFullscreen]);
+  }, [fullscreen, closeFullscreen]);
 
   const handleScreenshot = useCallback(() => {
     const renderer = rendererRef.current;
@@ -1242,107 +1263,63 @@ function Model3DViewBase({ phage, repository }: Model3DViewProps): React.ReactEl
     rendererRef.current?.render(scene, camera);
   }, []);
 
-  // Keyboard controls only in fullscreen: arrows rotate, +/- zoom, space toggles rotation
-  useEffect(() => {
-    if (!fullscreen) return;
-    if (!show3DModel) return;
-    if (overlaysOpen) return;
-    if (typeof window === 'undefined') return;
-
-    const manager = getKeyboardManager();
-
-    const getReadyRefs = () => {
-      const scene = sceneRef.current;
-      const structure = structureRef.current;
-      const controls = controlsRef.current;
-      if (!scene || !structure || !controls) return null;
-      return { structure, controls };
-    };
-
-    const rotateLeft = () => {
-      const refs = getReadyRefs();
-      if (!refs) return;
-      refs.structure.rotation.y -= 0.05;
-      requestRender();
-    };
-    const rotateRight = () => {
-      const refs = getReadyRefs();
-      if (!refs) return;
-      refs.structure.rotation.y += 0.05;
-      requestRender();
-    };
-    const rotateUp = () => {
-      const refs = getReadyRefs();
-      if (!refs) return;
-      refs.structure.rotation.x -= 0.05;
-      requestRender();
-    };
-    const rotateDown = () => {
-      const refs = getReadyRefs();
-      if (!refs) return;
-      refs.structure.rotation.x += 0.05;
-      requestRender();
-    };
-    const zoomIn = () => {
-      const refs = getReadyRefs();
-      if (!refs) return;
-      refs.controls.dollyIn(1 / 1.1);
-      requestRender();
-    };
-    const zoomOut = () => {
-      const refs = getReadyRefs();
-      if (!refs) return;
-      refs.controls.dollyOut(1 / 1.1);
-      requestRender();
-    };
-
-    const cycleQuality = () => {
-      // Cycle quality: auto -> low -> medium -> high -> ultra -> auto
-      const levels: (QualityLevel | null)[] = [null, 'low', 'medium', 'high', 'ultra'];
-      setManualQuality((prev) => {
-        const currentIdx = levels.indexOf(prev);
-        const nextIdx = (currentIdx + 1) % levels.length;
-        return levels[nextIdx];
-      });
-      requestRender();
-    };
-
-    const definitions: HotkeyDefinition[] = [
-      // Rotation
-      { combo: { key: 'ArrowLeft' }, description: '3D fullscreen: rotate left', action: rotateLeft, priority: 10 },
-      { combo: { key: 'ArrowRight' }, description: '3D fullscreen: rotate right', action: rotateRight, priority: 10 },
-      { combo: { key: 'ArrowUp' }, description: '3D fullscreen: rotate up', action: rotateUp, priority: 10 },
-      { combo: { key: 'ArrowDown' }, description: '3D fullscreen: rotate down', action: rotateDown, priority: 10 },
-
-      // Zoom
-      { combo: { key: '+' }, description: '3D fullscreen: zoom in', action: zoomIn, priority: 10 },
-      { combo: { key: '=' }, description: '3D fullscreen: zoom in', action: zoomIn, priority: 10 },
-      { combo: { key: '-' }, description: '3D fullscreen: zoom out', action: zoomOut, priority: 10 },
-      { combo: { key: '_' }, description: '3D fullscreen: zoom out', action: zoomOut, priority: 10 },
-
-      // Playback
-      { combo: { key: ' ' }, description: '3D fullscreen: toggle pause', action: togglePause, priority: 10 },
-
-      // Quality cycle (q / Q)
-      { combo: { key: 'q' }, description: '3D fullscreen: cycle quality', action: cycleQuality, priority: 10 },
-      { combo: { key: 'q', modifiers: { shift: true } }, description: '3D fullscreen: cycle quality', action: cycleQuality, priority: 10 },
-
-      // Key hints (h / H)
-      { combo: { key: 'h' }, description: '3D fullscreen: toggle key hints', action: () => setShowKeyHints((v) => !v), priority: 10 },
-      { combo: { key: 'h', modifiers: { shift: true } }, description: '3D fullscreen: toggle key hints', action: () => setShowKeyHints((v) => !v), priority: 10 },
-
-      // Reset view (r / R)
-      { combo: { key: 'r' }, description: '3D fullscreen: reset view', action: handleResetView, priority: 10 },
-      { combo: { key: 'r', modifiers: { shift: true } }, description: '3D fullscreen: reset view', action: handleResetView, priority: 10 },
-
-      // Screenshot (s / S)
-      { combo: { key: 's' }, description: '3D fullscreen: screenshot', action: handleScreenshot, priority: 10 },
-      { combo: { key: 's', modifiers: { shift: true } }, description: '3D fullscreen: screenshot', action: handleScreenshot, priority: 10 },
-    ];
-
-    const unregister = manager.registerMany(definitions);
-    return unregister;
-  }, [fullscreen, handleResetView, handleScreenshot, overlaysOpen, requestRender, show3DModel, togglePause]);
+  const handleFullscreenKey = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (event.defaultPrevented || event.nativeEvent.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
+    const container = event.currentTarget;
+    const structure = structureRef.current;
+    const controls = controlsRef.current;
+    switch (event.key.toLowerCase()) {
+      case 'escape':
+        closeFullscreen();
+        break;
+      case 'tab': {
+        const targets = Array.from(container.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), a[href], [tabindex="0"]'
+        )).filter(element => element.getClientRects().length > 0);
+        const first = targets[0] ?? container;
+        const last = targets[targets.length - 1] ?? container;
+        if (event.shiftKey && (document.activeElement === first || document.activeElement === container)) {
+          last.focus();
+        } else if (!event.shiftKey && document.activeElement === last) {
+          first.focus();
+        } else return;
+        break;
+      }
+      case ' ':
+        // A focused exit/retry button must retain its native Space activation.
+        if (event.target instanceof Element && event.target.closest('button, a[href]')) return;
+        togglePause();
+        break;
+      case 'arrowleft':
+      case 'arrowright':
+        if (structure) structure.rotation.y += event.key === 'ArrowRight' ? 0.05 : -0.05;
+        break;
+      case 'arrowup':
+      case 'arrowdown':
+        if (structure) structure.rotation.x += event.key === 'ArrowDown' ? 0.05 : -0.05;
+        break;
+      case '+':
+      case '=':
+        if (structure && controls) controls.dollyIn(1 / 1.1);
+        break;
+      case '-':
+      case '_':
+        if (structure && controls) controls.dollyOut(1 / 1.1);
+        break;
+      case 'q': {
+        const levels: (QualityLevel | null)[] = [null, 'low', 'medium', 'high', 'ultra'];
+        setManualQuality(prev => levels[(levels.indexOf(prev) + 1) % levels.length]);
+        break;
+      }
+      case 'h': setShowKeyHints(prev => !prev); break;
+      case 'r': handleResetView(); break;
+      case 's': handleScreenshot(); break;
+      default: return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    requestRender();
+  };
 
   const viewerState = rendererError ? 'error' : loadState;
   const stateLabel = viewerState === 'ready'
@@ -1452,6 +1429,8 @@ function Model3DViewBase({ phage, repository }: Model3DViewProps): React.ReactEl
         <button
           type="button"
           className="btn compact"
+          ref={fullscreenButtonRef}
+          aria-label="Enter fullscreen 3D viewer"
           onClick={toggleFullscreen}
           style={{ minHeight: '36px', minWidth: '40px' }}
           title="Fullscreen"
@@ -1585,18 +1564,17 @@ function Model3DViewBase({ phage, repository }: Model3DViewProps): React.ReactEl
       <div
         className={`three-container${fullscreen ? ' three-container--fullscreen' : ''}`}
         ref={containerRef}
-        role="presentation"
-        style={
-          fullscreen
-            ? {
-                width: '100%',
-                height: supportsDvh
-                  ? 'calc(100dvh - 120px)'
-                  : 'calc(var(--vvh, 1vh) * 100 - 120px)',
-              }
-            : undefined
-        }
+        role={fullscreen ? 'dialog' : 'presentation'}
+        aria-modal={fullscreen || undefined}
+        aria-label={fullscreen ? 'Fullscreen 3D viewer' : undefined}
+        tabIndex={fullscreen ? -1 : undefined}
+        onKeyDown={fullscreen ? handleFullscreenKey : undefined}
       >
+        {fullscreen && (
+          <button type="button" className="btn three-exit-fullscreen" onClick={closeFullscreen}>
+            Exit fullscreen
+          </button>
+        )}
         {/* Loading state with skeleton */}
         {viewerState === 'loading' && (
           <div className="three-overlay" aria-busy="true" aria-label="Loading 3D structure">
