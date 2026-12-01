@@ -25,8 +25,8 @@ import { SPACER_METHOD, SPACER_LIMITS, parseSpacerLibrary, validateSpacerLibrary
   type SpacerGenome, type SpacerLibrary, type ReferenceSpacerHit, type SpacerSearchResult } from '../../../../core/src/analysis/spacer-reference';
 import { RESTRICTION_ENZYMES } from '../../../../core/src/data/restriction-enzymes';
 import { parseCdsGeneIds } from '../../../../core/src/analysis/cds-consequences';
-import type { AlignmentGraphOptions } from '../../../../core/src/analysis/alignment-pangenome';
-import { PANGENOME_PHYLOGENY_METHOD, MASKED_PANGENOME_PHYLOGENY_METHOD, BLOCK_PANGENOME_PHYLOGENY_METHOD, parsePhylogenyExcludedRegions, type PhylogenyOptions, type AlignedPhylogenyResult,
+import { ALIGNMENT_GRAPH_LIMITS, type AlignmentGraphOptions } from '../../../../core/src/analysis/alignment-pangenome';
+import { PANGENOME_PHYLOGENY_METHOD, MASKED_PANGENOME_PHYLOGENY_METHOD, BLOCK_PANGENOME_PHYLOGENY_METHOD, PHYLOGENY_LIMITS, parsePhylogenyExcludedRegions, type PhylogenyOptions, type AlignedPhylogenyResult,
   type PangenomePhylogenyOrigin, type PangenomePhylogenySource } from '../../../../core/src/analysis/aligned-phylogeny';
 import { runPangenomeWorker } from '../../workers/PangenomeSession';
 import { interruptsResearchNavigation, type ResearchNavigationTarget } from '../../keyboard/ResearchNavigation';
@@ -472,6 +472,7 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
   const [treeName, setTreeName] = useState('Captured reference-backbone phylogeny'), [treeReference, setTreeReference] = useState('');
   const [treeDistance, setTreeDistance] = useState<PhylogenyOptions['distance']>('p-distance');
   const [treeBootstrap, setTreeBootstrap] = useState('0'), [treeSeed, setTreeSeed] = useState('1');
+  const [treeBlockSize, setTreeBlockSize] = useState('1');
   const [treeExcludedRegions, setTreeExcludedRegions] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [inputBusy, setInputBusy] = useState(false);
@@ -503,13 +504,16 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
   const treeDraft = useMemo(() => {
     try {
       if (!graphDraft.parameters) throw new Error(graphDraft.error ?? 'Choose the parent pangenome inputs and settings.');
-      if (!treeBootstrap.trim() || !treeSeed.trim()) throw new Error('Enter the bootstrap count and seed explicitly.');
+      if (![treeBootstrap, treeBlockSize, treeSeed].every(value => /^\d+$/.test(value))) {
+        throw new Error('Bootstrap count, block size and seed must be explicit decimal integers.');
+      }
       const parameters = researchPhylogenyParameters(graphDraft.parameters, treeName, treeReference,
         { distance: treeDistance, deletion: 'complete', bootstrap: Number(treeBootstrap), seed: Number(treeSeed),
+          bootstrapBlockSize: Number(treeBlockSize),
           excludedRegions: parsePhylogenyExcludedRegions(treeExcludedRegions) });
       return { parameters, error: null };
     } catch (cause) { return { parameters: null, error: cause instanceof Error ? cause.message : String(cause) }; }
-  }, [graphDraft, treeName, treeReference, treeDistance, treeBootstrap, treeSeed, treeExcludedRegions]);
+  }, [graphDraft, treeName, treeReference, treeDistance, treeBootstrap, treeBlockSize, treeSeed, treeExcludedRegions]);
   const treeResult = acceptedAnalysis?.method.id === PANGENOME_PHYLOGENY_METHOD.id
     && ([PANGENOME_PHYLOGENY_METHOD.version, MASKED_PANGENOME_PHYLOGENY_METHOD.version, BLOCK_PANGENOME_PHYLOGENY_METHOD.version] as string[]).includes(acceptedAnalysis.method.version)
     ? { record: acceptedAnalysis, result: acceptedAnalysis.fields.phylogeny.value as unknown as AlignedPhylogenyResult,
@@ -1323,14 +1327,20 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
           <option value="p-distance">p-distance</option><option value="jc69">Jukes–Cantor (JC69)</option><option value="k80">Kimura two-parameter (K80)</option>
           <option value="tn93">Tamura–Nei unequal composition (TN93)</option>
         </select></label>
-        <label>Workflow site-bootstrap replicates (0 or 20–200) <input type="number" min={0} max={200} value={treeBootstrap} onChange={event => setTreeBootstrap(event.target.value)} /></label>
+        <label>Workflow bootstrap replicates (0 or 20–200) <input type="number" min={0} max={200} step={1} value={treeBootstrap} onChange={event => setTreeBootstrap(event.target.value)} /></label>
+        <label>Workflow bootstrap block size (1 = individual sites) <input type="number" min={1} max={PHYLOGENY_LIMITS.sites} step={1}
+          value={treeBlockSize} onChange={event => setTreeBlockSize(event.target.value)} /></label>
         <label>Workflow bootstrap seed <input type="number" min={0} max={4294967295} value={treeSeed} onChange={event => setTreeSeed(event.target.value)} /></label>
         <label>Workflow excluded alignment regions (optional) <input maxLength={10000} value={treeExcludedRegions}
           onChange={event => setTreeExcludedRegions(event.target.value)} placeholder="0:10,25:30" /></label>
         <p>Use zero-based, half-open start:end ranges in the full reconstructed parent alignment, before reference-backbone projection.
           Exclusions remove those columns from every distance and bootstrap sample. Blank uses all eligible columns.
           Original coordinates and the supplied regions are retained in the command and every replay; no automatic recombination correction is claimed.</p>
-        <p>Homology is an explicit user assessment. This unrooted tree and conditional site-bootstrap support do not establish ancestry, a donor or transfer direction. Reference backbones are limited to 100,000 bases; all existing inference work limits apply.</p>
+        <p>Keep block size 1 for independent-site resampling. Larger blocks require 20–200 replicates and sample consecutive original columns within each retained run.
+          Blocks wrap within their run and never cross excluded, missing or reference-gap columns. Each run keeps its observed site count; its last block is shortened when needed.
+          A block covering every run cannot produce varying samples and is rejected. The chosen size is a scientific assumption, not an inferred linkage scale.</p>
+        <p>Homology is an explicit user assessment. This unrooted tree and conditional resampling support do not establish ancestry, a donor or transfer direction.
+          Reference backbones are limited to {Math.min(ALIGNMENT_GRAPH_LIMITS.columns, PHYLOGENY_LIMITS.sites).toLocaleString()} bases; all existing sequence and inference work limits apply.</p>
         {treeDraft.error && <p>{treeDraft.error}</p>}
         <button type="button" disabled={busy || !active || !treeDraft.parameters} onClick={() => {
           if (busy || !active || !treeDraft.parameters) return;
@@ -1464,6 +1474,11 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
         <p>Homology provenance: {treeResult.source.reference}</p>
         <p>{treeResult.result.taxa.length} taxa · {treeResult.result.usedSites}/{treeResult.result.alignmentSites} backbone sites retained · {treeResult.origin.excludedReferenceGapColumns.length} independent-insertion columns excluded.</p>
         <p>Distance: {String(treeResult.record.parameters.distance)} · complete deletion · bootstrap {treeResult.result.bootstrap.completed}/{treeResult.result.bootstrap.requested} · seed {String(treeResult.record.seed)}.</p>
+        {treeResult.result.blockResampling && <p>Accepted block size: {treeResult.result.blockResampling.requestedBlockSize} original columns;
+          {' '}{treeResult.result.blockResampling.runs.length} retained runs, {treeResult.result.blockResampling.blocksPerReplicate} blocks per replicate.
+          {' '}{treeResult.result.blockResampling.fixedSites} sites in short runs retain fixed weights.</p>}
+        {treeResult.origin.regionExclusions && <p>Accepted excluded parent regions: {treeResult.origin.regionExclusions.excludedRegions.map(region => `[${region.start}, ${region.end})`).join(', ')}.
+          The complete original-column mask and backbone projection are retained in the export.</p>}
         <p>Exact parent result: <code>{treeResult.origin.parentResultId}</code>. Export workflow analysis includes that complete parent and can be opened in the aligned phylogeny workspace or replayed by the CLI.</p>
         <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', maxHeight: 180, overflow: 'auto' }}>{treeResult.result.newick}</pre>
         <button type="button" disabled={busy} onClick={() => downloadString(treeResult.result.newick + '\n', 'workflow-phylogeny.nwk', 'text/plain')}>Export accepted unrooted Newick</button>

@@ -22,7 +22,7 @@ import { replaySyntenyExperiment, SYNTENY_EXPERIMENT_PARAMETERS } from '../../..
 import { mosaicResultFromRecord } from '../../../core/src/analysis/recombination-radar';
 import type { ReferenceSpacerHit } from '../../../core/src/analysis/spacer-reference';
 import { ActionIds } from '../../../web/src/keyboard/actionRegistry';
-import { researchReferenceCodonParameters, researchNonBParameters,
+import { researchReferenceCodonParameters, researchNonBParameters, researchPangenomeParameters, researchPhylogenyParameters,
   type ResearchView, type ResearchPangenomeParameters, type ResearchRNAParameters, type ResearchMosaicParameters,
   type ResearchReferenceCodonParameters, type ResearchSpacerParameters, type ResearchPhylogenyParameters, type ResearchComparisonParameters } from '../../../web/src/keyboard/ResearchWorkflow';
 import { recordResearchPlan, inspectResearchTape } from '../research-replay';
@@ -1042,8 +1042,10 @@ describe('Ink research workflow workspace', () => {
       await press('\r', 'Why are these backbone columns homologous?');
       test.input(homology); await new Promise(resolve => setTimeout(resolve, 30));
       await press('\r', 'Distance model');
-      await press('\r', 'Site-bootstrap replicates'); await replace('0', '20');
+      await press('\r', 'Bootstrap replicates'); await replace('0', '20');
+      await press('\r', 'Bootstrap block size');
       await press('\r', 'Deterministic bootstrap seed'); await replace('1', '42');
+      await press('\r', 'Excluded alignment regions');
       await press('\r', '[I] Add');
       const step = structuredClone(session.getSnapshot().draft!.plan.commands[0]);
       assert.equal(step.actionId, ActionIds.OverlayPhylodynamics);
@@ -1062,8 +1064,9 @@ describe('Ink research workflow workspace', () => {
       await press('\r', 'Choose comparison genomes'); await press('\r', 'Choose exact-reference GenBank or GFF3 annotations');
       await press('\r', 'Choose the alignment method'); await press('\r', 'Terminal gaps (missing or alleles)');
       await press('\r', 'Phylogeny name'); await press('\r', 'Why are these backbone columns homologous?');
-      await press('\r', 'Distance model'); await press('\r', 'Site-bootstrap replicates');
-      await press('\r', 'Deterministic bootstrap seed'); await press('\r', '[I] Add');
+      await press('\r', 'Distance model'); await press('\r', 'Bootstrap replicates');
+      await press('\r', 'Bootstrap block size'); await press('\r', 'Deterministic bootstrap seed');
+      await press('\r', 'Excluded alignment regions'); await press('\r', '[I] Add');
       assert.deepEqual(session.getSnapshot().draft!.plan.commands, [step], 'editing retains every parent and tree setting');
 
       test.input('c'); await waitFor(() => !session.getSnapshot().busy && (!!session.getSnapshot().document || !!session.getSnapshot().error));
@@ -1081,6 +1084,99 @@ describe('Ink research workflow workspace', () => {
       assert.equal(session.availableResults()!.json, baseline);
       assert.equal(genomes.getSnapshot().review, null);
       assert(!test.output().includes(imported.genomes[0].sequence), 'the editor and result index never print private sequence input');
+    } finally { test.ui.unmount(); session.cancel(); await genomes.close(); }
+  }, 20000);
+
+  it('preserves imported TN93 masks and block sampling through keyboard edits, recording and complete replay', async () => {
+    // Columns 4 and 5 favor a competing split and are deliberately masked.
+    // Column 14 is ambiguous. Retained column 6 alone distinguishes A/B from
+    // C/D; the fixed first ACGT run keeps every bootstrap composition defined.
+    const sequences = ['ACGTACACGTACGTNACGTACGT', 'ACGTGTACGTACGTNACGTACGT',
+      'ACGTACGCGTACGTNACGTACGT', 'ACGTGTGCGTACGTNACGTACGT'];
+    const imported = await importLocalGenomes({ name: 'masked-tree.fa',
+      text: sequences.map((sequence, index) => `>${'ABCD'[index]}\n${sequence}\n`).join('') });
+    const ids = imported.genomes.map(genome => genome.phage.localGenome!.contentId);
+    const parameters = researchPhylogenyParameters(researchPangenomeParameters(ids,
+      { referenceId: `local-${ids[0]}`, alignment: 'provided', terminalGaps: 'alleles' }),
+    'Masked block control', 'Supplied synthetic homologous columns',
+    { distance: 'tn93', bootstrap: 20, seed: 17, bootstrapBlockSize: 4, excludedRegions: [{ start: 4, end: 6 }] });
+    const step = { actionId: ActionIds.OverlayPhylodynamics, parameters: analysisJson(parameters) };
+    const content = serializeCommandPlan({ format: 'phage-explorer-command-plan', version: 1,
+      name: 'Imported masked phylogeny', context: { bundle: exportLocalGenomeBundle(imported.genomes) }, commands: [step] });
+    const baseline = await runTerminalResearchWorker({ type: 'record', content, captureResults: true }, new AbortController().signal);
+    assert(baseline.type === 'recorded');
+    const directory = await mkdtemp(join(tmpdir(), 'phage-ink-masked-tree-')), file = join(directory, 'plan.json');
+    await writeFile(file, content, { flag: 'wx', mode: 0o600 });
+    const genomes = new TerminalGenomeSession(null, imported.genomes), session = new TerminalResearchSession();
+    assert(await session.load(file));
+    const test = terminal(session, genomes, () => assert.fail('the editor owns input'), () => assert.fail('editing does not import genomes'));
+    const press = async (key: string, expected: string) => {
+      const start = test.output().length; test.input(key); await waitFor(() => test.output().slice(start).includes(expected));
+      await new Promise(resolve => setTimeout(resolve, 20));
+    };
+    const replace = async (before: string, after: string) => {
+      for (const _character of before) { test.input('\u007f'); await new Promise(resolve => setTimeout(resolve, 10)); }
+      if (after) test.input(after);
+      await new Promise(resolve => setTimeout(resolve, 30));
+    };
+    const openSettings = async () => {
+      await press('e', 'Choose a workflow action');
+      for (const label of ['Choose the captured reference genome', 'Choose comparison genomes',
+        'Choose exact-reference GenBank or GFF3 annotations', 'Choose the alignment method',
+        'Terminal gaps (missing or alleles)', 'Phylogeny name', 'Why are these backbone columns homologous?',
+        'Distance model', 'Bootstrap replicates', 'Bootstrap block size']) await press('\r', label);
+    };
+    try {
+      await waitFor(test.ready); await press('d', 'Draft:'); await openSettings();
+      await press('\r', 'Deterministic bootstrap seed');
+      await press('\r', 'Excluded alignment regions');
+      await press('\r', '[I] Add');
+      assert.deepEqual(session.getSnapshot().draft!.plan.commands, [step], 'a no-change edit retains the complete imported scientific policy');
+      test.input('c'); await waitFor(() => !session.getSnapshot().busy && (!!session.getSnapshot().document || !!session.getSnapshot().error));
+      assert.equal(session.getSnapshot().error, null);
+      assert.equal(session.availableResults()!.json, baseline.allResultsJson);
+      const experiment = await replayAlignedPhylogenyExperiment(serializeAnalysisRecord(session.analysis(1)));
+      assert.deepEqual(experiment.options, parameters.options);
+      assert.equal(experiment.record.method.version, '6.0.0');
+      assert.deepEqual(experiment.pangenome!.retainedAlignmentColumns,
+        [0, 1, 2, 3, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18, 19, 20, 21, 22]);
+      assert.equal(experiment.result.usedSites, 20);
+      assert.deepEqual(experiment.result.blockResampling, { method: 'stratified-circular-block', coordinates: 'source-alignment',
+        requestedBlockSize: 4, runs: [{ start: 0, end: 4, blockSize: 4 }, { start: 6, end: 14, blockSize: 4 }, { start: 15, end: 23, blockSize: 4 }],
+        blocksPerReplicate: 5, truncatedBlocksPerReplicate: 0, fixedRuns: 1, fixedSites: 4 });
+      const pair = experiment.result.tn93Comparisons!.find(pair => [pair.taxonA, pair.taxonB].includes(`local-${ids[0]}`)
+        && [pair.taxonA, pair.taxonB].includes(`local-${ids[2]}`))!;
+      assert.deepEqual(pair.pooledBaseCounts, { A: 9, C: 10, G: 11, T: 10 });
+      assert.equal(pair.purineTransitions, 1);
+      assert.equal(pair.pyrimidineTransitions, 0); assert.equal(pair.transversions, 0);
+      // Five draws per replicate: one fixed run, two variable-run starts, two
+      // invariant-run starts. At seed 17, draws 5r+2/5r+3 cover column 6 in
+      // 15 of the 20 replicates (a start of 0, 5, 6 or 7 in the eight-site run).
+      assert.deepEqual(experiment.result.bootstrap, { requested: 20, completed: 20, saturated: 0, missingComposition: 0, supportAvailable: true });
+      assert.equal(experiment.result.splits.length, 1);
+      assert.equal(experiment.result.splits[0].bootstrapCount, 15);
+      assert.equal(experiment.result.splits[0].support, .75);
+      const split = new Set(experiment.result.splits[0].side);
+      assert([[ids[0], ids[1]], [ids[2], ids[3]]].some(group => group.every(id => split.has(`local-${id}`))));
+      test.input('r'); await waitFor(() => !!session.getSnapshot().completedRun && !session.getSnapshot().busy);
+      assert.equal(session.availableResults()!.json, baseline.allResultsJson);
+
+      // Removing either policy is an explicit edit, never an effect of opening
+      // the form. Invalid numeric or interval values leave the accepted draft.
+      await press('d', 'Draft:'); await openSettings();
+      await replace('4', '0'); await press('\r', 'Deterministic bootstrap seed');
+      await press('\r', 'Excluded alignment regions');
+      await press('\r', 'Bootstrap block size must be an integer');
+      assert.deepEqual(session.getSnapshot().draft!.plan.commands, [step]);
+      await press('\u001b[Z', 'Deterministic bootstrap seed');
+      await press('\u001b[Z', 'Bootstrap block size'); await replace('0', '1');
+      await press('\r', 'Deterministic bootstrap seed'); await press('\r', 'Excluded alignment regions');
+      await replace('4:6', '6:4'); await press('\r', 'Excluded regions require nonempty');
+      assert.deepEqual(session.getSnapshot().draft!.plan.commands, [step]);
+      await replace('6:4', ''); await press('\r', '[I] Add');
+      const changed = session.getSnapshot().draft!.plan.commands[0].parameters as unknown as ResearchPhylogenyParameters;
+      assert.deepEqual(changed.options, { distance: 'tn93', deletion: 'complete', bootstrap: 20, seed: 17 });
+      assert.equal(session.availableResults()!.json, baseline.allResultsJson, 'editing a draft preserves completed evidence');
     } finally { test.ui.unmount(); session.cancel(); await genomes.close(); }
   }, 20000);
 

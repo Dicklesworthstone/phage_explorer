@@ -6,7 +6,7 @@ import { analysisJson } from '../../../core/src/analysis-result';
 import { resolveExactRepeatOptions } from '../../../core/src/analysis/exact-repeat-pairs';
 import { resolveRestrictionDigestOptions } from '../../../core/src/analysis/restriction-digest';
 import { DEFAULT_AFFINE_PENALTIES, type AlignmentGraphOptions } from '../../../core/src/analysis/alignment-pangenome';
-import type { PhylogenyOptions } from '../../../core/src/analysis/aligned-phylogeny';
+import { PHYLOGENY_LIMITS, parsePhylogenyExcludedRegions, type PhylogenyOptions } from '../../../core/src/analysis/aligned-phylogeny';
 import { parseRNAInterval } from '../../../core/src/analysis/rna-structure-experiment';
 import { DEFAULT_NON_B_DNA_OPTIONS } from '../../../core/src/analysis/non-b-dna';
 import { ActionIds } from '../../../web/src/keyboard/actionRegistry';
@@ -170,8 +170,11 @@ function PangenomeStepEditor({ draft, initial, rows, phylogeny = false, onSave, 
       { key: 'name', label: 'Phylogeny name (required; at most 200 UTF-8 bytes)', initial: priorTree?.name ?? 'Captured reference-backbone phylogeny' },
       { key: 'reference', label: 'Why are these backbone columns homologous? Source or assessment (required)', initial: priorTree?.reference ?? '' },
       { key: 'distance', label: 'Distance model (p-distance, jc69, k80 or tn93)', initial: priorTree?.options.distance ?? 'p-distance' },
-      { key: 'bootstrap', label: 'Site-bootstrap replicates (0 to disable, or 20–200)', initial: String(priorTree?.options.bootstrap ?? 0) },
-      { key: 'seed', label: 'Deterministic bootstrap seed (0–4294967295)', initial: String(priorTree?.options.seed ?? 1) });
+      { key: 'bootstrap', label: 'Bootstrap replicates (0 to disable, or 20–200)', initial: String(priorTree?.options.bootstrap ?? 0) },
+      { key: 'bootstrapBlockSize', label: `Bootstrap block size (1 = individual sites; at most ${PHYLOGENY_LIMITS.sites})`, initial: String(priorTree?.options.bootstrapBlockSize ?? 1) },
+      { key: 'seed', label: 'Deterministic bootstrap seed (0–4294967295)', initial: String(priorTree?.options.seed ?? 1) },
+      { key: 'excludedRegions', label: 'Excluded alignment regions (zero-based start:end; blank uses all eligible columns)',
+        initial: priorTree?.options.excludedRegions?.map(region => `${region.start}:${region.end}`).join(',') ?? '' });
     setSettings(next); setValues(Object.fromEntries(next.map(field => [field.key, field.initial])));
     setSettingIndex(0); setStage('settings');
   };
@@ -186,8 +189,13 @@ function PangenomeStepEditor({ draft, initial, rows, phylogeny = false, onSave, 
     const parameters = researchPangenomeParameters(members, options, annotationId ? { contentId: annotationId, geneIds } : null);
     if (phylogeny) {
       const tree = researchPhylogenyParameters(parameters, entered.name, entered.reference, {
+        ...priorTree?.options,
         distance: entered.distance as PhylogenyOptions['distance'], deletion: 'complete',
-        bootstrap: integer(entered.bootstrap, 'Bootstrap count'), seed: integer(entered.seed, 'Seed') });
+        bootstrap: integer(entered.bootstrap, 'Bootstrap count'), seed: integer(entered.seed, 'Seed'),
+        // The shared resolver omits size 1 and an empty mask, retaining the
+        // original identity of plans written before these optional policies.
+        bootstrapBlockSize: integer(entered.bootstrapBlockSize, 'Bootstrap block size'),
+        excludedRegions: parsePhylogenyExcludedRegions(entered.excludedRegions) });
       onSave({ actionId: ActionIds.OverlayPhylodynamics, parameters: analysisJson(tree) });
     } else onSave({ actionId: ActionIds.OverlayPangenomeGraph, parameters: analysisJson(parameters) });
   };
@@ -263,9 +271,14 @@ function PangenomeStepEditor({ draft, initial, rows, phylogeny = false, onSave, 
     {stage === 'settings' && field ? <>
       <Text wrap="truncate-end">{graphAlignments[alignmentIndex].label} · setting {settingIndex + 1}/{settings.length}</Text>
       <Text>{field.label}</Text>
-      <TextInput key={field.key} value={values[field.key]} onChange={value => { if (value.length <= (field.key === 'reference' ? 2000 : 256)) setValues(before => ({ ...before, [field.key]: value })); }} onSubmit={submitSetting} />
+      <TextInput key={field.key} value={values[field.key]} onChange={value => {
+        const maximum = field.key === 'excludedRegions' ? 10000 : field.key === 'reference' ? 2000 : 256;
+        if (value.length <= maximum) setValues(before => ({ ...before, [field.key]: value }));
+      }} onSubmit={submitSetting} />
       {field.key === 'terminalGaps' && <Text color={colors.textDim}>Missing ends are excluded; alleles treats terminal differences as biological variants.</Text>}
       {field.key === 'normalization' && <Text color={colors.textDim}>Circular asserts every selected sequence is a complete circle; linear annotations are refused.</Text>}
+      {field.key === 'bootstrapBlockSize' && <Text color={colors.textDim}>Larger blocks need 20–200 replicates. They wrap within consecutive retained source columns, never across exclusions or missing columns. Block size is your assumption.</Text>}
+      {field.key === 'excludedRegions' && <Text color={colors.textDim}>Use 0:10,25:30 in the full parent alignment before backbone projection. End is excluded. Clearing this field removes the mask; no automatic recombination correction is applied.</Text>}
       <Text color={colors.textDim}>Enter accepts · Shift+Tab edits the previous value · Esc discards</Text>
     </> : <>
       <Text bold>{stage === 'reference' ? 'Choose the captured reference genome'
@@ -281,7 +294,7 @@ function PangenomeStepEditor({ draft, initial, rows, phylogeny = false, onSave, 
     </>}
     {phylogeny && <>
       <Text color={colors.textDim}>Reference-gap columns excluded; complete deletion removes columns with any gaps or ambiguity.</Text>
-      <Text color={colors.textDim}>Homology is your explicit assessment. The unrooted tree and site support do not infer transfer or ancestry.</Text>
+      <Text color={colors.textDim}>Homology is your explicit assessment. The unrooted tree and resampling support do not infer transfer or ancestry.</Text>
     </>}
     <Text color={colors.textDim}>Drafting runs no analyses. Genomes and original annotations remain in the private input bundle.</Text>
   </Box>;

@@ -473,6 +473,97 @@ describe('recorded real pangenome and CDS commands', () => {
 });
 
 describe('recorded source-column exclusion policy', () => {
+  it('keeps a reviewed TN93 mask and block policy through browser plan edits and cross-frontend replay', async () => {
+    const { createBrowserResearchWorkflow, ResearchWorkflowPanel, runResearchWorker } = await import('../components/overlays/ResearchWorkflowPanel');
+    const { createElement } = await import('react');
+    const { renderToStaticMarkup } = await import('react-dom/server');
+    const controls = renderToStaticMarkup(createElement(ResearchWorkflowPanel));
+    const blockControl = controls.match(/<label>Workflow bootstrap block size \(1 = individual sites\)[\s\S]*?<\/label>/)?.[0];
+    assert(blockControl, 'the recording form must expose its block policy explicitly');
+    assert.match(blockControl, /min="1"/); assert.match(blockControl, /max="500000"/); assert.match(blockControl, /value="1"/);
+    assert.match(controls, /Workflow excluded alignment regions/);
+    // The two masked columns favor another split; the one ambiguous column
+    // separates retained runs. Column 6 alone identifies the A/B | C/D split.
+    const sequences = ['ACGTACACGTACGTNACGTACGT', 'ACGTGTACGTACGTNACGTACGT',
+      'ACGTACGCGTACGTNACGTACGT', 'ACGTGTGCGTACGTNACGTACGT'];
+    const imported = await importLocalGenomes({ name: 'masked-tree.fa',
+      text: sequences.map((sequence, index) => `>${'ABCD'[index]}\n${sequence}\n`).join('') });
+    const contentIds = imported.genomes.map(genome => genome.phage.localGenome!.contentId);
+    const pangenome = researchPangenomeParameters(contentIds,
+      { referenceId: `local-${contentIds[0]}`, alignment: 'provided', terminalGaps: 'alleles' });
+    const parameters = researchPhylogenyParameters(pangenome, 'Masked block control', 'Supplied synthetic homologous columns',
+      { distance: 'tn93', bootstrap: 20, seed: 17, bootstrapBlockSize: 4, excludedRegions: [{ start: 4, end: 6 }] });
+    const content = serializeCommandPlan({ format: 'phage-explorer-command-plan', version: 1,
+      name: 'Imported masked phylogeny', context: { bundle: exportLocalGenomeBundle(imported.genomes) },
+      commands: [{ actionId: ActionIds.OverlayPhylodynamics, parameters: analysisJson(parameters) }] });
+    const signal = new AbortController().signal;
+    const reviewed = await runResearchWorker({ type: 'plan-review', content }, signal);
+    assert.equal(reviewed.type, 'plan-reviewed');
+    if (reviewed.type !== 'plan-reviewed') throw new Error('Expected the reviewed plan');
+    const edited = await runResearchWorker({ type: 'plan-edit', content, edit: { kind: 'set-step', index: 0,
+      actionId: ActionIds.OverlayPhylodynamics, parametersText: JSON.stringify(reviewed.plan.commands[0].parameters, null, 2) } }, signal);
+    assert.equal(edited.type, 'plan-reviewed');
+    if (edited.type !== 'plan-reviewed') throw new Error('Expected the edited plan');
+    assert.equal(serializeCommandPlan(edited.plan), content, 'opening and saving an imported plan retains every original setting and source');
+    for (const options of [
+      { ...parameters.options, bootstrapBlockSize: 0 },
+      { ...parameters.options, bootstrap: 0 },
+      { ...parameters.options, excludedRegions: [{ start: 6, end: 4 }] },
+    ]) await assert.rejects(runResearchWorker({ type: 'plan-edit', content, edit: { kind: 'set-step', index: 0,
+      actionId: ActionIds.OverlayPhylodynamics, parametersText: JSON.stringify({ ...parameters, options }) } }, signal));
+    const recorded = await runResearchWorker({ type: 'plan-record', content: serializeCommandPlan(edited.plan) }, signal);
+    assert.equal(recorded.type, 'plan-recorded');
+    if (recorded.type !== 'plan-recorded') throw new Error('Expected the computed plan');
+    const archive = recorded.result.allResultsJson;
+    const record = workflowAnalysisAt(await parseWorkflowResults(archive), 1);
+    const experiment = await replayAlignedPhylogenyExperiment(serializeAnalysisRecord(record));
+    assert.deepEqual(experiment.options, parameters.options);
+    assert.equal(experiment.record.method.version, '6.0.0');
+    assert.deepEqual(experiment.pangenome!.retainedAlignmentColumns,
+      [0, 1, 2, 3, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18, 19, 20, 21, 22]);
+    assert.deepEqual(experiment.pangenome!.regionExclusions!.parentColumns, [4, 5]);
+    assert.equal(experiment.result.usedSites, 20);
+    assert.deepEqual(experiment.result.blockResampling, { method: 'stratified-circular-block', coordinates: 'source-alignment',
+      requestedBlockSize: 4, runs: [{ start: 0, end: 4, blockSize: 4 }, { start: 6, end: 14, blockSize: 4 }, { start: 15, end: 23, blockSize: 4 }],
+      blocksPerReplicate: 5, truncatedBlocksPerReplicate: 0, fixedRuns: 1, fixedSites: 4 });
+    const pair = experiment.result.tn93Comparisons!.find(pair => [pair.taxonA, pair.taxonB].includes(`local-${contentIds[0]}`)
+      && [pair.taxonA, pair.taxonB].includes(`local-${contentIds[2]}`))!;
+    assert.deepEqual(pair.pooledBaseCounts, { A: 9, C: 10, G: 11, T: 10 });
+    assert.equal(pair.purineTransitions, 1); assert.equal(pair.pyrimidineTransitions, 0); assert.equal(pair.transversions, 0);
+    // Independently enumerating the two variable-run starts (draws 5r+2/5r+3)
+    // finds column 6 in 15/20 replicates at seed 17; other sampled sites agree.
+    assert.deepEqual(experiment.result.bootstrap, { requested: 20, completed: 20, saturated: 0, missingComposition: 0, supportAvailable: true });
+    assert.equal(experiment.result.splits.length, 1);
+    assert.equal(experiment.result.splits[0].bootstrapCount, 15); assert.equal(experiment.result.splits[0].support, .75);
+    const split = new Set(experiment.result.splits[0].side);
+    assert([[contentIds[0], contentIds[1]], [contentIds[2], contentIds[3]]].some(group => group.every(id => split.has(`local-${id}`))));
+
+    const { useLocalGenomes } = await import('../db/local-genomes');
+    const before = useLocalGenomes.getState();
+    useLocalGenomes.setState({ genomes: imported.genomes, requestedId: null });
+    const binding = createBrowserResearchWorkflow(async () => assert.fail('A tree command must not navigate'));
+    binding.activate();
+    try {
+      await binding.workflow.loadResultsAndReview(archive, signal);
+      assert.equal(await binding.workflow.verifyCompleteResults(archive), archive);
+      const native = await runTerminalResearchWorker({ type: 'replay', content: recorded.result.tapeJson,
+        repetitions: 1, exportAnalysis: false, captureResults: true }, signal);
+      assert.equal(native.type, 'replayed');
+      if (native.type !== 'replayed') throw new Error('Expected native replay');
+      assert.equal(native.allResultsJson, archive);
+      const changed = parseCommandTape(recorded.result.tapeJson);
+      (changed.commands[0].parameters as unknown as ResearchPhylogenyParameters).options.bootstrapBlockSize = 2;
+      binding.workflow.load(serializeCommandTape(changed));
+      await assert.rejects(binding.workflow.commands.replay(), /differs/);
+      assert.equal(binding.workflow.getSnapshot().result, null);
+    } finally { binding.dispose(); useLocalGenomes.setState(before); }
+    const legacy = researchPhylogenyParameters(pangenome, parameters.name, parameters.reference,
+      { distance: 'tn93', bootstrap: 20, seed: 17 });
+    assert.deepEqual(researchPhylogenyParameters(pangenome, parameters.name, parameters.reference,
+      { ...legacy.options, bootstrapBlockSize: 1, excludedRegions: [] }), legacy,
+    'explicit individual-site and empty-mask form controls keep the legacy command shape');
+  }, 30000);
+
   it('retains a canonical mask in captured commands, native replay, and complete evidence', async () => {
     const f = await phylogenyFixture();
     const parameters = researchPhylogenyParameters(f.pangenome, f.parameters.name, f.parameters.reference,

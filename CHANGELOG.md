@@ -6,6 +6,17 @@ All notable changes to [Phage Explorer](https://github.com/Dicklesworthstone/pha
 
 ## Unreleased
 
+### Preserve scientific settings when editing phylogeny workflows
+
+- Author and edit excluded alignment regions and source-aware bootstrap block
+  sizes in both browser and terminal workflow editors, including TN93 correction.
+- Repair terminal editing that silently discarded imported masks and block sizes.
+  Unchanged legacy steps preserve omitted defaults; explicit edits can clear a
+  mask or restore independent-site sampling without changing unrelated options.
+- Verify retained columns, original-coordinate sampling runs, distance counts and
+  bootstrap support through native editing, recording and numerical replay.
+  [Block-bootstrap behavior and commands](README.md#bootstrap-consecutive-alignment-blocks).
+
 ### Quantitative plaque-count host-range efficiency
 
 - Calculate titers and efficiency of plating from original plate counts,

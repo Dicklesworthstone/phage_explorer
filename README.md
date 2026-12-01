@@ -1593,9 +1593,12 @@ The experiment and TSV exports include the requested and effective block sizes,
 exact run boundaries, shortened draws, and sites whose weights stay fixed because
 their entire run fits in one block. A design in which every run is fixed is
 rejected. Rooting, ancestral analysis, and temporal replay preserve the complete
-parent sampling policy. This option is available in the aligned-DNA workbench
-and standalone/native phylogeny commands; the research-workflow recorder retains
-its existing site-bootstrap command contract.
+parent sampling policy. The browser and terminal research-workflow editors also
+author and edit the block size and excluded regions, including TN93 distance
+correction. Reopening and saving an imported phylogeny step preserves these
+scientific settings. Saving an unchanged legacy step keeps omitted defaults
+omitted, preserving its command identity; choosing block size `1` or clearing
+the region control explicitly removes that optional policy.
 
 The circular sampling convention follows the idea documented by
 [PHYLIP Seqboot](https://phylipweb.github.io/phylip/doc/seqboot.html), with explicit
