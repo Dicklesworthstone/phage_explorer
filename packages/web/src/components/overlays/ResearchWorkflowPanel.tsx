@@ -130,7 +130,8 @@ export function createBrowserResearchWorkflow(selectPhage: (index: number) => Pr
   const workflow = new ResearchWorkflow({ view: ActionIds.NavGoto, repeats: ActionIds.OverlayRepeats, codons: ActionIds.OverlayCodonAdaptation,
     pangenome: ActionIds.OverlayPangenomeGraph, phylogeny: ActionIds.OverlayPhylodynamics, gcSkew: ActionIds.OverlayGCSkew,
     dotPlot: ActionIds.OverlayDotPlot, comparison: ActionIds.OverlayComparison, digest: ActionIds.OverlayGel, mosaic: ActionIds.OverlayMosaicRadar,
-    spacers: ActionIds.OverlayCRISPR, rna: ActionIds.OverlayRNAStructure, synteny: ActionIds.OverlaySynteny, nonB: ActionIds.OverlayNonBDNA }, {
+    spacers: ActionIds.OverlayCRISPR, rna: ActionIds.OverlayRNAStructure, synteny: ActionIds.OverlaySynteny, nonB: ActionIds.OverlayNonBDNA,
+    experiment: ActionIds.ResearchReplayExperiment }, {
     genomes: () => useLocalGenomes.getState().genomes,
     bundle: () => exportLocalGenomeBundle(useLocalGenomes.getState().genomes),
     parseBundle: async (content, signal) => {
@@ -232,6 +233,17 @@ export function createBrowserResearchWorkflow(selectPhage: (index: number) => Pr
     codons: async (genome, geneId, signal) => {
       const response = await runResearchWorker({ type: 'codons', genome, geneId }, signal);
       if (response.type !== 'analysis') throw new Error('Expected CDS analysis evidence.');
+      return response.record;
+    },
+    experiment: async (recordJson, signal) => {
+      const response = await runResearchWorker({ type: 'experiment-replay', content: recordJson, format: 'none' }, signal);
+      if (response.type !== 'experiment-replayed') throw new Error('Expected recomputed captured experiment evidence.');
+      const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(recordJson));
+      if (signal.aborted) throw new DOMException('Cancelled', 'AbortError');
+      const inputSha256 = Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, '0')).join('');
+      if (response.inputSha256 !== inputSha256 || response.exportText !== null) {
+        throw new Error('Captured experiment reply differs from the original input bytes or requested output.');
+      }
       return response.record;
     },
     referenceCodons: async (genome, referenceText, options, signal) => {
@@ -713,10 +725,10 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
       name: `${state.tape.name.slice(0, 104)} (editable copy)` }, true));
   };
   const createPlan = () => {
-    if (planLocked || planDirty || !genomes.length) return;
+    if (planLocked || planDirty) return;
     invoke(() => changePlan({ type: 'plan-review', content: serializeCommandPlan({
       format: 'phage-explorer-command-plan', version: 1, name: 'Private analysis plan',
-      context: { bundle: exportLocalGenomeBundle(genomes) }, commands: [],
+      context: { bundle: genomes.length ? exportLocalGenomeBundle(genomes) : null }, commands: [],
     }) }, true));
   };
   const preparePlanGenomes = async () => {
@@ -888,25 +900,36 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
   };
   return <section aria-label="Saved research workflows" style={{ borderTop: '1px solid var(--color-border)', paddingTop: '1rem', display: 'grid', gap: '.7rem' }}>
     <h3>Saved research workflows</h3>
-    <ResearchExperimentPanel disabled={busy || active} />
-    <p>Record explicit navigation, complete genome comparisons, annotation-order synteny, RNA pairing intervals, self/pairwise dot plots, restriction digests, mosaic reference similarity, sourced spacer comparisons, GC skew, repeats, reference-backed or illustrative single-genome CDS, multi-genome pangenomes and their linked phylogenies below, save their private inputs, and replay with fresh result verification. Actions in other panels are not recorded. Import every required query and reference genome before starting; nothing is uploaded.</p>
+    <ResearchExperimentPanel disabled={busy} workflowActions={[
+      { label: 'Run and record captured experiment', disabled: busy || !active,
+        run: recordJson => {
+          if (busy || workflow.commands.getSnapshot().mode !== 'recording') return;
+          // Own the operation in this click so closing the panel cancels it.
+          const task = workflow.commands.dispatch(ActionIds.ResearchReplayExperiment, { recordJson });
+          invoke(() => task);
+        } },
+      { label: 'Add captured experiment to plan', disabled: !canAppendPlan,
+        run: recordJson => { if (canAppendPlan && planReview) void changePlan({ type: 'plan-edit', content: planReview.content,
+          edit: { kind: 'set-step', index: null, actionId: ActionIds.ResearchReplayExperiment, parametersText: JSON.stringify({ recordJson }) } }); } },
+    ]} />
+    <p>Compose captured standalone experiments with explicit navigation, complete genome comparisons, annotation-order synteny, RNA pairing intervals, self/pairwise dot plots, restriction digests, mosaic reference similarity, sourced spacer comparisons, GC skew, repeats, reference-backed or illustrative single-genome CDS, multi-genome pangenomes and their linked phylogenies below. Save their private inputs and replay with fresh result verification. Actions in other panels are not recorded automatically. Import required query and reference genomes before starting genome actions; an experiment-only workflow needs no genome import. Nothing is uploaded.</p>
     <SavedResearchPanel kind="workflow" suggestedName={state.tape.name} disabled={busy || active}
       capture={state.tape.commands.length && !active ? workflow.commands.export : null} restore={restoreLocal} onActivityChange={setLibraryBusy} />
     <label>Workflow name <input value={name} disabled={busy || active} onChange={event => setName(event.target.value)} /></label>
-    <div><button type="button" disabled={busy || active || !genomes.length} onClick={() => invoke(() => { workflow.start(name); setArchiveReview(null); })}>Start workflow recording</button>
+    <div><button type="button" disabled={busy || active} onClick={() => invoke(() => { workflow.start(name); setArchiveReview(null); })}>Start workflow recording</button>
       <button type="button" disabled={busy || !active} onClick={() => invoke(workflow.commands.stop)}>Stop workflow recording</button>
       <button type="button" disabled={busy || active || !state.tape.commands.length} onClick={() => invoke(() => downloadString(workflow.commands.export(), 'research-workflow.json', 'application/json'))}>Export research workflow</button></div>
     <label>Load research workflow JSON <input type="file" accept=".json,application/json" disabled={busy || active} onChange={event => { const file = event.currentTarget.files?.[0]; event.currentTarget.value = ''; void load(file); }} /></label>
     <section aria-label="Command plan authoring" style={{ border: '1px solid var(--color-border)', padding: '.75rem', display: 'grid', gap: '.5rem' }}>
       <h4>Edit and run a command plan</h4>
-      <p>A plan contains captured inputs and requested settings. Import a plan, start from your local genomes, or make an editable copy of the loaded recording.
+      <p>A plan contains captured inputs and requested settings. Import a plan, start from your local genomes or captured experiments, or make an editable copy of the loaded recording.
         Edit and save the draft before computing a new baseline. Completed results retain the exact plan that produced them. Saved views are recorded without moving the explorer.</p>
       <label>Review command plan JSON (up to 10 MiB)
         <input type="file" accept=".json,application/json" disabled={planLocked || planDirty} onChange={event => {
           const file = event.currentTarget.files?.[0]; event.currentTarget.value = ''; void loadPlan(file);
         }} /></label>
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: '.5rem' }}>
-        <button type="button" disabled={planLocked || planDirty || !genomes.length} onClick={createPlan}>New plan from local genomes</button>
+        <button type="button" disabled={planLocked || planDirty} onClick={createPlan}>{genomes.length ? 'New plan from local genomes' : 'New experiment-only plan'}</button>
         <button type="button" disabled={planLocked || planDirty || !state.tape.commands.length} onClick={forkPlan}>Make editable copy of loaded workflow</button>
       </div>
       <p>Forking preserves the original recording and omits its output expectations from the new draft.
@@ -930,14 +953,14 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
         <ul aria-label="Command plan genomes">{planReview.review.genomes.map(source => <li key={source.contentId}>
           {source.accession} · {source.bases} bases · {source.mappedFeatures} mapped features · <code style={{ overflowWrap: 'anywhere' }}>{source.contentId}</code>
         </li>)}</ul>
-        <button type="button" disabled={planLocked || planDirty} onClick={() => { void preparePlanGenomes(); }}>
+        <button type="button" disabled={planLocked || planDirty || !planReview.review.genomes.length} onClick={() => { void preparePlanGenomes(); }}>
           Prepare plan genomes for import
         </button>
         <p>If captured inputs are missing from the forms, prepare them and choose Add workflow genomes below. This imports the exact plan inputs without computing the plan.</p>
         <ol aria-label="Planned workflow commands">{planReview.review.plan.commands.map((command, index) => <li key={index}>
           {ActionRegistry[command.actionId as keyof typeof ActionRegistry]?.title ?? command.actionId}
           <details><summary>Requested parameters</summary><pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', maxHeight: '12rem', overflow: 'auto' }}>
-            {JSON.stringify(command.parameters, (key, value: unknown) => (key === 'referenceText' || key === 'libraryText') && typeof value === 'string'
+            {JSON.stringify(command.parameters, (key, value: unknown) => (key === 'referenceText' || key === 'libraryText' || key === 'recordJson') && typeof value === 'string'
               ? `[${value.length} embedded characters; preserved in the original plan]` : value, 2)}
           </pre></details>
           <div role="group" aria-label={`Edit plan step ${index + 1}`} style={{ display: 'flex', flexWrap: 'wrap', gap: '.5rem', marginBottom: '.5rem' }}>
@@ -974,9 +997,11 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
         {planDirty && <p role="status">Apply or discard the current edit before exporting, computing or replacing this plan.</p>}
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '.5rem' }}>
           <button type="button" disabled={planLocked || planDirty || planReview.review.plan.commands.length >= COMMAND_LIMITS.commands} onClick={() => {
-            setPlanStepEdit({ index: null, actionId: ActionIds.NavGoto, parametersText: JSON.stringify({
-              contentId: planReview.review.genomes[0].contentId, geneId: null, viewMode: 'dna', readingFrame: 0, scrollPosition: 0,
-            }, null, 2) }); setError(null);
+            const first = planReview.review.genomes[0];
+            setPlanStepEdit({ index: null, actionId: first ? ActionIds.NavGoto : ActionIds.ResearchReplayExperiment,
+              parametersText: JSON.stringify(first
+                ? { contentId: first.contentId, geneId: null, viewMode: 'dna', readingFrame: 0, scrollPosition: 0 }
+                : { recordJson: '' }, null, 2) }); setError(null);
           }}>Append command</button>
           <button type="button" disabled={planLocked || planDirty} onClick={() => invoke(() => downloadString(planReview.content, 'research-command-plan.json', 'application/json'))}>Export editable command plan</button>
           <button type="button" disabled={planLocked || planDirty || !planReview.review.plan.commands.length} onClick={recordPlan}>Compute command plan</button>
@@ -999,7 +1024,7 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
         <p>Both exports retain the original private genome bundle and reference inputs. No data is uploaded or saved to browser storage automatically.</p>
       </div>}
     </section>
-    {review && <div><p>{review.genomes.length} bundled genomes validated. Adding them is separate from running any recorded command.</p>
+    {review && review.genomes.length > 0 && <div><p>{review.genomes.length} bundled genomes validated. Adding them is separate from running any recorded command.</p>
       <label><input type="checkbox" checked={collisions} onChange={event => setCollisions(event.target.checked)} /> Keep distinct records with matching accessions</label>
       <button type="button" disabled={busy || active} onClick={() => invoke(() => { useLocalGenomes.getState().add(review, collisions, usePhageStore.getState().phages); setReview(null); })}>Add workflow genomes</button></div>}
     {planReview && <p>Use the forms below to add steps to <strong>{planReview.review.plan.name}</strong> without running them.
@@ -1425,7 +1450,9 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
         && parameters.method === 'reference-cai' && typeof parameters.referenceText === 'string'
         ? { ...parameters, referenceText: `[${parameters.referenceText.length} characters embedded; retained exactly in the workflow export]` }
         : parameters !== null && typeof parameters === 'object' && !Array.isArray(parameters) && typeof parameters.libraryText === 'string'
-          ? { ...parameters, libraryText: `[${parameters.libraryText.length} characters embedded; retained exactly in the workflow export]` } : parameters;
+          ? { ...parameters, libraryText: `[${parameters.libraryText.length} characters embedded; retained exactly in the workflow export]` }
+          : parameters !== null && typeof parameters === 'object' && !Array.isArray(parameters) && typeof parameters.recordJson === 'string'
+            ? { ...parameters, recordJson: `[${parameters.recordJson.length} characters embedded; retained exactly in the workflow export]` } : parameters;
       return <li key={index}>{ActionRegistry[command.actionId as keyof typeof ActionRegistry]?.title ?? command.actionId} <code>{JSON.stringify(preview)}</code></li>;
     })}</ol>
     {research.view && <p data-testid="workflow-view">Saved view: {research.view.contentId.slice(0, 12)} · {research.view.viewMode} · frame {research.view.readingFrame} · position {research.view.scrollPosition} · CDS {research.view.geneId ?? 'all'}</p>}

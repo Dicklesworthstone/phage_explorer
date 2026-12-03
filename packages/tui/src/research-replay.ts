@@ -15,8 +15,9 @@ import { WorkflowResultCollector, parseWorkflowResults } from '../../core/src/wo
 const IDS = { view: ActionIds.NavGoto, repeats: ActionIds.OverlayRepeats,
   codons: ActionIds.OverlayCodonAdaptation, pangenome: ActionIds.OverlayPangenomeGraph, phylogeny: ActionIds.OverlayPhylodynamics, gcSkew: ActionIds.OverlayGCSkew,
   dotPlot: ActionIds.OverlayDotPlot, comparison: ActionIds.OverlayComparison, digest: ActionIds.OverlayGel, mosaic: ActionIds.OverlayMosaicRadar,
-  spacers: ActionIds.OverlayCRISPR, rna: ActionIds.OverlayRNAStructure, synteny: ActionIds.OverlaySynteny, nonB: ActionIds.OverlayNonBDNA };
-const SUPPORTED: readonly string[] = [IDS.view, IDS.codons, IDS.pangenome, IDS.phylogeny, IDS.gcSkew, IDS.dotPlot, IDS.comparison, IDS.digest, IDS.mosaic, IDS.spacers, IDS.rna, IDS.synteny, IDS.nonB];
+  spacers: ActionIds.OverlayCRISPR, rna: ActionIds.OverlayRNAStructure, synteny: ActionIds.OverlaySynteny, nonB: ActionIds.OverlayNonBDNA,
+  experiment: ActionIds.ResearchReplayExperiment };
+const SUPPORTED: readonly string[] = [IDS.view, IDS.codons, IDS.pangenome, IDS.phylogeny, IDS.gcSkew, IDS.dotPlot, IDS.comparison, IDS.digest, IDS.mosaic, IDS.spacers, IDS.rna, IDS.synteny, IDS.nonB, IDS.experiment];
 const REPEAT_LIMIT = 'Legacy repeat recordings bind a browser transport and kernel implementation. Replay this tape in the browser; terminal execution will not relabel a different backend as verified.';
 export interface ReplayProgress { phase: 'inputs' | 'commands'; completed: number; total: number; actionId: string | null }
 export interface ReplayStep {
@@ -58,10 +59,11 @@ export interface ResearchRecordingResult {
 function abort(signal: AbortSignal): void {
   if (signal.aborted) throw new DOMException('Research replay cancelled.', 'AbortError');
 }
-function bundleOf(tape: CommandTape): string {
+function bundleOf(tape: CommandTape): string | null {
   const context = tape.context;
-  if (!context || typeof context !== 'object' || Array.isArray(context) || Object.keys(context).length !== 1 || typeof context.bundle !== 'string') {
-    throw new Error('Research replay requires exactly the original embedded genome bundle.');
+  if (!context || typeof context !== 'object' || Array.isArray(context) || Object.keys(context).length !== 1
+    || context.bundle !== null && typeof context.bundle !== 'string') {
+    throw new Error('Research replay requires exactly the original embedded genome bundle or explicit null.');
   }
   return context.bundle;
 }
@@ -78,20 +80,31 @@ function stepsOf(tape: CommandTape): ResearchTapeInspection['steps'] {
       reason: supported ? null : command.actionId === IDS.repeats ? REPEAT_LIMIT : 'No terminal adapter exists for this action.' };
   });
 }
-function host(bundle: string) {
+function host(bundle: string | null) {
   let genomes: LocalGenome[] = [], view: ResearchView | null = null;
   let parsed: Promise<GenomeImportResult> | null = null;
-  const parse = async (content: string, signal: AbortSignal): Promise<GenomeImportResult> => {
+  const parse = async (content: string | null, signal: AbortSignal): Promise<GenomeImportResult> => {
     abort(signal);
     if (content !== bundle) throw new Error('The replay input bundle changed.');
+    if (content === null) return { genomes: [] };
     // One parse per invocation; the adapter and host receive independent copies.
     parsed ??= importLocalGenomes({ name: 'workflow-genomes.json', text: content });
     const result = await parsed; abort(signal); return structuredClone(result);
   };
   const workflow = new ResearchWorkflow(IDS, {
-    genomes: () => genomes, bundle: () => bundle, parseBundle: parse, currentView: () => view,
+    genomes: () => genomes, bundle: () => {
+      if (bundle === null) throw new Error('This experiment-only workflow has no genome bundle.');
+      return bundle;
+    }, parseBundle: parse, currentView: () => view,
     applyView: async (next, signal) => { abort(signal); view = structuredClone(next); },
     repeats: async () => { throw new Error(REPEAT_LIMIT); },
+    experiment: async (recordJson, signal) => {
+      abort(signal);
+      const { replayAnalysisRecord } = await import('../../core/src/analysis-replay');
+      abort(signal);
+      const result = await replayAnalysisRecord(recordJson, 'none');
+      abort(signal); return result.record;
+    },
     nonB: async (request, signal) => {
       abort(signal);
       const { executeNonBDNARequest } = await import('../../core/src/analysis/non-b-dna');
@@ -210,7 +223,7 @@ export async function inspectResearchTape(content: string, signal = new AbortCon
   // Known adapters still validate the whole tape's parameter shapes. Unknown
   // actions are reported, not interpreted or executed during inspection.
   if (steps.every(step => step.supported || step.actionId === IDS.repeats)) host(bundle).workflow.load(content);
-  const parsed = await importLocalGenomes({ name: 'workflow-genomes.json', text: bundle });
+  const parsed = bundle === null ? { genomes: [] } : await importLocalGenomes({ name: 'workflow-genomes.json', text: bundle });
   abort(signal);
   const tapeSha256 = await checksum(content); abort(signal);
   return { format: 'phage-explorer-workflow-inspection', version: 1, name: tape.name, tapeSha256,

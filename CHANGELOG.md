@@ -6,6 +6,37 @@ All notable changes to [Phage Explorer](https://github.com/Dicklesworthstone/pha
 
 ## Unreleased
 
+### Compose captured experiments across research workflows
+
+- Add `research.replayExperiment` to browser/native recordings and command plans.
+  Embed each complete original analysis JSON string in `parameters.recordJson`;
+  experiment-only plans use `context.bundle: null` and require no selected genome
+  or catalog.
+- Add browser actions to record an opened experiment or append it to an editable
+  plan, and allow native drafts to combine captured experiments without imported
+  genomes. Compute each step through the shared method dispatcher, retain complete
+  results, and require equality with the original numerical evidence.
+- Preserve exact embedded text, accepted state through cancellation/rejected
+  replacement, and existing genome-source requirements for mixed plans. Apply the
+  aggregate plan/tape and result-archive limits; reproducible replay does not
+  authenticate sources or establish biological validity.
+  [Browser flow and complete CLI plan example](README.md#compose-captured-experiments-into-a-research-workflow).
+
+### Codon composition from exact annotated CDS
+
+- Add an annotated-CDS mode to the codon-bias browser panel. Reconstruct exact
+  joined/reverse-strand transcripts with codon_start, separate genetic-code
+  groups, exclude declared initiators and final stops, and report unsupported
+  annotations without inventing CDSs.
+- Count duplicate oriented transcripts once, including equivalent adjacent
+  segment representations; retain distinct copies and overlapping CDSs. Report
+  observed RSCU and GC/GC3, and leave Wright Nc unavailable for unsupported codes
+  or missing positive degeneracy-class evidence.
+- Export complete source-bound JSON and codon/coverage TSV, restore by fresh
+  computation, and support shared native/browser experiment replay. Preserve
+  accepted evidence when an imported replacement fails or is cancelled.
+  [Browser controls, native replay and limits](README.md#count-codon-usage-from-annotated-cds).
+
 ### Protein-guided codon alignments from matching CDSs
 
 - Project existing protein alignments onto matching ungapped CDS FASTAs by exact

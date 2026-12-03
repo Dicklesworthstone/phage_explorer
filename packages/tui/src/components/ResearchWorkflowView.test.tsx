@@ -72,6 +72,64 @@ function terminal(session: TerminalResearchSession, genomes: TerminalGenomeSessi
     resize: (rows: number) => { stdout.rows = rows; stdout.emit('resize'); } };
 }
 describe('Ink research workflow workspace', () => {
+  it('authors and verifies an experiment-only workflow using the real keyboard workspace with no imported genomes', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'phage-ink-captured-workflow-'));
+    const record = await createRestrictionDigestRecord('GAATTCAA', { enzymes: ['EcoRI'], topology: 'circular' },
+      { accession: 'PRIVATE.WORKFLOW.CIRCLE', source: 'local' });
+    const original = '\uFEFF\n' + JSON.stringify(record, null, 1) + '\n';
+    const file = join(directory, 'captured private.json'), output = join(directory, 'captured-workflow.json');
+    await writeFile(file, original, { flag: 'wx', mode: 0o600 });
+    const requests: string[] = [];
+    const session = new TerminalResearchSession({ run: (...args) => {
+      requests.push(args[0].type); return runTerminalResearchWorker(...args);
+    } });
+    const genomes = new TerminalGenomeSession(null, []);
+    const test = terminal(session, genomes, () => assert.fail('the workspace owns this interaction'),
+      () => assert.fail('captured experiments do not install source genomes'),
+      () => { throw new Error('An unrelated catalog genome is loading; experiment-only drafts must not capture its view.'); });
+    const press = async (key: string, expected: string) => {
+      const start = test.output().length; test.input(key);
+      try { await waitFor(() => test.output().slice(start).includes(expected)); }
+      catch (cause) { throw new Error('Expected captured-workflow stage: ' + expected + '. Last rendering: ' + test.output().slice(-1800), { cause }); }
+    };
+    try {
+      await waitFor(test.ready);
+      await press('n', 'New workflow draft name:');
+      test.input('Native captured workflow'); await new Promise(resolve => setTimeout(resolve, 30));
+      await press('\r', '0 captured genomes');
+      assert.deepEqual(session.getSnapshot().draft!.plan.context, { bundle: null });
+      await press('i', 'This draft has no captured genomes');
+      await press('o', 'Saved plan, workflow or complete archive path:');
+      test.input(file); await new Promise(resolve => setTimeout(resolve, 30));
+      await press('\r', 'Experiment integrity checked; numerical replay not run');
+      await press('a', 'Replay captured experiment');
+      assert.deepEqual(requests, [], 'Opening and appending must not run an analysis');
+      assert.deepEqual(session.getSnapshot().draft!.plan.commands, [{
+        actionId: ActionIds.ResearchReplayExperiment, parameters: { recordJson: original },
+      }]);
+      await press('e', 'Captured experiments retain their original file');
+      await press('\r', 'Captured input:');
+      assert(!test.output().includes('GAATTCAA'), 'The parameter review must keep embedded sequence bytes out of the terminal');
+      await press('\u001b', 'embedded exact inputs and results');
+      await press('c', 'Computed and recorded 1 steps');
+      await waitFor(() => session.getSnapshot().busy === null);
+      assert.equal(session.availableResults()!.provenance, 'recorded');
+      assert.deepEqual(session.analysis(1), record);
+      await press('r', 'Fresh numerical replay verified');
+      await waitFor(() => session.getSnapshot().busy === null);
+      assert.equal(session.availableResults()!.provenance, 'verified');
+      assert.deepEqual(requests, ['record', 'inspect', 'replay-results']);
+      await press('t', 'New command recording destination:');
+      test.input(output); await new Promise(resolve => setTimeout(resolve, 30));
+      await press('\r', 'Saved the accepted command recording');
+      assert.equal((parseCommandTape(await readFile(output, 'utf8')).commands[0].parameters as { recordJson: string }).recordJson, original);
+      assert.equal(await readFile(file, 'utf8'), original);
+      assert.equal(genomes.getSnapshot().localCount, 0);
+      assert.equal(genomes.getSnapshot().review, null);
+      assert.equal(session.getSnapshot().experiment!.verified, null);
+    } finally { test.ui.unmount(); session.cancel(); await genomes.close(); }
+  });
+
   it('opens a selected workflow result directly as standalone evidence from results and field views', async () => {
     const f = await fixture(), requests: string[] = [];
     const session = new TerminalResearchSession({ run: (...args) => {

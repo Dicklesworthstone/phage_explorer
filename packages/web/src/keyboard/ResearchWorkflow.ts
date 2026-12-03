@@ -32,7 +32,7 @@ import { SYNTENY_EXPERIMENT_METHOD, SYNTENY_EXPERIMENT_PARAMETERS, validateSynte
   type SyntenyExperimentInput } from '../../../comparison/src/synteny-experiment';
 
 export interface ResearchView extends LocalGenomeView { geneId: number | null }
-export interface ResearchActionIds { view: string; repeats: string; codons: string; pangenome?: string; phylogeny?: string; gcSkew?: string; dotPlot?: string; comparison?: string; synteny?: string; digest?: string; mosaic?: string; spacers?: string; rna?: string; nonB?: string }
+export interface ResearchActionIds { view: string; repeats: string; codons: string; pangenome?: string; phylogeny?: string; gcSkew?: string; dotPlot?: string; comparison?: string; synteny?: string; digest?: string; mosaic?: string; spacers?: string; rna?: string; nonB?: string; experiment?: string }
 export interface ResearchPangenomeParameters {
   contentIds: string[];
   options: AlignmentGraphOptions;
@@ -70,6 +70,24 @@ export interface ResearchEnvironment {
   spacers?: (genome: SpacerGenome, library: SpacerLibrary, options: SpacerSearchOptions, signal: AbortSignal) => Promise<AnalysisRecord>;
   rna?: (request: RNAStructureRequest, signal: AbortSignal) => Promise<AnalysisRecord>;
   nonB?: (request: NonBDNARequest, signal: AbortSignal) => Promise<AnalysisRecord>;
+  /** Recompute through the shared standalone dispatcher in an owned worker. */
+  experiment?: (recordJson: string, signal: AbortSignal) => Promise<AnalysisRecord>;
+}
+/** Captured experiments carry their own exact inputs, settings and references.
+ * No filename, network lookup, nested command tape or mutable explorer state is
+ * interpreted. The original JSON remains byte-for-byte in the recorded command.
+ */
+export interface ResearchExperimentParameters { recordJson: string }
+export function validateResearchExperiment(value: CommandValue): void {
+  fields(value, ['recordJson']);
+  if (typeof value.recordJson !== 'string' || !value.recordJson.trim()
+    || value.recordJson.length > COMMAND_LIMITS.bytes
+    || new TextEncoder().encode(value.recordJson).length > COMMAND_LIMITS.bytes) {
+    throw new Error('Supply a complete captured analysis JSON within the 10 MiB workflow limit.');
+  }
+  // Reuse the existing synchronous shape/bounds check. Checksums and numerical
+  // recomputation remain mandatory in prepare; inspection never certifies them.
+  serializeAnalysisRecord(JSON.parse(value.recordJson.replace(/^\uFEFF/, '')) as AnalysisRecord);
 }
 /** Whole-genome motif scans bind all effective settings and their captured source. */
 export interface ResearchNonBParameters { contentId: string; options: NonBDNAOptions }
@@ -846,10 +864,29 @@ export class ResearchWorkflow {
         return this.result(saved.record, [genome], signal);
       },
     });
+    if ((ids.experiment === undefined) !== (environment.experiment === undefined)) throw new Error('Captured experiment action and executor must be supplied together.');
+    if (ids.experiment !== undefined) adapters.set(ids.experiment, {
+      validate: validateResearchExperiment,
+      prepare: async (parameters, signal) => {
+        const { recordJson } = parameters as unknown as ResearchExperimentParameters;
+        const submitted = await parseAnalysisRecord(recordJson.replace(/^\uFEFF/, ''));
+        abort(signal);
+        const expected = serializeAnalysisRecord(submitted);
+        const recomputed = await environment.experiment!(recordJson, signal);
+        abort(signal);
+        // The parent accepts only the complete record that was submitted. A
+        // different valid reply, changed metadata or rehashed wrong result
+        // cannot be recorded as this experiment's successfully verified output.
+        if (serializeAnalysisRecord(recomputed) !== expected) {
+          throw new Error('Captured experiment replay differs from its exact input, method, settings or complete result.');
+        }
+        return this.result(recomputed, [], signal);
+      },
+    });
     if (adapters.size !== 3 + Number(ids.pangenome !== undefined) + Number(ids.gcSkew !== undefined)
       + Number(ids.dotPlot !== undefined) + Number(ids.comparison !== undefined) + Number(ids.digest !== undefined) + Number(ids.mosaic !== undefined)
       + Number(ids.spacers !== undefined) + Number(ids.rna !== undefined) + Number(ids.phylogeny !== undefined)
-      + Number(ids.synteny !== undefined) + Number(ids.nonB !== undefined)) throw new Error('Research actions must use distinct canonical IDs.');
+      + Number(ids.synteny !== undefined) + Number(ids.nonB !== undefined) + Number(ids.experiment !== undefined)) throw new Error('Research actions must use distinct canonical IDs.');
     this.commands = new CommandSession(adapters, (context, signal) => this.validateContext(context, signal));
     this.commands.subscribe(() => {
       this.commandRevision++;
@@ -983,7 +1020,11 @@ export class ResearchWorkflow {
   }
   private async validateContext(context: CommandValue, signal: AbortSignal): Promise<void> {
     fields(context, ['bundle']);
-    if (typeof context.bundle !== 'string') throw new Error('A portable local-genome input bundle is required.');
+    if (context.bundle !== null && typeof context.bundle !== 'string') throw new Error('A portable local-genome input bundle or explicit null is required.');
+    if (context.bundle === null) {
+      this.expectedBundle = null; this.expectedGenomes = [];
+      abort(signal); return;
+    }
     if (this.expectedBundle !== context.bundle) {
       const parsed = await this.environment.parseBundle(context.bundle, signal);
       abort(signal);
@@ -1057,8 +1098,9 @@ export class ResearchWorkflow {
     });
   }
   start = (name: string): void => {
-    if (!this.environment.genomes().length) throw new Error('Add local genomes before recording a workflow.');
-    this.commands.start(name, { bundle: this.environment.bundle() });
+    const hasGenomes = this.environment.genomes().length > 0;
+    if (!hasGenomes && !this.environment.experiment) throw new Error('Add local genomes before recording a workflow.');
+    this.commands.start(name, { bundle: hasGenomes ? this.environment.bundle() : null });
     this.expectedBundle = null; this.expectedGenomes = [];
     this.history = []; this.historyIndex = -1;
     this.publish({ view: null, result: null, lastAnalysis: null });
@@ -1067,7 +1109,7 @@ export class ResearchWorkflow {
   load = (content: string): void => {
     const tape = parseCommandTape(content);
     fields(tape.context, ['bundle']);
-    if (typeof tape.context.bundle !== 'string') throw new Error('Workflow has no input bundle.');
+    if (tape.context.bundle !== null && typeof tape.context.bundle !== 'string') throw new Error('Workflow has no input bundle or explicit null.');
     this.commands.load(content);
     this.expectedBundle = null; this.expectedGenomes = [];
     this.history = []; this.historyIndex = -1;
@@ -1078,8 +1120,8 @@ export class ResearchWorkflow {
     const revision = this.commandRevision;
     const tape = parseCommandTape(content);
     fields(tape.context, ['bundle']);
-    if (typeof tape.context.bundle !== 'string') throw new Error('Workflow has no input bundle.');
-    const parsed = await this.environment.parseBundle(tape.context.bundle, signal);
+    if (tape.context.bundle !== null && typeof tape.context.bundle !== 'string') throw new Error('Workflow has no input bundle or explicit null.');
+    const parsed = tape.context.bundle === null ? { genomes: [] } : await this.environment.parseBundle(tape.context.bundle, signal);
     abort(signal);
     if (revision !== this.commandRevision) throw new DOMException('Workflow changed during source review.', 'AbortError');
     this.load(content);
@@ -1088,8 +1130,8 @@ export class ResearchWorkflow {
   bundledInputs = async (signal: AbortSignal): Promise<GenomeImportResult> => {
     const context = this.commands.getSnapshot().tape.context;
     fields(context, ['bundle']);
-    if (typeof context.bundle !== 'string') throw new Error('Workflow has no input bundle.');
-    const parsed = await this.environment.parseBundle(context.bundle, signal);
+    if (context.bundle !== null && typeof context.bundle !== 'string') throw new Error('Workflow has no input bundle or explicit null.');
+    const parsed = context.bundle === null ? { genomes: [] } : await this.environment.parseBundle(context.bundle, signal);
     abort(signal); return parsed;
   };
   /** Undo/redo emits another absolute canonical navigation command when recording. */

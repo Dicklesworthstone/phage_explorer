@@ -85,6 +85,7 @@ export const ActionIds = {
   OverlayGpuWasmBenchmark: 'overlay.gpuWasmBenchmark',
   OverlayCollaboration: 'overlay.collaboration',
   AnalysisGenomicSignatureRecenter: 'analysis.genomicSignature.recenter',
+  ResearchReplayExperiment: 'research.replayExperiment',
   HelpToggleDetail: 'help.toggleDetail',
   EducationToggleBeginnerMode: 'education.toggleBeginnerMode',
   EducationStartTour: 'education.startTour',
@@ -162,6 +163,13 @@ export interface ActionDefinition {
 // NOTE: This is a foundational set. Additional actions will be added as
 // hotkeys are migrated to the registry.
 export const ActionRegistry: Record<ActionId, ActionDefinition> = {
+  [ActionIds.ResearchReplayExperiment]: {
+    id: ActionIds.ResearchReplayExperiment,
+    title: 'Replay captured experiment',
+    category: 'Analysis',
+    description: 'Recompute an embedded standalone analysis as a recorded workflow step',
+    defaultShortcut: [], scope: 'contextual', surfaces: ['web', 'tui'],
+  },
   [ActionIds.OverlayGenomeImport]: {
     id: ActionIds.OverlayGenomeImport,
     title: 'Local genomes: import or export',

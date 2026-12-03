@@ -163,8 +163,8 @@ export class TerminalResearchSession {
   private async prepareDraft(content: string, signal: AbortSignal, capturedView?: ResearchView | null): Promise<PreparedDraft> {
     const plan = validateResearchPlan(content);
     // validateResearchPlan requires exactly this embedded-bundle context.
-    const bundle = (plan.context as { bundle: string }).bundle;
-    const parsed = await cancellable(this.parseBundle(bundle, signal), signal);
+    const bundle = (plan.context as { bundle: string | null }).bundle;
+    const parsed = bundle === null ? { genomes: [] } : await cancellable(this.parseBundle(bundle, signal), signal);
     check(signal);
     const genomes = structuredClone(parsed.genomes);
     const sources = genomes.map(genome => ({ contentId: genome.phage.localGenome!.contentId,
@@ -177,7 +177,14 @@ export class TerminalResearchSession {
       : first?.actionId === ActionIds.NavGoto ? first.parameters as unknown as ResearchView : null;
     const draft = { plan, sources, initialView: initialView ? structuredClone(initialView) : null };
     for (const [index, step] of plan.commands.entries()) {
-      try { this.validateStep(draft, step, genomes); }
+      try {
+        this.validateStep(draft, step, genomes);
+        if (step.actionId === ActionIds.ResearchReplayExperiment) {
+          const { recordJson } = step.parameters as { recordJson: string };
+          await cancellable(parseAnalysisRecord(recordJson.replace(/^\uFEFF/, '')), signal);
+          check(signal);
+        }
+      }
       catch (cause) { throw new Error(`Step ${index + 1}: ${cause instanceof Error ? cause.message : String(cause)}`); }
     }
     return { draft, genomes };
@@ -209,12 +216,13 @@ export class TerminalResearchSession {
   /** Capture originals and view once. Later explorer navigation/imports cannot
    * relabel this draft; existing accepted results survive a failed new draft.
    */
-  createDraft = async (name: string, bundle: string, view: ResearchView | null = null): Promise<boolean> => {
+  createDraft = async (name: string, bundle: string | null, view: ResearchView | null = null): Promise<boolean> => {
     const operation = this.begin('drafting'), signal = operation.controller.signal;
     try {
       const initialView = view ? structuredClone(view) : null;
       const prepared = await this.prepareDraft(serializeCommandPlan({ format: 'phage-explorer-command-plan', version: 1,
         name, context: { bundle }, commands: initialView ? [{ actionId: ActionIds.NavGoto, parameters: analysisJson(initialView) }] : [] }), signal, initialView);
+      check(signal);
       if (!this.current(operation)) return false;
       this.reviewDraft(prepared, 'Draft captured the accepted private inputs' + (initialView ? ' and selected view' : '')
         + '. No analyses have run; previous accepted results are unchanged.');
@@ -225,7 +233,7 @@ export class TerminalResearchSession {
   private editableDraft(): TerminalResearchDraft {
     if (this.operation) throw new Error('Finish or cancel active work before editing the draft.');
     if (this.draftReplacement) throw new Error('Accept or discard the reviewed draft replacement before editing.');
-    if (!this.state.draft) throw new Error('Create a named draft from accepted private genomes first.');
+    if (!this.state.draft) throw new Error('Create a named workflow draft first.');
     return this.state.draft;
   }
   private draftGenome(contentId: string, genomes = this.draftGenomes): LocalGenome {
@@ -240,9 +248,11 @@ export class TerminalResearchSession {
   private validateStep(draft: TerminalResearchDraft, step: TerminalResearchStep, genomes = this.draftGenomes): void {
     const supported: readonly string[] = [ActionIds.NavGoto, ActionIds.OverlayGCSkew, ActionIds.OverlayRepeats,
       ActionIds.OverlayCodonAdaptation, ActionIds.OverlayGel, ActionIds.OverlayDotPlot, ActionIds.OverlayPangenomeGraph,
-      ActionIds.OverlayRNAStructure, ActionIds.OverlayMosaicRadar, ActionIds.OverlayCRISPR, ActionIds.OverlayPhylodynamics, ActionIds.OverlayComparison, ActionIds.OverlaySynteny, ActionIds.OverlayNonBDNA];
-    if (!supported.includes(step.actionId)) throw new Error('This draft editor supports view, GC-skew, exact repeats, codons, digest, dot-plot, complete comparison, annotation synteny, pangenome, phylogeny, RNA, non-B DNA, mosaic and sourced spacer commands.');
+      ActionIds.OverlayRNAStructure, ActionIds.OverlayMosaicRadar, ActionIds.OverlayCRISPR, ActionIds.OverlayPhylodynamics, ActionIds.OverlayComparison, ActionIds.OverlaySynteny, ActionIds.OverlayNonBDNA,
+      ActionIds.ResearchReplayExperiment];
+    if (!supported.includes(step.actionId)) throw new Error('This draft editor supports view, GC-skew, exact repeats, codons, digest, dot-plot, complete comparison, annotation synteny, pangenome, phylogeny, RNA, non-B DNA, mosaic, sourced spacers and captured experiments.');
     validateResearchPlan(serializeCommandPlan({ ...draft.plan, commands: [step] }));
+    if (step.actionId === ActionIds.ResearchReplayExperiment) return;
     if (step.actionId === ActionIds.OverlayMosaicRadar) {
       const parameters = step.parameters as unknown as ResearchMosaicParameters;
       const sources = [parameters.queryContentId, ...parameters.referenceContentIds].map(id => {
@@ -361,6 +371,14 @@ export class TerminalResearchSession {
     }
     this.updateDraft(draft, commands);
   };
+  /** Append the inspected original bytes. Numerical verification happens when
+   * recording or replaying the draft, independently of standalone verification.
+   */
+  appendExperiment = (): void => {
+    const experiment = this.state.experiment;
+    if (!experiment) throw new Error('Open a standalone experiment before adding it to the draft.');
+    this.setStep({ actionId: ActionIds.ResearchReplayExperiment, parameters: { recordJson: experiment.json } });
+  };
   moveStep = (index: number, direction: -1 | 1): void => {
     const draft = this.editableDraft(), commands = [...draft.plan.commands];
     if (!Number.isSafeInteger(index) || index < 0 || index >= commands.length || direction !== -1 && direction !== 1) throw new Error('Select a draft step and an adjacent position.');
@@ -406,14 +424,15 @@ export class TerminalResearchSession {
     const operation = this.begin('reading'), signal = operation.controller.signal;
     try {
       path(filePath);
-      const content = await readInput(filePath, signal, WORKFLOW_RESULTS_LIMITS.bytes);
-      const envelope: unknown = JSON.parse(content.replace(/^\uFEFF/, ''));
+      const original = await readInput(filePath, signal, WORKFLOW_RESULTS_LIMITS.bytes, true);
+      const content = original.replace(/^\uFEFF/, '');
+      const envelope: unknown = JSON.parse(content);
       if (envelope && typeof envelope === 'object' && 'format' in envelope
         && envelope.format === 'phage-explorer-analysis') {
-        const record = await cancellable(parseAnalysisRecord(content.replace(/^\uFEFF/, '')), signal);
+        const record = await cancellable(parseAnalysisRecord(content), signal);
         check(signal);
         if (!this.current(operation)) return false;
-        this.publish({ experiment: { record, json: content, verified: null },
+        this.publish({ experiment: { record, json: original, verified: null },
           notice: 'Opened standalone experiment: integrity checked, numerical replay not run. Captured inputs remain private; workflow drafts, recordings and results are unchanged.' });
         return true;
       }

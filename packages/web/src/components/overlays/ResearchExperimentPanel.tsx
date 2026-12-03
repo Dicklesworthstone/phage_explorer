@@ -7,7 +7,10 @@ import { SavedResearchPanel } from './SavedResearchPanel';
 /** This workspace opens portable AnalysisRecord JSON without admitting genomes,
  * replaying a command tape, or trusting method-specific display structures.
  */
-export function ResearchExperimentPanel({ disabled = false }: { disabled?: boolean }): React.ReactElement {
+export function ResearchExperimentPanel({ disabled = false, workflowActions = [] }: {
+  disabled?: boolean;
+  workflowActions?: Array<{ label: string; disabled: boolean; run: (content: string) => void }>;
+}): React.ReactElement {
   const session = useMemo(() => new ResearchExperimentSession(), []);
   const state = useSyncExternalStore(session.subscribe, session.getSnapshot, session.getSnapshot);
   const [libraryBusy, setLibraryBusy] = useState(false);
@@ -82,6 +85,17 @@ export function ResearchExperimentPanel({ disabled = false }: { disabled?: boole
         {experiment.verified?.formats.includes('tsv') && <button type="button" disabled={locked} onClick={() => exportRecord('tsv')}>Export verified experiment TSV</button>}
         {experiment.verified?.formats.includes('fasta') && <button type="button" disabled={locked} onClick={() => exportRecord('fasta')}>Export verified experiment FASTA</button>}
       </div>
+      {workflowActions.length > 0 && <section aria-label="Use captured experiment in workflow">
+        <h5>Compose this experiment with other analyses</h5>
+        <p>Add the exact original file as a workflow step. Running the step recomputes its supported method and checks the complete
+          saved result. Sequence analyses, measured assays, protein evidence and host models can share one ordered workflow.
+          Each experiment uses its own embedded inputs; the explorer selection does not supply or replace them.
+          The complete plan or recording must fit 10 MiB, including every embedded file.</p>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '.5rem' }}>
+          {workflowActions.map(action => <button type="button" key={action.label}
+            disabled={locked || action.disabled} onClick={() => action.run(experiment.content)}>{action.label}</button>)}
+        </div>
+      </section>}
       {experiment.verified && <p>Available projections for this method: {experiment.verified.formats.map(format => format.toUpperCase()).join(', ')}.
         TSV and FASTA exports rerun the shared method and verify the complete record before preparing the projection.</p>}
     </div>}

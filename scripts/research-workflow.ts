@@ -269,7 +269,7 @@ inspect reparses embedded inputs and reports action support; no analyses run.
 record creates a NEW recording from a version-1 phage-explorer-command-plan.
 Plans contain name, context: {bundle: ORIGINAL_GENOME_BUNDLE_JSON}, and ordered
 commands with only actionId and parameters. Use the existing canonical action IDs
-and explicit content IDs/settings; expected results, file paths, shell commands,
+and explicit content IDs/settings; command output expectations, file paths, shell commands,
 implicit genome selection and nested execution are not supported. The whole plan
 is validated before any computation. Recorded tapes cannot be used as plans.
 Each command is computed through the same adapters as browser recording/replay;
@@ -278,6 +278,19 @@ normal portable command tape that the browser and replay command can verify.
 This is fresh authoring, not replay verification. All commands must finish before
 the output is created; a failed command produces no partial tape or success report.
 Plans and the completed tape must each fit 10 MiB; allow room for recorded outputs.
+
+Captured standalone experiments can be composed with genome actions using
+action research.replayExperiment and parameters {recordJson: EXACT_ANALYSIS_JSON}.
+Each step embeds its original analysis file, freshly recomputes its supported
+method, and checks the complete result and captured inputs before acceptance.
+The same standalone replay methods are available, including measured assays,
+protein evidence, host flux models and dated trees. Unsupported methods fail at
+their step; no filename, URL, command tape or arbitrary code is executed.
+Experiment-only plans use context: {bundle: null}; genome actions still require
+their original embedded genome bundle. The browser standalone panel and terminal
+workspace (open experiment, then A) can add these steps to editable plans.
+Original records, including private measurements and references, remain embedded
+in every exported tape and complete results archive.
 
 replay recomputes every supported command and checks its recorded output identity.
 Supported: saved navigation, reference-backed and legacy illustrative codon analysis,
@@ -1059,7 +1072,8 @@ export async function runTerminalResearchWorker(request: TerminalResearchRequest
   });
 }
 /** Shared by headless commands and the interactive terminal research workspace. */
-export async function readInput(path: string, signal: AbortSignal, limit = COMMAND_LIMITS.bytes): Promise<string> {
+export async function readInput(path: string, signal: AbortSignal, limit = COMMAND_LIMITS.bytes,
+  preserveByteOrderMark = false): Promise<string> {
   abort(signal);
   const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK);
   try {
@@ -1074,7 +1088,7 @@ export async function readInput(path: string, signal: AbortSignal, limit = COMMA
       if (!bytesRead) break; offset += bytesRead;
     }
     if (offset > limit) throw new Error(`Workflow input exceeds ${limit / 1024 / 1024} MiB.`);
-    abort(signal); return new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, offset));
+    abort(signal); return new TextDecoder('utf-8', { fatal: true, ignoreBOM: preserveByteOrderMark }).decode(bytes.subarray(0, offset));
   } finally { await file.close(); }
 }
 /** Exclusive creation preserves existing files, including symlink destinations. */
@@ -1153,7 +1167,7 @@ export async function executeWorkflowCommand(command: Exclude<WorkflowCommand, {
     const proteinInput = command.type === 'inspect-protein-reference' || command.type === 'analyze-protein-structure';
     const attachmentInput = command.type === 'analyze-attachment' || command.type === 'analyze-excision';
     const content = await readInput(command.input, signal, attachmentInput ? ATTACHMENT_LIMITS.inputBytes : command.type === 'fit-stability' ? INACTIVATION_LIMITS.bytes : proteinInput ? PROTEIN_STRUCTURE_LIMITS.referenceBytes
-      : archiveInput ? WORKFLOW_RESULTS_LIMITS.bytes : COMMAND_LIMITS.bytes);
+      : archiveInput ? WORKFLOW_RESULTS_LIMITS.bytes : COMMAND_LIMITS.bytes, command.type === 'replay-experiment');
     const request: TerminalResearchRequest = command.type === 'inspect' || command.type === 'inspect-genomes' || command.type === 'inspect-mosaic' || command.type === 'inspect-protein-reference' || command.type === 'replay-results' || command.type === 'inspect-results' || command.type === 'fit-growth' || command.type === 'fit-pfu-growth' || command.type === 'fit-stability' ? { type: command.type, content }
       : command.type === 'analyze-attachment' || command.type === 'analyze-excision' ? { type: command.type, content, options: command.options }
       : command.type === 'inspect-rna' ? { type: 'inspect-rna', content, contentId: command.contentId, geneId: command.geneId }

@@ -626,8 +626,8 @@ export function ResearchWorkflowView({ session, genomes, onReturn, onReviewGenom
       // exact bytes in the plan/export, never in the terminal's parameter view.
       const display = parameters && typeof parameters === 'object' && !Array.isArray(parameters)
         ? { ...step, parameters: Object.fromEntries(Object.entries(parameters).map(([key, value]) => [key,
-          (key === 'referenceText' || key === 'libraryText') && typeof value === 'string'
-            ? `[Captured reference: ${new TextEncoder().encode(value).length} UTF-8 bytes; included in plan exports]` : value])) }
+          (key === 'referenceText' || key === 'libraryText' || key === 'recordJson') && typeof value === 'string'
+            ? `[Captured ${key === 'recordJson' ? 'input' : 'reference'}: ${new TextEncoder().encode(value).length} UTF-8 bytes; included in plan exports]` : value])) }
         : step;
       return JSON.stringify(display, null, 2).split('\n').map(terminalGenomeLabel);
     }
@@ -646,9 +646,10 @@ export function ResearchWorkflowView({ session, genomes, onReturn, onReviewGenom
     if (session.getSnapshot().busy || mode === 'browse' || mode === 'step') return;
     try {
       if (mode === 'new') {
-        const view = captureView?.() ?? null;
-        const bundle = genomes.exportBundle(view ? { contentId: view.contentId, viewMode: view.viewMode,
-          readingFrame: view.readingFrame, scrollPosition: view.scrollPosition } : undefined);
+        const hasGenomes = genomes.getSnapshot().localCount > 0;
+        const view = hasGenomes ? captureView?.() ?? null : null;
+        const bundle = hasGenomes ? genomes.exportBundle(view ? { contentId: view.contentId, viewMode: view.viewMode,
+          readingFrame: view.readingFrame, scrollPosition: view.scrollPosition } : undefined) : null;
         perform(() => session.createDraft(filename, bundle, view), () => { setMode('browse'); setPane('draft'); setSelection(0); setLine(0); });
         return;
       }
@@ -707,6 +708,13 @@ export function ResearchWorkflowView({ session, genomes, onReturn, onReviewGenom
     if (action === 'q') { onReturn(); return; }
     if (action === 'u' && experiment) { setPane('experiment'); setSelection(0); setLine(0); return; }
     if (experimentPane && experiment) {
+      if (action === 'a') {
+        try {
+          session.appendExperiment(); setPane('draft'); setSelection(session.getSnapshot().draft!.plan.commands.length - 1);
+          setLine(0); setFormError(null);
+        } catch (cause) { setFormError(terminalGenomeLabel(cause instanceof Error ? cause.message : String(cause))); }
+        return;
+      }
       if (action === 'r') { perform(session.replayExperiment); return; }
       if (action === 'e') { chooseFile('experiment-original'); return; }
       if (action === 'j' || action === 'w' || action === 'b') {
@@ -718,7 +726,10 @@ export function ResearchWorkflowView({ session, genomes, onReturn, onReviewGenom
     if (action === 'n') { chooseFile('new'); return; }
     if (action === 'f' && document) { chooseFile('fork'); return; }
     if (action === 'd' && draft) { setPane('draft'); setSelection(0); setLine(0); return; }
-    if (action === 'i' && draft) { setEditing(null); setFormError(null); setMode('step'); return; }
+    if (action === 'i' && draft) {
+      if (!draft.sources.length) { setFormError('This draft has no captured genomes. Open an experiment with O, then A adds it to the draft.'); return; }
+      setEditing(null); setFormError(null); setMode('step'); return;
+    }
     if (action === 'p' && draft) { chooseFile('plan'); return; }
     if (action === 't' && document) { chooseFile('tape'); return; }
     if (action === 'c' && draft?.plan.commands.length) {
@@ -727,7 +738,12 @@ export function ResearchWorkflowView({ session, genomes, onReturn, onReviewGenom
     if (draftPane && draft?.plan.commands.length && (action === 'x' || input === '[' || input === ']' || action === 'e')) {
       try {
         setFormError(null);
-        if (action === 'e') { setEditing(selected); setMode('step'); }
+        if (action === 'e') {
+          if (draft.plan.commands[selected].actionId === ActionIds.ResearchReplayExperiment) {
+            throw new Error('Captured experiments retain their original file. Open a replacement with O, append it with A, then remove the old step with X.');
+          }
+          setEditing(selected); setMode('step');
+        }
         else if (action === 'x') { session.removeStep(selected); setSelection(Math.max(0, selected - 1)); setPane('draft'); }
         else { const direction = input === '[' ? -1 : 1; session.moveStep(selected, direction);
           setSelection(Math.max(0, Math.min(selected + direction, count - 1))); }
@@ -831,8 +847,9 @@ export function ResearchWorkflowView({ session, genomes, onReturn, onReviewGenom
             : item.contentId === (mosaic?.queryContentId ?? (step.parameters as Record<string, unknown>).contentId));
           const referenceCodons = step.actionId === ActionIds.OverlayCodonAdaptation
             && (step.parameters as Record<string, unknown>).method === 'reference-cai';
+          const capturedExperiment = step.actionId === ActionIds.ResearchReplayExperiment;
           return <Text key={start + offset} wrap="truncate-end" color={start + offset === selected ? colors.accent : colors.text}>
-            {start + offset === selected ? '›' : ' '} {start + offset + 1}. {referenceCodons ? 'CDS statistics + captured reference CAI' : editorActions.find(action => action.id === step.actionId)?.label ?? step.actionId} · {graph ? `${graph.contentIds.length} genomes; reference ` : mosaic ? `${mosaic.referenceContentIds.length} references; query ` : ''}{terminalGenomeLabel(source?.name ?? 'missing source')}
+            {start + offset === selected ? '›' : ' '} {start + offset + 1}. {capturedExperiment ? 'Replay captured experiment' : referenceCodons ? 'CDS statistics + captured reference CAI' : editorActions.find(action => action.id === step.actionId)?.label ?? step.actionId} · {graph ? `${graph.contentIds.length} genomes; reference ` : mosaic ? `${mosaic.referenceContentIds.length} references; query ` : ''}{capturedExperiment ? 'embedded exact inputs and results' : terminalGenomeLabel(source?.name ?? 'missing source')}
           </Text>;
         })}
         <Text>[I] Add · [E] Edit · [X] Remove step · [ / ] Reorder · Enter reviews parameters</Text>
@@ -858,10 +875,11 @@ export function ResearchWorkflowView({ session, genomes, onReturn, onReviewGenom
       {experimentPane ? <>
         <Text>[R] Verify experiment · [E] Copy original JSON</Text>
         <Text dimColor={!experiment?.verified}>[J] Verified JSON · [W] Verified TSV · [B] Product FASTA (supported methods)</Text>
+        <Text dimColor={!draft}>[A] Add captured experiment to draft · [N] New draft</Text>
         <Text>[O] Open · [S] Workflow steps · [V] Workflow results · [D] Draft · Esc back</Text>
         <Text color={colors.textDim}>Source identities and fields are inspectable without running a method.</Text>
       </> : <>
-        <Text>[N] New draft from accepted private genomes · [D] Draft · [T] Export accepted tape</Text>
+        <Text>[N] New draft (accepted genomes or experiments only) · [D] Draft · [T] Export accepted tape</Text>
         <Text dimColor={!document}>[F] Fork inspected recording into a new editable draft</Text>
         <Text>[O] Open · [R] Replay ×{repeats}{document?.savedResults ? ' (saved count)' : ' [+/-]'} · [S] Steps · [V] Results</Text>
         <Text dimColor={!available}>[A] Export archive{pane === 'results' || pane === 'fields' ? ' · [E] Export selected analysis · [B] Open standalone' : ''}</Text>

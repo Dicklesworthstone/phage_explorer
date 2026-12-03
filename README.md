@@ -777,6 +777,46 @@ unknown topology, ambiguous DNA or an incompatible crossover is rejected.
 | **Periodicity Analysis** | Spectral analysis of GC% and purine runs; identifies repeating motifs (tandem repeats, period-3 codon patterns) |
 | **K-mer Frequency** | 256-element tetranucleotide vectors for phylogenetic profiling; base-4 encoding for O(1) lookup |
 
+#### Count codon usage from annotated CDS
+
+Open **Codon Usage Bias** with **Alt+U** and keep **Analysis source** set to
+**Annotated coding sequences**. The panel uses the selected catalog genome or a
+locally imported GenBank/GFF3 genome and its exact CDS annotations. It reconstructs
+joined and reverse-strand transcripts, applies `codon_start`, and groups counts by
+the annotated NCBI translation table. Absent `codon_start` and `transl_table`
+use their INSDC defaults of 1; no genes or translation tables are inferred.
+
+The report shows elongation-codon counts, RSCU, coding GC/GC3, included transcript
+coordinates and every excluded CDS with its reason. Supported initiators and
+terminal stops are excluded as recorded. Partial, unresolved, exception-bearing
+or inconsistent CDSs stay excluded. Duplicate annotations of the same oriented
+transcript count once; distinct copies and overlapping CDSs count independently.
+Genomes without usable CDS annotations show an explicit empty result. The
+separate **Whole-genome frame-zero composition** mode remains available.
+
+Use **Translation table** to inspect each code group. Unobserved amino-acid
+families are identified rather than classified as avoided. Wright Nc is available
+only for tables 1/11 with a positive observed homozygosity in every required
+degeneracy class; missing classes are not assigned uniform usage. Any estimate
+above 61 retains its raw value and an explicit clipping notice. These are
+descriptive coding-sequence statistics, not expression, host-adaptation or
+selection estimates.
+
+**Export replayable CDS bias JSON** retains the genome, annotations, exclusions,
+per-code results and method declarations. **Restore CDS bias experiment**
+recomputes that captured source; **Export CDS counts and coverage TSV** includes
+all codon rows and CDS coverage. The shared native dispatcher also verifies and
+exports a saved experiment without a selected genome:
+
+```bash
+phage-explorer workflow replay-experiment --input cds-bias.json --output verified-cds-bias.json
+phage-explorer workflow replay-experiment --input cds-bias.json --format tsv --output cds-bias.tsv
+```
+
+Limits are **5,000,000 genome bases**, **20,000 annotations**, **20,000,000
+projected CDS bases**, **8 MiB of input JSON** and **10 MiB per complete record**.
+Keep the JSON for source-preserving replay; TSV is a counts/coverage projection.
+
 #### Project protein alignments onto matching CDS
 
 Open **Selection pressure (dN/dS)** from the browser command palette, or press
@@ -2061,9 +2101,10 @@ workflow editor and native workflow commands.
    **Export all computed results** for every numerical record, including results
    preceding a final navigation command. These are newly computed baselines;
    they have not yet passed replay verification.
-6. Choose **Load computed workflow for replay**, then **Add workflow genomes**
-   and **Replay and verify loaded complete results**. This recomputes the
-   recorded outputs through the existing browser workflow.
+6. Choose **Load computed workflow for replay**, add any captured genomes needed
+   by genome-bound steps, and choose **Replay and verify loaded complete results**.
+   Experiment-only plans with `context.bundle: null` can run and replay directly.
+   This recomputes the recorded outputs through the existing browser workflow.
 
 Plans are limited to 10 MiB and 128 commands; complete-result archives are limited
 to 32 MiB. Empty command lists can be saved as drafts and need a command before
@@ -2073,6 +2114,75 @@ completed output. After an accepted edit, earlier outputs remain labeled with
 the plan that produced them until the edited plan completes. Downloads include
 the embedded private genome and reference inputs; this workflow does not upload
 them or automatically save them to browser storage.
+
+### Compose captured experiments into a research workflow
+
+Saved analysis records can be composed into a command plan or recording without
+selecting or importing a genome. Each step carries the full original
+`phage-explorer-analysis` JSON and recomputes its supported method. For example,
+combine a protein-guided codon comparison with annotated-CDS codon bias, retaining
+each experiment's own sequences, annotations, parameters and evidence.
+
+In **Saved research workflows**, use **Open standalone experiment JSON** to open
+a producer's exported result. For a recording, choose **Start workflow recording**,
+then **Run and record captured experiment**. Open and record further experiments
+as needed, then choose **Stop workflow recording** and **Export research workflow**.
+Each recorded action verifies the saved numerical evidence before it is accepted.
+
+For an editable plan, choose **New experiment-only plan** when no local genomes
+are loaded, or **New plan from local genomes** for a plan with captured genomes.
+Open an experiment and choose **Add captured experiment to plan**, repeating for
+each desired method. Adding a step validates the captured record without running
+the analysis. **Compute command plan** performs the explicit run; **Export
+computed workflow**, **Export all computed results** and **Load computed workflow
+for replay** retain the accepted tape and complete results.
+
+To author the same plan from files, first export full analysis records as
+`codon-comparison.json` and `cds-bias.json`. The projected-codon dataset alone is
+not an analysis record. Save this as `compose-coding-plan.ts`:
+
+```ts
+import { readFileSync, writeFileSync } from 'node:fs';
+
+const plan = {
+  format: 'phage-explorer-command-plan',
+  version: 1,
+  name: 'Captured coding evidence',
+  context: { bundle: null },
+  commands: ['codon-comparison.json', 'cds-bias.json'].map(path => ({
+    actionId: 'research.replayExperiment',
+    parameters: { recordJson: readFileSync(path, 'utf8') },
+  })),
+};
+writeFileSync('coding-plan.json', JSON.stringify(plan, null, 2), {
+  flag: 'wx',
+  mode: 0o600,
+});
+```
+
+```bash
+bun compose-coding-plan.ts
+bun run workflow record --input coding-plan.json --output coding-workflow.json
+bun run workflow replay --input coding-workflow.json --repetitions 2 --results --output verified-coding-results.json
+bun run workflow replay-results --input verified-coding-results.json
+```
+
+`recordJson` is the original complete JSON **string**, including its whitespace
+and any byte-order mark. It is not a filename, URL or parsed object. File reads
+occur only in the authoring example above. An experiment-only plan uses
+`context: { bundle: null }`; mixed plans still capture the exact genome bundle
+required by their genome-bound steps.
+
+Each step must reproduce the complete original canonical record. Changed outputs
+and unsupported methods fail verification; the workflow does not silently replace
+saved evidence with a new baseline. Cancellation and rejected edits preserve
+accepted plans and results. Numerical agreement verifies reproducibility, not
+source authenticity, homology or biological validity.
+
+Individual experiments are limited to **10 MiB**; plans and recordings have an
+aggregate **10 MiB / 128-command** limit, including embedded record text.
+Complete-result archives are limited to **32 MiB**. Exports contain the private
+source data captured by their experiments and remain local.
 
 ### Open standalone experiments in the browser
 
@@ -2110,6 +2220,7 @@ temporal parent. Unavailable diagnostics and boundary fits remain unavailable.
 | Non-B DNA motifs | JSON and candidate-coordinate TSV |
 | Attachment integration or prophage excision | JSON and reconstructed-product FASTA |
 | Annotated CDS export and aligned coding consequences | JSON and complete CDS/consequence TSV |
+| Annotated CDS codon bias | JSON and complete codon/coverage TSV |
 | Sourced host flux, gene knockouts and annotation-linked flux scenarios | JSON |
 | Environmental observations and deposited host interactions | JSON and evidence TSV |
 | Seeded resistance/cocktail simulations | JSON and trajectory TSV |

@@ -6,6 +6,7 @@ import { COMMAND_LIMITS, parseCommandTape, serializeCommandPlan, type CommandPla
 import type { ResearchRecordingResult, ResearchTapeInspection } from '../../../tui/src/research-replay';
 import type { ComparisonGenomeInput, GenomeComparisonOptions } from '../../../comparison/src/comparison-experiment';
 import type { SyntenyExperimentInput } from '../../../comparison/src/synteny-experiment';
+import { ActionIds } from '../keyboard/actionRegistry';
 
 import { createExactRepeatRecord, type ResolvedExactRepeatOptions } from '../../../core/src/analysis/exact-repeat-pairs';
 import { createGCSkewRecord, replayGCSkewRecord, type ResolvedGCSkewOptions } from '../../../core/src/analysis/gc-skew';
@@ -59,8 +60,9 @@ async function reviewPlan(content: string): Promise<Extract<ResearchWorkerResult
   // Reopening inputs is inspection only; no analysis is run to edit a plan.
   const { validateResearchPlan } = await import('../../../tui/src/research-replay');
   const plan = validateResearchPlan(content);
-  const context = plan.context as { bundle: string };
-  const parsed = await importLocalGenomes({ name: 'workflow-genomes.json', text: context.bundle });
+  const context = plan.context as { bundle: string | null };
+  const parsed = context.bundle === null ? { genomes: [] }
+    : await importLocalGenomes({ name: 'workflow-genomes.json', text: context.bundle });
   const inputs = new Set(parsed.genomes.map(genome => genome.phage.localGenome!.contentId));
   // Parameter shapes already passed their canonical adapters. Check every
   // content reference, including nested pangenome/annotation inputs, against
@@ -77,7 +79,13 @@ async function reviewPlan(content: string): Promise<Extract<ResearchWorkerResult
     }
   };
   for (const [index, command] of plan.commands.entries()) {
-    try { checkSources(command.parameters); }
+    try {
+      checkSources(command.parameters);
+      if (command.actionId === ActionIds.ResearchReplayExperiment) {
+        const { recordJson } = command.parameters as { recordJson: string };
+        await parseAnalysisRecord(recordJson.replace(/^\uFEFF/, ''));
+      }
+    }
     catch (cause) { throw new Error(`Step ${index + 1} (${command.actionId}): ${cause instanceof Error ? cause.message : String(cause)}`); }
   }
   return { type: 'plan-reviewed', plan, genomes: parsed.genomes.map(genome => ({

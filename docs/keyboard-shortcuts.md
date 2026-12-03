@@ -97,6 +97,7 @@ command palette or a menu.
 | `Alt+d` | Protein domains |  | Open protein domain overlay |
 | `Alt+l` | Recenter PCA selection |  | Recenter PCA on current phage |
 | `r` | Repeats & palindromes |  | Open repeats and palindromes analysis |
+| `—` | Replay captured experiment |  | Recompute an embedded standalone analysis as a recorded workflow step |
 | `Alt+r` | RNA structure | heuristic | Open RNA structure overlay |
 | `Alt+Shift+s` | Selection pressure (dN/dS) |  | Gene-aware dN/dS landscape against the diff reference genome |
 | `x` | Sequence complexity |  | Open sequence complexity analysis |
