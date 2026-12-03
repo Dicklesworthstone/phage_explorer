@@ -805,13 +805,24 @@ selection estimates.
 **Export replayable CDS bias JSON** retains the genome, annotations, exclusions,
 per-code results and method declarations. **Restore CDS bias experiment**
 recomputes that captured source; **Export CDS counts and coverage TSV** includes
-all codon rows and CDS coverage. The shared native dispatcher also verifies and
-exports a saved experiment without a selected genome:
+all codon rows and CDS coverage. The native dispatcher can create the same
+experiment from an annotated local genome, then verify or export its saved
+evidence without a selected genome:
 
 ```bash
+phage-explorer workflow analyze-experiment --input annotated-genome.gb \
+  --method annotated-codon-bias --output cds-bias.json
 phage-explorer workflow replay-experiment --input cds-bias.json --output verified-cds-bias.json
 phage-explorer workflow replay-experiment --input cds-bias.json --format tsv --output cds-bias.tsv
 ```
+
+For inputs containing multiple genomes, list their full content IDs with
+`phage-explorer workflow inspect-genomes --input INPUT`, then add
+`--record CONTENT_ID` to select one explicitly. The method uses the captured
+annotations' translation tables and codon_start; it has no genetic-code override.
+`analyze-experiment --format tsv` exports counts/coverage and requires
+`--output NEW_FILE`. Without `--output`, the command prints a metadata/coverage
+report rather than the embedded sequence or a replayable analysis record.
 
 Limits are **5,000,000 genome bases**, **20,000 annotations**, **20,000,000
 projected CDS bases**, **8 MiB of input JSON** and **10 MiB per complete record**.

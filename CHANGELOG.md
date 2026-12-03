@@ -33,8 +33,11 @@ All notable changes to [Phage Explorer](https://github.com/Dicklesworthstone/pha
   observed RSCU and GC/GC3, and leave Wright Nc unavailable for unsupported codes
   or missing positive degeneracy-class evidence.
 - Export complete source-bound JSON and codon/coverage TSV, restore by fresh
-  computation, and support shared native/browser experiment replay. Preserve
-  accepted evidence when an imported replacement fails or is cancelled.
+  computation, and support shared native/browser experiment replay. Create new
+  experiments directly from local annotations with `workflow analyze-experiment
+  --method annotated-codon-bias`, with explicit record selection for multi-genome
+  inputs. Preserve accepted evidence when an imported replacement fails or is
+  cancelled.
   [Browser controls, native replay and limits](README.md#count-codon-usage-from-annotated-cds).
 
 ### Protein-guided codon alignments from matching CDSs

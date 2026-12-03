@@ -68,13 +68,16 @@ export class CodonSelectionSession {
     const old = this.owner; this.owner = null; old?.abort();
     this.publish({ busy: false, phase: '', ...(old ? { notice: 'Codon work cancelled; accepted evidence was preserved.' } : {}) });
   };
-  run = async (input: CodonSelectionRequest | Promise<CodonSelectionRequest>): Promise<boolean> => {
+  run = async (input: CodonSelectionRequest | Promise<CodonSelectionRequest>
+    | ((signal: AbortSignal) => Promise<CodonSelectionRequest>)): Promise<boolean> => {
     if (!this.active) { if (input instanceof Promise) void input.catch(() => {}); return false; }
     this.cancel(); const owner = new AbortController(); this.owner = owner;
     const current = () => this.active && this.owner === owner && !owner.signal.aborted;
     this.publish({ busy: true, phase: 'Reading local codon input', error: null, notice: null });
     try {
-      const request = await read(input instanceof Promise ? input.then(v => structuredClone(v)) : Promise.resolve(structuredClone(input)), owner.signal);
+      if (!current()) { if (input instanceof Promise) void input.catch(() => {}); return false; }
+      const pending = typeof input === 'function' ? input(owner.signal) : input;
+      const request = await read(pending instanceof Promise ? pending.then(v => structuredClone(v)) : Promise.resolve(structuredClone(pending)), owner.signal);
       if (!current()) return false;
       const value = await new Promise<CodonSelectionWork>((resolve, reject) => {
         const worker = this.factory(); let done = false;

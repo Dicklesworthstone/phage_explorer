@@ -1,8 +1,9 @@
 import { it } from 'bun:test';
 import assert from 'node:assert/strict';
 import { CodonSelectionSession } from './CodonSelectionSession';
-import { exportCodonProjectionTsv, type CodonAlignmentInput, type CodonProjectionRequest } from '../../../core/src/analysis/codon-selection';
+import { CODON_SELECTION_LIMITS, exportCodonProjectionTsv, type CodonAlignmentInput, type CodonProjectionRequest } from '../../../core/src/analysis/codon-selection';
 import { serializeAnalysisRecord } from '../../../core/src/analysis-result';
+import { readLocalTextFile } from '../utils/fileSystem';
 const fixture = (): CodonAlignmentInput => ({ format:'phage-explorer-codon-alignment',version:1,name:'Native worker fixture',
   source:{kind:'demo',description:'Ten codons, one synonymous and one nonsynonymous difference',reference:'Hand-derived',license:'CC0'},
   alignment:{fasta:'>a\n'+'GCT'.repeat(10)+'\n>b\nGCCGAT'+'GCT'.repeat(8),homologousCodons:true,orientation:'coding-5to3',frame:0,geneticCode:11,method:'By construction',reference:'Analytic fixture'} });
@@ -33,13 +34,24 @@ const projectionFixture = (): CodonProjectionRequest => ({
   projection: { method: 'protein-cds-projection', version: 1, proteinFasta: '>a\nM-AQ\n>b\nMTAQ\n',
     codingFasta: '>b\nGTGACCGCCCAGTAG\n>a\nATGGCTCAATAA\n', initiation: 'complete-cds', terminalStop: 'omit' },
 });
-it('projects both exact FASTAs in an actual worker, compares and freshly replays their numerical evidence', async () => {
+it('retains BOM and CRLF from both FASTA files through owned reads, actual projection workers and numerical replay', async () => {
   const session = new CodonSelectionSession(() => new Worker(new URL('./codon-selection.worker.ts', import.meta.url), {type:'module'}));
   session.activate();
   try {
     const request = projectionFixture();
-    assert.equal(await session.run({kind:'project',input:request}), true);
+    request.projection.proteinFasta = '\uFEFF' + request.projection.proteinFasta.replaceAll('\n', '\r\n');
+    request.projection.codingFasta = '\uFEFF' + request.projection.codingFasta.replaceAll('\n', '\r\n');
+    const proteinFile = new File([request.projection.proteinFasta], 'aligned-proteins.faa');
+    const codingFile = new File([request.projection.codingFasta], 'coding-dna.fna');
+    assert.equal(await session.run(async signal => {
+      const [proteinFasta, codingFasta] = await Promise.all([
+        readLocalTextFile(proteinFile, CODON_SELECTION_LIMITS.bytes, signal, true),
+        readLocalTextFile(codingFile, CODON_SELECTION_LIMITS.bytes, signal, true),
+      ]);
+      return { kind: 'project', input: { ...request, projection: { ...request.projection, proteinFasta, codingFasta } } };
+    }), true, session.getSnapshot().error ?? '');
     const projected = session.getSnapshot().accepted!;
+    assert.deepEqual(projected.input.projection, request.projection);
     assert.equal(projected.input.version, 2); assert.equal(projected.record, null);
     assert.equal(projected.input.alignment.fasta, '>a\nATG---GCTCAA\n>b\nGTGACCGCCCAG\n');
     assert.match(exportCodonProjectionTsv(projected.input), /omitted-terminal-stop/);

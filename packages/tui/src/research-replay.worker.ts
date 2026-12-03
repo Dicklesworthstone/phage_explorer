@@ -9,6 +9,9 @@ import { WORKFLOW_RESULTS_LIMITS, parseWorkflowResults, workflowResultIndex, wor
 import { analysisJson, serializeAnalysisRecord, type AnalysisRecord } from '../../core/src/analysis-result';
 import type { ReplayProgress, ResearchTapeInspection, ResearchReplayResult, ResearchRecordingResult } from './research-replay';
 import { GENOME_IMPORT_LIMITS, type LocalGenome } from '../../core/src/genome-import';
+import { ANNOTATED_CODON_BIAS_METHOD, ANNOTATED_CODON_BIAS_LIMITS, validateAnnotatedCodonBiasRequest,
+  executeAnnotatedCodonBiasRequest, exportAnnotatedCodonBiasTsv, type AnnotatedCodonBiasRequest,
+  type AnnotatedCodonBiasAnalysis } from '../../core/src/analysis/codon-bias';
 import { resolveRestrictionDigestOptions, type RestrictionDigestOptions } from '../../core/src/analysis/restriction-digest';
 import { GC_SKEW_METHOD, GC_SKEW_LIMITS, resolveGCSkewOptions, type ResolvedGCSkewOptions, type GCSkewScan } from '../../core/src/analysis/gc-skew';
 import { PERIODICITY_METHOD, PERIODICITY_LIMITS, resolvePeriodicityOptions, validatePeriodicityRequest,
@@ -185,13 +188,16 @@ export interface TerminalGenomeInspection {
   format: 'phage-explorer-genome-inspection'; version: 1; headless: true;
   inputFileSha256: string; genomes: TerminalGenomeSummary[];
 }
-export type TerminalAnalysis = { method: 'dot-plot'; bins: number; window: number | null } |
+export type TerminalAnalysis = { method: 'annotated-codon-bias' } |
+  { method: 'dot-plot'; bins: number; window: number | null } |
   { method: 'pairwise-dot-plot'; columnContentId: string; bins: number; window: number | null } |
   ({ method: 'gc-skew' } & ResolvedGCSkewOptions) |
   ({ method: 'periodicity' } & PeriodicityOptions) |
   { method: 'exact-repeats'; armLength: number; maxGap: number; maxPairs: number; topology: 'linear' | 'circular' } |
   ({ method: 'restriction-digest' } & RestrictionDigestOptions);
-export type TerminalSequenceSummary = { kind: 'gc-skew'; sampledWindows: number; definedSkewWindows: number } |
+export type TerminalSequenceSummary = { kind: 'annotated-codon-bias'; annotatedCds: number; includedCds: number;
+  excludedCds: number; senseCodons: number; geneticCodes: number[] } |
+  { kind: 'gc-skew'; sampledWindows: number; definedSkewWindows: number } |
   { kind: 'periodicity'; sampledWindows: number; sampledLags: number; totalCells: number;
     availableCells: number; unavailableCells: number; rankedPeriods: number;
     candidateCount: number; retainedCandidates: number; omittedCandidates: number } |
@@ -211,6 +217,12 @@ const hashText = (text: string): string => createHash('sha256').update(text, 'ut
 const sameJson = (a: unknown, b: unknown): boolean => JSON.stringify(analysisJson(a)) === JSON.stringify(analysisJson(b));
 /** One projection for worker reports and the parent's accepted JSON output. */
 export function terminalSequenceSummary(record: AnalysisRecord): TerminalSequenceSummary | undefined {
+  if (record.method.id === ANNOTATED_CODON_BIAS_METHOD.id) {
+    const result = record.fields.analysis.value as unknown as AnnotatedCodonBiasAnalysis;
+    return { kind: 'annotated-codon-bias', annotatedCds: result.annotatedCds, includedCds: result.includedCds,
+      excludedCds: result.excludedCds.length, senseCodons: result.groups.reduce((sum, group) => sum + group.senseCodons, 0),
+      geneticCodes: result.groups.map(group => group.geneticCode) };
+  }
   if (record.method.id === PERIODICITY_METHOD.id) {
     const result = record.fields.analysis.value as unknown as PeriodicityAnalysis;
     const availableCells = result.spectrum.values.filter(value => value !== null).length;
@@ -234,6 +246,10 @@ export function terminalSequenceSummary(record: AnalysisRecord): TerminalSequenc
 export function validateTerminalAnalysis(value: unknown): asserts value is TerminalAnalysis {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Explicit analysis settings are required.');
   const settings = value as Record<string, unknown>;
+  if (settings.method === 'annotated-codon-bias') {
+    if (Object.keys(settings).join('|') !== 'method') throw new Error('Annotated CDS bias takes only its method; genetic codes and offsets come from the source annotations.');
+    return;
+  }
   if (settings.method === 'periodicity') {
     const { method: _method, ...options } = settings;
     if (!sameJson(options, resolvePeriodicityOptions(options))) {
@@ -295,6 +311,24 @@ function genomeSummary(genome: LocalGenome): TerminalGenomeSummary {
     bases: genome.sequence.length, resolvedBases, mappedFeatures: genome.phage.genes.length,
     warningCount: genome.warnings.length, format: local.format, topology: local.topology };
 }
+function annotatedCodonRequestForGenome(genome: LocalGenome): AnnotatedCodonBiasRequest {
+  return validateAnnotatedCodonBiasRequest({ sequence: genome.sequence, genes: genome.phage.genes,
+    source: { name: genome.phage.name, accession: genome.phage.accession, source: 'local' } });
+}
+/** Parse and capture annotations before worker allocation; no codon analysis runs here. */
+export async function prepareTerminalAnnotatedCodonBias(request: Extract<TerminalResearchRequest, { type: 'analyze-experiment' }>,
+  signal?: AbortSignal): Promise<{ request: AnnotatedCodonBiasRequest; genome: TerminalGenomeSummary }> {
+  signal?.throwIfAborted();
+  validateTerminalResearchRequest(request);
+  if (request.analysis.method !== 'annotated-codon-bias') throw new Error('Expected annotated codon-bias authoring settings.');
+  const captured = structuredClone(request);
+  const { importLocalGenomes } = await import('../../core/src/genome-import');
+  const { genomes } = await importLocalGenomes({ name: 'workflow-input', text: captured.content });
+  signal?.throwIfAborted();
+  const matches = captured.contentId === null ? genomes : genomes.filter(genome => genome.phage.localGenome!.contentId === captured.contentId);
+  if (matches.length !== 1) throw new Error('Select exactly one genome with --record CONTENT_ID from inspect-genomes; missing, stale or ambiguous selections are not analyzed.');
+  return { request: annotatedCodonRequestForGenome(matches[0]), genome: genomeSummary(matches[0]) };
+}
 function periodicityRequestForGenome(genome: LocalGenome, analysis: Extract<TerminalAnalysis, { method: 'periodicity' }>): PeriodicityRequest {
   const { method: _method, ...options } = analysis;
   return validatePeriodicityRequest({ sequence: genome.sequence,
@@ -324,6 +358,7 @@ export function terminalAnalysisRequestSha256(request: Extract<TerminalResearchR
       : request.analysis.method === 'pairwise-dot-plot' ? [request.analysis.columnContentId, request.analysis.bins, request.analysis.window]
       : request.analysis.method === 'gc-skew' ? [request.analysis.windowSize, request.analysis.stepSize]
       : request.analysis.method === 'periodicity' ? [analysisJson(request.analysis)]
+      : request.analysis.method === 'annotated-codon-bias' ? []
       : request.analysis.method === 'exact-repeats' ? [request.analysis.armLength, request.analysis.maxGap, request.analysis.maxPairs, request.analysis.topology]
       : [request.analysis.enzymes, request.analysis.topology])]));
 }
@@ -331,6 +366,17 @@ export function terminalAnalysisRequestSha256(request: Extract<TerminalResearchR
 export function terminalAnalysisParametersMatch(analysis: TerminalAnalysis, report: TerminalAnalysisReport): boolean {
   const parameters = report.parameters;
   if (!parameters || typeof parameters !== 'object' || Array.isArray(parameters)) return false;
+  if (analysis.method === 'annotated-codon-bias') {
+    const summary = report.summary;
+    return report.comparison === undefined && sameJson(report.method, ANNOTATED_CODON_BIAS_METHOD)
+      && Object.keys(parameters).length === 0 && summary?.kind === 'annotated-codon-bias'
+      && Number.isSafeInteger(summary.annotatedCds) && summary.annotatedCds >= 0 && summary.annotatedCds <= report.genome.mappedFeatures
+      && Number.isSafeInteger(summary.includedCds) && summary.includedCds >= 0 && summary.includedCds <= summary.annotatedCds
+      && summary.excludedCds === summary.annotatedCds - summary.includedCds
+      && Number.isSafeInteger(summary.senseCodons) && summary.senseCodons >= 0
+      && summary.senseCodons <= Math.floor(ANNOTATED_CODON_BIAS_LIMITS.projectedBases / 3)
+      && Array.isArray(summary.geneticCodes) && summary.geneticCodes.every(code => [1, 4, 11, 15, 25].includes(code));
+  }
   if (analysis.method === 'periodicity') {
     const { method: _method, ...options } = analysis, summary = report.summary;
     const windows = report.genome.bases < options.windowSize ? 0 : Math.floor((report.genome.bases - options.windowSize) / options.stepSize) + 1;
@@ -468,7 +514,7 @@ export type TerminalResearchResult = { type: 'growth-fitted'; inputFileSha256: s
   ({ type: 'recorded' } & ResearchRecordingResult) |
   { type: 'genomes-inspected'; report: TerminalGenomeInspection } |
   { type: 'experiment-analyzed'; report: TerminalAnalysisReport; exportText: string | null;
-    /** Periodicity always returns its full record so the parent can bind even TSV/summary replies. */
+    /** Structured periodicity/CDS inputs require a full record even for TSV/summary replies. */
     recordJson?: string } |
   { type: 'replayed'; report: ResearchReplayResult['report']; analysisJson: string | null; allResultsJson?: string } |
   { type: 'results-replayed'; report: ResearchReplayResult['report']; inputArchiveSha256: string; archiveJson: string } |
@@ -663,6 +709,11 @@ export async function executeTerminalResearchRequest(request: TerminalResearchRe
         { bins: request.analysis.bins, ...(request.analysis.window === null ? {} : { window: request.analysis.window }) })).record;
       table = exportPairwiseDotPlotExperimentTsv;
       interpretation = 'The selected record is row/Y and the comparison record is column/X. Linear sampled windows use a common length fitting both genomes, even for circular records; no origin wrapping. Coverage is counted independently for each axis, not inferred from the cross-genome diagonal. Scores are not alignments or variant calls.';
+    } else if (request.analysis.method === 'annotated-codon-bias') {
+      record = (await executeAnnotatedCodonBiasRequest(annotatedCodonRequestForGenome(genome))).record;
+      table = exportAnnotatedCodonBiasTsv;
+      summary = terminalSequenceSummary(record);
+      interpretation = 'Counts use supported annotated CDS transcripts, joined segments, strand, codon_start and declared translation tables. Recorded initiators and terminal stops are excluded. Unsupported annotations retain exclusion reasons; unannotated inputs have zero CDS coverage. Genetic-code groups remain separate; Wright Nc is available only for tables 1/11 with sufficient observed degeneracy-class evidence. These descriptive counts do not measure expression or host adaptation.';
     } else if (request.analysis.method === 'periodicity') {
       record = (await executePeriodicityRequest(periodicityRequestForGenome(genome, request.analysis))).record;
       table = exportPeriodicityTsv;
@@ -710,7 +761,8 @@ export async function executeTerminalResearchRequest(request: TerminalResearchRe
       ...(summary ? { summary } : {}),
       method: record.method, parameters: record.parameters, cacheKey: record.cacheKey, resultId: record.resultId,
       interpretation: `Fresh computation from locally parsed DNA, not replay verification or biological validation. Whitespace/case normalization follows the shared importer. ${interpretation}`,
-    }, ...(request.analysis.method === 'periodicity' ? { recordJson: serializeAnalysisRecord(record) } : {}),
+    }, ...(request.analysis.method === 'periodicity' || request.analysis.method === 'annotated-codon-bias'
+      ? { recordJson: serializeAnalysisRecord(record) } : {}),
     exportText: request.outputFormat === 'json' ? serializeAnalysisRecord(record)
       : request.outputFormat === 'tsv' ? table(record) : null };
   }

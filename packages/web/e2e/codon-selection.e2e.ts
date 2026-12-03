@@ -98,7 +98,7 @@ test('explicit aligned CDS input reaches real workers and survives export, reloa
 
 test('protein-guided codons retain exact sources, initiation rules and source maps through real workers and replay', async ({ page }, info) => {
   test.setTimeout(180000); const {pageErrors,finalize} = setupTestHarness(page,info);
-  const proteins = '>a\nM-AQ\n>b\nMTAQ\n', coding = '>b\nGTGACCGCCCAGTAG\n>a\nATGGCTCAATAA\n';
+  const proteins = '\uFEFF>a\r\nM-AQ\r\n>b\r\nMTAQ\r\n', coding = '\uFEFF>b\r\nGTGACCGCCCAGTAG\r\n>a\r\nATGGCTCAATAA\r\n';
   const requests: string[] = []; page.on('request',request => requests.push(`${request.url()} ${request.postData() ?? ''}`));
   await page.addInitScript(() => localStorage.setItem('phage-explorer-main-prefs',JSON.stringify({experienceLevel:'power'})));
   try {
@@ -107,8 +107,8 @@ test('protein-guided codons retain exact sources, initiation rules and source ma
     if (await welcome.isVisible()) await welcome.getByRole('button',{name:'Skip',exact:true}).click();
     let panel = await openPanel(page);
     await panel.getByLabel('Coding alignment input type',{exact:true}).selectOption('protein');
-    await panel.getByLabel('Aligned protein FASTA',{exact:true}).fill(proteins);
-    await panel.getByLabel('Matching coding DNA FASTA',{exact:true}).fill(coding);
+    await panel.getByLabel('Or choose aligned protein FASTA',{exact:true}).setInputFiles({name:'private-proteins.faa',mimeType:'text/plain',buffer:Buffer.from(proteins)});
+    await panel.getByLabel('Or choose matching coding DNA FASTA',{exact:true}).setInputFiles({name:'private-coding.fna',mimeType:'text/plain',buffer:Buffer.from(coding)});
     for (const [label,value] of Object.entries({
       'Codon dataset name':'Private protein projection', 'Coding source description':'Local protein and CDS inputs',
       'Coding source reference':'Known synthetic matching translations', 'Coding license or permissions':'CC0 test fixture',
@@ -134,6 +134,7 @@ test('protein-guided codons retain exact sources, initiation rules and source ma
     expect(evidence.pairs[0].overall.retained).toBe(2); expect(evidence.pairs[0].overall.nonsynonymousDifferences).toBe(0);
     expect(evidence.sequences.map(row=>row.aminoAcids)).toEqual(['M-AQ','MTAQ']);
     await panel.getByText('Prepare aligned CDS input',{exact:true}).click();
+    await panel.getByRole('button',{name:'Use pasted coding DNA',exact:true}).click();
     await panel.getByLabel('Matching coding DNA FASTA',{exact:true}).fill(coding.replace('GCT','GAT'));
     await panel.getByRole('button',{name:'Project and validate codon alignment',exact:true}).click();
     await expect(panel.getByRole('alert')).toContainText('Translation mismatch');

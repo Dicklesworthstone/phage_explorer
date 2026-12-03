@@ -10,6 +10,7 @@ import { WORKFLOW_RESULTS_LIMITS, parseWorkflowResults, workflowResultIndex, typ
 import { resolveGCSkewOptions } from '../packages/core/src/analysis/gc-skew';
 import { PERIODICITY_METHOD, PERIODICITY_LIMITS, resolvePeriodicityOptions, parsePeriodicityRecord,
   exportPeriodicityTsv } from '../packages/core/src/analysis/periodicity';
+import { ANNOTATED_CODON_BIAS_LIMITS, parseAnnotatedCodonBiasRecord, exportAnnotatedCodonBiasTsv } from '../packages/core/src/analysis/codon-bias';
 import { resolveExactRepeatOptions } from '../packages/core/src/analysis/exact-repeat-pairs';
 import { GENOME_IMPORT_LIMITS } from '../packages/core/src/genome-import';
 import { parseRNAInterval, parseRNAStructureRecord, exportRNAStructureTsv } from '../packages/core/src/analysis/rna-structure-experiment';
@@ -27,6 +28,7 @@ import { ATTACHMENT_LIMITS, resolveAttachmentOptions, exportAttachmentProductsFa
   type AttachmentOptions, type AttachmentReconstructionInput, type ProphageExcisionInput } from '../packages/core/src/analysis/prophage-excision';
 import { validateTerminalResearchRequest, validateTerminalAnalysis, isTerminalGenomeSummary, terminalAnalysisRequestSha256, terminalAnalysisParametersMatch, terminalSequenceSummary,
   terminalResultsInspection, terminalResultExtraction, terminalMosaicInspection, terminalMosaicRequestSha256, prepareTerminalPeriodicity,
+  prepareTerminalAnnotatedCodonBias,
   terminalProteinReferenceInspection, terminalProteinStructureRequestSha256, prepareTerminalRNA, terminalRNARequestSha256,
   parseTerminalAttachmentInput, terminalAttachmentRequestSha256, terminalAttachmentRecordMatches, terminalAttachmentSummary,
   type TerminalAnalysis, type TerminalResearchRequest, type TerminalResearchResult,
@@ -97,6 +99,8 @@ bun run workflow analyze-experiment --input genome.fa --method gc-skew
   [--format json|tsv] [--timeout-ms 300000]
 bun run workflow analyze-experiment --input genome.fa --method exact-repeats
   --topology linear|circular [--arm-length BP] [--max-gap BP] [--max-pairs COUNT]
+  [--record CONTENT_ID] [--output NEW_FILE] [--format json|tsv] [--timeout-ms 300000]
+bun run workflow analyze-experiment --input genome.gb --method annotated-codon-bias
   [--record CONTENT_ID] [--output NEW_FILE] [--format json|tsv] [--timeout-ms 300000]
 bun run workflow analyze-experiment --input genome.fa --method periodicity
   [--encoding purine|gc] [--window BP] [--step BP] [--min-period BP] [--max-period BP]
@@ -211,6 +215,11 @@ inspect-genomes accepts DNA FASTA, GenBank or a version-1 local genome bundle.
 It reports unique record content IDs, sequence hashes, lengths, topology and
 annotation/ambiguity coverage without computing an analysis or printing bases.
 analyze-experiment uses the same importer and numerical methods as the browser.
+annotated-codon-bias preserves every imported annotation, joined/reverse-strand
+CDS and explicit translation table. No coding sequence or genetic code is inferred.
+Unannotated FASTA reports zero CDS coverage; unsupported CDS retain exclusion
+reasons. JSON embeds exact sequence/annotations for shared replay; TSV contains
+per-code counts and CDS coverage. No method-specific flags or code overrides apply.
 For multiple unique records, --record must select the complete content ID from
 inspect-genomes; neither file order nor a bundle's saved view selects implicitly.
 Bins must be 1–200; an omitted window uses the core default, while an explicit
@@ -653,13 +662,14 @@ export function parseWorkflowCommand(args: readonly string[]): WorkflowCommand {
     if (values.has('--format') && !values.has('--output')) throw new Error('--format requires --output NEW_FILE.');
     if (type === 'analyze-experiment') {
       const method = values.get('--method');
-      if (method !== 'dot-plot' && method !== 'pairwise-dot-plot' && method !== 'restriction-digest' && method !== 'gc-skew' && method !== 'exact-repeats' && method !== 'periodicity') {
-        throw new Error('Choose --method dot-plot, pairwise-dot-plot, restriction-digest, gc-skew, exact-repeats or periodicity.');
+      if (method !== 'dot-plot' && method !== 'pairwise-dot-plot' && method !== 'restriction-digest' && method !== 'gc-skew' && method !== 'exact-repeats' && method !== 'periodicity' && method !== 'annotated-codon-bias') {
+        throw new Error('Choose --method dot-plot, pairwise-dot-plot, restriction-digest, gc-skew, exact-repeats, periodicity or annotated-codon-bias.');
       }
       const contentId = values.get('--record') ?? null;
       if (contentId !== null && !/^[a-f0-9]{64}$/.test(contentId)) throw new Error('--record requires a complete content ID from inspect-genomes.');
       let analysis: TerminalAnalysis;
       const methodFlags: Record<TerminalAnalysis['method'], readonly string[]> = {
+        'annotated-codon-bias': [],
         'dot-plot': ['--bins', '--window'], 'pairwise-dot-plot': ['--compare-record', '--bins', '--window'],
         'restriction-digest': ['--enzymes', '--topology'], 'gc-skew': ['--window', '--step'],
         'exact-repeats': ['--arm-length', '--max-gap', '--max-pairs', '--topology'],
@@ -681,6 +691,8 @@ export function parseWorkflowCommand(args: readonly string[]): WorkflowCommand {
       } else if (method === 'dot-plot') {
         if (values.has('--enzymes') || values.has('--topology')) throw new Error('Enzymes and topology are restriction-digest options, not dot-plot options.');
         analysis = { method, bins: integer('--bins', 120, 200), window: values.has('--window') ? integer('--window', 1, 5000000) : null };
+      } else if (method === 'annotated-codon-bias') {
+        analysis = { method };
       } else if (method === 'periodicity') {
         const cap = values.get('--max-candidates'), threshold = values.get('--candidate-threshold');
         if (cap !== undefined && (!/^(0|[1-9]\d*)$/.test(cap) || !Number.isSafeInteger(Number(cap)) || Number(cap) > 1000)) {
@@ -830,6 +842,8 @@ export async function runTerminalResearchWorker(request: TerminalResearchRequest
   const rnaPrepared = submitted.type === 'inspect-rna' || submitted.type === 'analyze-rna' ? await prepareTerminalRNA(submitted, signal) : null;
   const periodicityPrepared = submitted.type === 'analyze-experiment' && submitted.analysis.method === 'periodicity'
     ? await prepareTerminalPeriodicity(submitted, signal) : null;
+  const annotatedCodonPrepared = submitted.type === 'analyze-experiment' && submitted.analysis.method === 'annotated-codon-bias'
+    ? await prepareTerminalAnnotatedCodonBias(submitted, signal) : null;
   const stabilityInput = submitted.type === 'fit-stability' ? parseInactivationInput(submitted.content) : null;
   const attachmentInput = submitted.type === 'analyze-attachment' || submitted.type === 'analyze-excision'
     ? parseTerminalAttachmentInput(submitted) : null;
@@ -1006,7 +1020,26 @@ export async function runTerminalResearchWorker(request: TerminalResearchRequest
           && /^[a-f0-9]{64}$/.test(value.report.cacheKey) && /^[a-f0-9]{64}$/.test(value.report.resultId)
           && (submitted.outputFormat === 'none' ? value.exportText === null
             : typeof value.exportText === 'string' && new TextEncoder().encode(value.exportText).length <= COMMAND_LIMITS.bytes)) {
-          if (submitted.analysis.method !== 'periodicity') finish(value);
+          if (submitted.analysis.method === 'annotated-codon-bias') {
+            if (!annotatedCodonPrepared || !commandValuesEqual(value.report.genome, annotatedCodonPrepared.genome)
+              || typeof value.recordJson !== 'string' || value.recordJson.length > ANNOTATED_CODON_BIAS_LIMITS.recordBytes
+              || new TextEncoder().encode(value.recordJson).length > ANNOTATED_CODON_BIAS_LIMITS.recordBytes) {
+              throw new Error('Unexpected annotated CDS source or missing complete worker record.');
+            }
+            validating = true;
+            void parseAnnotatedCodonBiasRecord(value.recordJson, signal).then(({ request: captured, record }) => {
+              abort(signal);
+              const expectedExport = submitted.outputFormat === 'json' ? serializeAnalysisRecord(record)
+                : submitted.outputFormat === 'tsv' ? exportAnnotatedCodonBiasTsv(record) : null;
+              if (!commandValuesEqual(captured, annotatedCodonPrepared.request)
+                || record.cacheKey !== value.report.cacheKey || record.resultId !== value.report.resultId
+                || !commandValuesEqual(terminalSequenceSummary(record), value.report.summary)
+                || value.exportText !== expectedExport) {
+                throw new Error('Annotated codon output differs from the selected source, annotations or complete experiment.');
+              }
+              finish(value);
+            }).catch(cause => finish(undefined, cause instanceof Error ? cause : new Error(String(cause))));
+          } else if (submitted.analysis.method !== 'periodicity') finish(value);
           else {
             if (!periodicityPrepared || !commandValuesEqual(value.report.genome, periodicityPrepared.genome)
               || typeof value.recordJson !== 'string' || value.recordJson.length > PERIODICITY_LIMITS.recordBytes
@@ -1316,10 +1349,10 @@ export async function executeWorkflowCommand(command: Exclude<WorkflowCommand, {
         if (command.outputFormat === 'json') {
           const record = await parseAnalysisRecord(result.exportText);
           const pairwise = command.analysis.method === 'pairwise-dot-plot';
-          const periodicity = command.analysis.method === 'periodicity';
-          // Periodicity's structured source and complete projection were bound
-          // before accepting the worker result, including summary-only/TSV jobs.
-          const axes = periodicity ? [] : pairwise ? [
+          const structured = command.analysis.method === 'periodicity' || command.analysis.method === 'annotated-codon-bias';
+          // Structured sources and complete projections were bound before
+          // accepting the worker result, including summary-only/TSV jobs.
+          const axes = structured ? [] : pairwise ? [
             { input: record.inputs[0], id: 'rowSequence', genome: result.report.genome },
             { input: record.inputs[1], id: 'columnSequence', genome: result.report.comparison },
           ] : [{ input: record.inputs[0], id: 'sequence', genome: result.report.genome }];
@@ -1327,7 +1360,7 @@ export async function executeWorkflowCommand(command: Exclude<WorkflowCommand, {
             || JSON.stringify(analysisJson(record.method)) !== JSON.stringify(analysisJson(result.report.method))
             || JSON.stringify(analysisJson(record.parameters)) !== JSON.stringify(analysisJson(result.report.parameters))
             || JSON.stringify(analysisJson(terminalSequenceSummary(record) ?? null)) !== JSON.stringify(analysisJson(result.report.summary ?? null))
-            || periodicity && result.exportText !== result.recordJson
+            || structured && result.exportText !== result.recordJson
             || pairwise && record.inputs.length !== 2
             || axes.some(({ input, id, genome }) => !input || !genome || input.id !== id || input.source !== 'local'
               || input.accession !== genome.accession || typeof input.data !== 'string' || input.data.length !== genome.bases

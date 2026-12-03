@@ -1,10 +1,11 @@
 import React, { useEffect, useId, useMemo, useState, useSyncExternalStore } from 'react';
-import { CODON_GENETIC_CODES, exportCodonProjectionTsv, type CodonAlignmentInput, type CodonProjection, type CodonEstimate, type CodonGeneticCode,
+import { CODON_GENETIC_CODES, CODON_SELECTION_LIMITS, exportCodonProjectionTsv, type CodonAlignmentInput, type CodonProjection, type CodonEstimate, type CodonGeneticCode,
   type CodonSelectionOptions, type CodonPairResult } from '../../../../core/src/analysis/codon-selection';
 import { serializeAnalysisRecord } from '../../../../core/src/analysis-result';
-import { CodonSelectionSession, type CodonSelectionRequest } from '../../workers/CodonSelectionSession';
+import { CodonSelectionSession } from '../../workers/CodonSelectionSession';
 import { useTheme } from '../../hooks/useTheme';
 import { downloadString } from '../../utils/export';
+import { readLocalTextFile } from '../../utils/fileSystem';
 import { AnalysisRecordDetails } from './primitives/OverlayProvenance';
 import { SavedResearchPanel } from './SavedResearchPanel';
 import { replaySavedResearch } from '../../db/research-storage';
@@ -53,7 +54,7 @@ export function CodonSelectionPanel(): React.ReactElement {
   const [exportError, setExportError] = useState<string | null>(null);
   useEffect(() => { session.activate(); return session.deactivate; }, [session]);
   useEffect(() => { setOptions(accepted?.options ?? null); setPairIndex(0); setPage(0); setExportError(null); }, [accepted]);
-  const run = (request: CodonSelectionRequest | Promise<CodonSelectionRequest>) => { setExportError(null); void session.run(request); };
+  const run = (request: Parameters<CodonSelectionSession['run']>[0]) => { setExportError(null); void session.run(request); };
   const save = (analysis: boolean) => {
     if (!accepted || analysis && !accepted.record) return;
     try { downloadString(analysis ? serializeAnalysisRecord(accepted.record!) : JSON.stringify(accepted.input, null, 2),
@@ -92,12 +93,11 @@ export function CodonSelectionPanel(): React.ReactElement {
     <details open={!accepted}><summary>Prepare aligned CDS input</summary>
       <form onSubmit={event => {
         event.preventDefault(); if (!confirmed) return;
-        const read = (selected: File | null, pasted: string) => selected && selected.size > 2 * 1024 * 1024
-          ? Promise.reject(new Error('Each FASTA must be at most 2 MiB; the complete projected dataset, including sources, must also fit 2 MiB.'))
-          : selected ? selected.text() : Promise.resolve(pasted);
+        const read = (selected: File | null, pasted: string, signal: AbortSignal) => selected
+          ? readLocalTextFile(selected, CODON_SELECTION_LIMITS.bytes, signal, true) : Promise.resolve(pasted);
         if (inputMode === 'protein') {
           const declaration = { name, source: { kind, description, reference, license }, alignment: { geneticCode, method, reference: homology } };
-          run(Promise.all([read(proteinFile, proteinFasta), read(codingFile, codingFasta)]).then(([protein, coding]) => ({
+          run(signal => Promise.all([read(proteinFile, proteinFasta, signal), read(codingFile, codingFasta, signal)]).then(([protein, coding]) => ({
             kind: 'project' as const, input: { ...declaration, projection: { method: 'protein-cds-projection' as const, version: 1 as const,
               proteinFasta: protein, codingFasta: coding, initiation, terminalStop } },
           })));
@@ -105,7 +105,7 @@ export function CodonSelectionPanel(): React.ReactElement {
         }
         const input: CodonAlignmentInput = { format: 'phage-explorer-codon-alignment', version: 1, name,
           source: { kind, description, reference, license }, alignment: { fasta, homologousCodons: true, orientation: 'coding-5to3', frame: 0, geneticCode, method, reference: homology } };
-        run(read(file, fasta).then(content => ({ kind: 'load' as const, input: { ...input, alignment: { ...input.alignment, fasta: content } } })));
+        run(signal => read(file, fasta, signal).then(content => ({ kind: 'load' as const, input: { ...input, alignment: { ...input.alignment, fasta: content } } })));
       }}><fieldset disabled={busy} style={{ display: 'grid', gap: '.75rem' }}><legend>Coding-alignment input draft</legend>
         <label style={label}>Coding alignment input type<select value={inputMode} onChange={event => { setInputMode(event.target.value as typeof inputMode); setConfirmed(false); }}>
           <option value="codon">Already aligned coding DNA</option><option value="protein">Aligned proteins and matching CDS DNA</option>

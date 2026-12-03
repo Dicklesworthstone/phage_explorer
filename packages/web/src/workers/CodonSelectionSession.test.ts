@@ -2,9 +2,10 @@ import { describe, it } from 'bun:test';
 import assert from 'node:assert/strict';
 import { CodonSelectionSession, executeCodonSelectionRequest, type CodonSelectionWorker, type CodonSelectionRequest,
   type CodonSelectionMessage, type CodonSelectionWork } from './CodonSelectionSession';
-import type { CodonAlignmentInput } from '../../../core/src/analysis/codon-selection';
+import { CODON_SELECTION_LIMITS, type CodonAlignmentInput } from '../../../core/src/analysis/codon-selection';
 import { createAnalysisRecord, serializeAnalysisRecord } from '../../../core/src/analysis-result';
 import { replaySavedResearch } from '../db/research-storage';
+import { readLocalTextFile } from '../utils/fileSystem';
 const fixture = (): CodonAlignmentInput => ({ format:'phage-explorer-codon-alignment',version:1,name:'Session test',
   source:{kind:'local',description:'Synthetic test supplied locally',reference:'Hand-derived fixture',license:'CC0'},
   alignment:{fasta:'>a\n'+'GCT'.repeat(10)+'\n>b\nGCCGAT'+'GCT'.repeat(8),homologousCodons:true,orientation:'coding-5to3',frame:0,geneticCode:11,method:'Aligned by construction',reference:'Test CDS columns'} });
@@ -96,6 +97,36 @@ describe('coding alignment worker requests and lifecycle',()=>{
     const {session,workers}=await load();const before=session.getSnapshot().accepted, pending=deferred<CodonSelectionRequest>();
     const running=session.run(pending.promise);session.cancel();await running;assert.equal(session.getSnapshot().busy,false);
     pending.reject(new Error('late file error'));await flush();assert.equal(workers.length,1);assert.strictEqual(session.getSnapshot().accepted,before);assert.equal(session.getSnapshot().error,null);session.deactivate();
+  });
+  it('cancels an owned FASTA loader before a delayed read completes and preserves a newer accepted request', async () => {
+    const { session, workers } = await load(), before = session.getSnapshot().accepted;
+    const source = fixture(), bytes = new TextEncoder().encode('\uFEFF' + source.alignment.fasta.replaceAll('\n', '\r\n'));
+    const held = deferred<ArrayBuffer>(), started = deferred<void>();
+    let readSignal: AbortSignal | undefined;
+    try {
+      const running = session.run(async signal => {
+        readSignal = signal;
+        const fasta = await readLocalTextFile({ size: bytes.length, arrayBuffer: () => {
+          started.resolve(); return held.promise;
+        } }, CODON_SELECTION_LIMITS.bytes, signal, true);
+        return { kind: 'load', input: { ...source, alignment: { ...source.alignment, fasta } } };
+      });
+      await started.promise;
+      assert.ok(readSignal); assert.equal(readSignal.aborted, false);
+      session.cancel();
+      assert.equal(await running, false); assert.equal(readSignal.aborted, true);
+      assert.equal(workers.length, 1); assert.strictEqual(session.getSnapshot().accepted, before);
+      assert.equal(session.getSnapshot().busy, false); assert.equal(session.getSnapshot().error, null);
+      assert.equal(await session.run({ kind: 'load', input: { ...source, name: 'Accepted after cancelled read' } }), true);
+      const accepted = session.getSnapshot().accepted;
+      held.resolve(bytes.slice().buffer); await flush();
+      assert.equal(workers.length, 2); assert.strictEqual(session.getSnapshot().accepted, accepted);
+      assert.equal(session.getSnapshot().error, null);
+      session.deactivate();
+      let invoked = false;
+      assert.equal(await session.run(async () => { invoked = true; return { kind: 'load', input: source }; }), false);
+      assert.equal(invoked, false, 'Inactive sessions must not start deferred local reads');
+    } finally { held.resolve(bytes.slice().buffer); session.deactivate(); }
   });
   it('terminates cancelled work and rejects a late successful worker reply',async()=>{
     const w=new FakeWorker(false),session=new CodonSelectionSession(()=>w);session.activate();const running=session.run({kind:'analyze',input:fixture(),options:{}});await flush();
