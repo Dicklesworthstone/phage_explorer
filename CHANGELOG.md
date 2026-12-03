@@ -24,13 +24,17 @@ All notable changes to [Phage Explorer](https://github.com/Dicklesworthstone/pha
   composition scores; remove unsupported biological explanations for lag peaks.
   [Usage, conventions and limits](README.md#reproducible-periodicity-analysis).
 
-### Exact CGR coordinates after long base runs
+### Exact, contiguous CGR counts in every compute path
 
 - Use integer grid coordinates in the shared TypeScript CGR kernel, preventing
   long homogeneous runs from rounding the following k-mer into the wrong cell.
-- Verify the full grid after 100 G bases followed by A, together with contiguous
-  ambiguity-separated counts. Accelerated ambiguity handling remains separate
-  work until both WASM variants are rebuilt and verified.
+- Reset the browser worker and Rust kernel at every unresolved DNA base, and
+  require a complete contiguous k-mer before counting again. Unknown bases no
+  longer create artificial k-mers between the resolved runs on either side.
+- Rebuild both baseline and SIMD WASM packages, including their inlined browser
+  modules, and verify their full grids against independently enumerated k-mers.
+  The same cases cover the actual WASM worker and its JavaScript fallback,
+  lowercase DNA, encoded missing bases, short runs and long homogeneous runs.
   [Core correction](https://github.com/Dicklesworthstone/phage_explorer/commit/020ea8f2795478a946ac0875c6bc955bd52f5259).
 
 ### Conditional minimum recombination from aligned DNA

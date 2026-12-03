@@ -2522,12 +2522,13 @@ impl CgrCountsResult {
 /// Compute Chaos Game Representation (CGR) counts for a sequence.
 ///
 /// Semantics match `packages/core/src/analysis/cgr.ts`:
-/// - Non-ACGT characters are skipped (no state update).
-/// - "Transient removal" uses the raw index: we only start plotting after `i >= k-1`,
-///   where `i` is the index in the *original* input (including skipped chars).
+/// - Non-ACGT characters reset the state and the consecutive resolved-base count.
+/// - A point is counted only after k consecutive A/C/G/T bases, so a grid cell
+///   represents an observed contiguous k-mer, never a match across ambiguity.
 ///
 /// # Inputs
-/// - `seq_bytes`: ASCII DNA/RNA bytes OR already-encoded ACGT05 (0..=4).
+/// - `seq_bytes`: ASCII DNA bytes OR already-encoded ACGT05 (0..=4).
+///   ASCII U is unresolved here, matching the DNA-only TypeScript CGR kernel.
 /// - `k`: CGR depth (resolution = 2^k). k=0 yields a 1x1 grid.
 ///
 /// # Outputs
@@ -2600,7 +2601,7 @@ pub fn cgr_counts(seq_bytes: &[u8], k: u32) -> CgrCountsResult {
     if k == 0 {
         // With resolution=1, all points land in cell 0.
         for &raw in seq_bytes {
-            let code = if raw <= 4 { raw } else { encode_base(raw) };
+            let code = cgr_base(raw);
             if code <= 3 {
                 counts[0] = counts[0].saturating_add(1);
                 total_points = total_points.saturating_add(1);
@@ -2625,10 +2626,14 @@ pub fn cgr_counts(seq_bytes: &[u8], k: u32) -> CgrCountsResult {
     let init = 1u32 << shift;
     let mut x_bits: u32 = init;
     let mut y_bits: u32 = init;
+    let mut valid_steps: u32 = 0;
 
-    for (i, &raw) in seq_bytes.iter().enumerate() {
-        let code = if raw <= 4 { raw } else { encode_base(raw) };
+    for &raw in seq_bytes {
+        let code = cgr_base(raw);
         if code > 3 {
+            x_bits = init;
+            y_bits = init;
+            valid_steps = 0;
             continue;
         }
 
@@ -2639,8 +2644,9 @@ pub fn cgr_counts(seq_bytes: &[u8], k: u32) -> CgrCountsResult {
 
         x_bits = (x_bits >> 1) | (bit_x << shift);
         y_bits = (y_bits >> 1) | (bit_y << shift);
+        valid_steps = valid_steps.saturating_add(1);
 
-        if i < (k as usize).saturating_sub(1) {
+        if valid_steps < k {
             continue;
         }
 
@@ -2678,6 +2684,16 @@ pub fn cgr_counts(seq_bytes: &[u8], k: u32) -> CgrCountsResult {
         max_count,
         total_points,
         entropy,
+    }
+}
+
+/// CGR is a DNA fingerprint. Other sequence kernels intentionally accept U as
+/// T; keep that policy out of the CGR transport so it agrees with the core API.
+fn cgr_base(raw: u8) -> u8 {
+    match raw {
+        0..=4 => raw,
+        b'U' | b'u' => SEQ_BASE_N,
+        _ => encode_base(raw),
     }
 }
 
@@ -2743,6 +2759,38 @@ mod cgr_tests {
     fn cgr_counts_skips_non_acgt_characters() {
         let r = cgr_counts(b"ANNT", 1);
         assert_eq!(r.total_points, 2);
+    }
+
+    #[test]
+    fn cgr_counts_never_joins_kmers_across_ambiguity() {
+        // The observed 2-mers AC and GT occupy (0,2) and (3,1) in a 4x4 grid.
+        // CG at (2,3) does not exist across the unresolved base.
+        for input in [b"ACNGT".as_slice(), b"acRgt", &[0, 1, 4, 2, 3]] {
+            let r = cgr_counts(input, 2);
+            let mut expected = vec![0; 16];
+            expected[8] = 1;
+            expected[7] = 1;
+            assert_eq!(r.counts, expected);
+            assert_eq!(r.total_points, 2);
+            assert_eq!(r.max_count, 1);
+            assert!((r.entropy - 1.0).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn cgr_counts_requires_a_complete_run_after_every_unknown() {
+        for input in [b"NNANNTNNGNN".as_slice(), b"ACNGT", b"NNNN", b"AuC"] {
+            let r = cgr_counts(input, 3);
+            assert_eq!(r.total_points, 0);
+            assert_eq!(r.max_count, 0);
+            assert_eq!(r.entropy, 0.0);
+            assert!(r.counts.iter().all(|&count| count == 0));
+        }
+        let r = cgr_counts(b"NNAAANAAAAN", 3);
+        assert_eq!(r.total_points, 3);
+        assert_eq!(r.counts[0], 3);
+        assert_eq!(cgr_counts(b"AuC", 0).total_points, 2);
+        assert_eq!(cgr_counts(b"AuC", 1).total_points, 2);
     }
 }
 

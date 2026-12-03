@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'bun:test';
+import * as Comlink from 'comlink';
 import { computeCGR } from '@phage-explorer/core';
+import type { HilbertWorkerAPI } from './hilbert.worker';
 
 import { loadWasmVariants } from './wasm-variants';
 
@@ -109,6 +111,44 @@ function expectCountsMatch(actual: Uint32Array, expected: Float32Array): void {
   }
 }
 
+/** Independent enumeration: a cell's bit j is supplied by base j of the
+ * contiguous k-mer, with the newest base in the highest bit. No CGR recurrence
+ * or kernel helper is used to decide whether a window exists or where it lands.
+ */
+function literalKmerGrid(sequence: string, k: number): number[] {
+  const counts = Array<number>(4 ** k).fill(0);
+  if (k === 0) {
+    counts[0] = [...sequence].filter(base => /^[ACGT]$/i.test(base)).length;
+    return counts;
+  }
+  for (let start = 0; start + k <= sequence.length; start++) {
+    const word = sequence.slice(start, start + k).toUpperCase();
+    if (!/^[ACGT]+$/.test(word)) continue;
+    let x = 0, y = 0;
+    for (let j = 0; j < k; j++) {
+      if (word[j] === 'T' || word[j] === 'G') x += 2 ** j;
+      if (word[j] === 'C' || word[j] === 'G') y += 2 ** j;
+    }
+    counts[y * 2 ** k + x]++;
+  }
+  return counts;
+}
+
+const sequenceCases = [
+  'ACNGT', 'NNacRgtNN', 'ACGTNRYSWKMBDHVACGT', 'A-C.G T',
+  'NNANNTNNGNN', 'NNAAANAAAAN', 'AuC', 'NNNN', '',
+  'G'.repeat(100) + 'ATCG', 'T'.repeat(100) + 'CGAT', 'C'.repeat(100) + 'TAGC',
+];
+
+function expectedMetadata(counts: number[]): { total: number; maximum: number; entropy: number } {
+  const total = counts.reduce((sum, count) => sum + count, 0);
+  return { total, maximum: Math.max(...counts), entropy: counts.reduce((sum, count) => {
+    if (!count) return sum;
+    const frequency = count / total;
+    return sum - frequency * Math.log2(frequency);
+  }, 0) };
+}
+
 for (const { name, wasm } of variants) {
 describe(`hilbert_rgba (WASM) parity [${name}]`, () => {
   it('matches JS reference (ACGT, order=4)', () => {
@@ -149,6 +189,29 @@ describe(`hilbert_rgba (WASM) parity [${name}]`, () => {
 
 for (const { name, wasm } of variants) {
 describe(`cgr_counts (WASM) parity [${name}]`, () => {
+  it('counts only observed contiguous DNA k-mers with exact cells after long runs', () => {
+    for (const sequence of sequenceCases) for (const k of [0, 1, 2, 3, 6]) {
+      const expected = literalKmerGrid(sequence, k), metadata = expectedMetadata(expected);
+      const result = wasm.cgr_counts(encodeAscii(sequence), k);
+      try {
+        expect(Array.from(result.counts)).toEqual(expected);
+        expect(result.total_points).toBe(metadata.total);
+        expect(result.max_count).toBe(metadata.maximum);
+        expect(result.entropy).toBeCloseTo(metadata.entropy, 12);
+        expectCountsMatch(result.counts, computeCGR(sequence, k).grid);
+      } finally { result.free(); }
+    }
+  });
+
+  it('resets encoded ACGT05 input at its missing-base value', () => {
+    const result = wasm.cgr_counts(new Uint8Array([0, 1, 4, 2, 3]), 2);
+    try {
+      expect(Array.from(result.counts)).toEqual(literalKmerGrid('ACNGT', 2));
+      expect(result.total_points).toBe(2);
+      expect(result.entropy).toBe(1);
+    } finally { result.free(); }
+  });
+
   it('matches core computeCGR for empty sequence (k=2)', () => {
     const expected = computeCGR('', 2);
 
@@ -200,4 +263,51 @@ describe(`cgr_counts (WASM) parity [${name}]`, () => {
     }
   });
 });
+}
+
+// Run the actual Comlink worker in isolated environments. Removing WebAssembly
+// only from the second worker exercises the real fallback without changing any
+// computed result, replacing a production module or mutating the test process.
+for (const javascriptOnly of [false, true]) {
+  it(`CGR worker preserves contiguous k-mers and transfers owned counts [${javascriptOnly ? 'JavaScript' : 'WASM'}]`, async () => {
+    const workerUrl = new URL('./hilbert.worker.ts', import.meta.url).href;
+    const loaderUrl = new URL('../lib/wasm-loader.ts', import.meta.url).href;
+    const source = `${javascriptOnly ? "Object.defineProperty(globalThis, 'WebAssembly', { value: undefined });" : ''}
+      const { getWasmCompute } = await import(${JSON.stringify(loaderUrl)});
+      const wasmAvailable = Boolean(await getWasmCompute());
+      await import(${JSON.stringify(workerUrl)});
+      postMessage({ cgrReady: true, wasmAvailable });`;
+    const url = URL.createObjectURL(new Blob([source], { type: 'text/javascript' }));
+    const worker = new Worker(url, { type: 'module' });
+    let api: Comlink.Remote<HilbertWorkerAPI> | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const wasmAvailable = await new Promise<boolean>((resolve, reject) => {
+        timer = setTimeout(() => reject(new Error('CGR worker initialization timed out')), 10000);
+        worker.onerror = event => reject(new Error(event.message));
+        worker.onmessage = event => { if (event.data?.cgrReady) resolve(event.data.wasmAvailable); };
+      });
+      clearTimeout(timer);
+      expect(wasmAvailable).toBe(!javascriptOnly);
+      api = Comlink.wrap<HilbertWorkerAPI>(worker);
+      for (const sequence of sequenceCases) for (const k of [0, 1, 2, 3, 6]) {
+        const expected = literalKmerGrid(sequence, k), metadata = expectedMetadata(expected);
+        const result = await api.renderCgr(sequence, k);
+        expect(result.grid).toBeInstanceOf(Uint32Array);
+        expect(Array.from(result.grid)).toEqual(expected);
+        expect(result.totalPoints).toBe(metadata.total);
+        expect(result.maxCount).toBe(metadata.maximum);
+        expect(result.entropy).toBeCloseTo(metadata.entropy, 12);
+      }
+      // A later transfer cannot detach or mutate an earlier accepted result.
+      const first = await api.renderCgr('ACNGT', 2);
+      await api.renderCgr('AAAA', 2);
+      expect(Array.from(first.grid)).toEqual(literalKmerGrid('ACNGT', 2));
+    } finally {
+      if (timer) clearTimeout(timer);
+      api?.[Comlink.releaseProxy]();
+      worker.terminate();
+      URL.revokeObjectURL(url);
+    }
+  }, 20000);
 }

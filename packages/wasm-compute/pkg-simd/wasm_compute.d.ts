@@ -500,12 +500,13 @@ export function calculate_gc_content(seq: string): number;
  * Compute Chaos Game Representation (CGR) counts for a sequence.
  *
  * Semantics match `packages/core/src/analysis/cgr.ts`:
- * - Non-ACGT characters are skipped (no state update).
- * - "Transient removal" uses the raw index: we only start plotting after `i >= k-1`,
- *   where `i` is the index in the *original* input (including skipped chars).
+ * - Non-ACGT characters reset the state and the consecutive resolved-base count.
+ * - A point is counted only after k consecutive A/C/G/T bases, so a grid cell
+ *   represents an observed contiguous k-mer, never a match across ambiguity.
  *
  * # Inputs
- * - `seq_bytes`: ASCII DNA/RNA bytes OR already-encoded ACGT05 (0..=4).
+ * - `seq_bytes`: ASCII DNA bytes OR already-encoded ACGT05 (0..=4).
+ *   ASCII U is unresolved here, matching the DNA-only TypeScript CGR kernel.
  * - `k`: CGR depth (resolution = 2^k). k=0 yields a 1x1 grid.
  *
  * # Outputs

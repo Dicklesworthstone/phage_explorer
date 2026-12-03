@@ -167,8 +167,12 @@ function renderCgr(sequence: string, k: number): CgrWorkerResult {
   let maxCount = 0;
   let totalPoints = 0;
 
-  let x = 0.5;
-  let y = 0.5;
+  // Integer grid coordinates avoid rounding onto a neighboring cell after
+  // long homogeneous runs. Only the last k resolved bases belong to a cell.
+  const highBit = kInt > 0 ? resolution / 2 : 0;
+  let x = 0;
+  let y = 0;
+  let validSteps = 0;
   const seq = sequence.toUpperCase();
 
   for (let i = 0; i < seq.length; i++) {
@@ -189,17 +193,19 @@ function renderCgr(sequence: string, k: number): CgrWorkerResult {
       cornerX = 1;
       cornerY = 1;
     } else {
+      // Do not join bases across an ambiguous position into a nonexistent k-mer.
+      x = 0;
+      y = 0;
+      validSteps = 0;
       continue;
     }
 
-    x = (x + cornerX) / 2;
-    y = (y + cornerY) / 2;
+    x = Math.floor(x / 2) + cornerX * highBit;
+    y = Math.floor(y / 2) + cornerY * highBit;
+    validSteps++;
 
-    if (i >= kInt - 1) {
-      // Clamp independently to prevent row wrapping artifacts at x=1.0 or y=1.0
-      const gridX = Math.min(Math.floor(x * resolution), resolution - 1);
-      const gridY = Math.min(Math.floor(y * resolution), resolution - 1);
-      const idx = gridY * resolution + gridX;
+    if (validSteps >= kInt) {
+      const idx = y * resolution + x;
 
       const next = (grid[idx] += 1);
       if (next > maxCount) maxCount = next;
