@@ -1,10 +1,11 @@
 /** One private coding-alignment workflow. It never reads the selected raw genome. */
 import { CODON_SELECTION_LIMITS, analyzeCodonSelection, createCodonSelectionRecord, parseCodonAlignmentFasta,
-  replayCodonSelectionRecord, resolveCodonSelectionOptions, validateCodonAlignment,
-  type CodonAlignmentInput, type CodonSequence, type CodonSelectionOptions, type CodonSelectionResult } from '../../../core/src/analysis/codon-selection';
+  projectProteinCodonAlignment, replayCodonSelectionRecord, resolveCodonSelectionOptions, validateCodonAlignment,
+  type CodonAlignmentInput, type CodonProjectionRequest, type CodonSequence, type CodonSelectionOptions, type CodonSelectionResult } from '../../../core/src/analysis/codon-selection';
 import type { AnalysisRecord } from '../../../core/src/analysis-result';
 
 export type CodonSelectionRequest = { kind: 'load'; input: CodonAlignmentInput }
+  | { kind: 'project'; input: CodonProjectionRequest }
   | { kind: 'import'; content: string }
   | { kind: 'analyze'; input: CodonAlignmentInput; options: Partial<CodonSelectionOptions> };
 export interface CodonSelectionWork { input: CodonAlignmentInput; sequences: CodonSequence[];
@@ -27,7 +28,8 @@ export async function executeCodonSelectionRequest(request: CodonSelectionReques
       return { ...replay, sequences: parseCodonAlignmentFasta(replay.input.alignment.fasta), options: replay.result.options, verified: true };
     }
     input = validateCodonAlignment(decoded);
-  } else if (request.kind === 'load' || request.kind === 'analyze') input = validateCodonAlignment(request.input);
+  } else if (request.kind === 'project') input = projectProteinCodonAlignment(request.input, progress);
+  else if (request.kind === 'load' || request.kind === 'analyze') input = validateCodonAlignment(request.input);
   else throw new Error('Unsupported codon workflow operation.');
   const sequences = parseCodonAlignmentFasta(input.alignment.fasta);
   if (request.kind === 'analyze') {

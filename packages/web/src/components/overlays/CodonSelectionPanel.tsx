@@ -1,5 +1,5 @@
 import React, { useEffect, useId, useMemo, useState, useSyncExternalStore } from 'react';
-import { CODON_GENETIC_CODES, type CodonAlignmentInput, type CodonEstimate, type CodonGeneticCode,
+import { CODON_GENETIC_CODES, exportCodonProjectionTsv, type CodonAlignmentInput, type CodonProjection, type CodonEstimate, type CodonGeneticCode,
   type CodonSelectionOptions, type CodonPairResult } from '../../../../core/src/analysis/codon-selection';
 import { serializeAnalysisRecord } from '../../../../core/src/analysis-result';
 import { CodonSelectionSession, type CodonSelectionRequest } from '../../workers/CodonSelectionSession';
@@ -41,6 +41,11 @@ export function CodonSelectionPanel(): React.ReactElement {
   const [storageBusy, setStorageBusy] = useState(false);
   const busy = analysisBusy || storageBusy;
   const [fasta, setFasta] = useState(''), [file, setFile] = useState<File | null>(null);
+  const [inputMode, setInputMode] = useState<'codon' | 'protein'>('codon');
+  const [proteinFasta, setProteinFasta] = useState(''), [proteinFile, setProteinFile] = useState<File | null>(null);
+  const [codingFasta, setCodingFasta] = useState(''), [codingFile, setCodingFile] = useState<File | null>(null);
+  const [initiation, setInitiation] = useState<CodonProjection['initiation']>('elongation');
+  const [terminalStop, setTerminalStop] = useState<CodonProjection['terminalStop']>('require-match');
   const [name, setName] = useState(''), [description, setDescription] = useState(''), [reference, setReference] = useState(''), [license, setLicense] = useState('');
   const [method, setMethod] = useState(''), [homology, setHomology] = useState(''), [confirmed, setConfirmed] = useState(false);
   const [geneticCode, setGeneticCode] = useState<CodonGeneticCode>(11), [kind, setKind] = useState<'local' | 'demo'>('local');
@@ -56,12 +61,20 @@ export function CodonSelectionPanel(): React.ReactElement {
     catch (cause) { setExportError(cause instanceof Error ? cause.message : String(cause)); }
   };
   const label: React.CSSProperties = { display: 'flex', flexDirection: 'column', gap: '.25rem' };
+  const exportAlignment = (mapping: boolean) => {
+    if (!accepted) return;
+    try {
+      downloadString(mapping ? exportCodonProjectionTsv(accepted.input) : accepted.input.alignment.fasta,
+        mapping ? 'codon-source-map.tsv' : 'projected-codons.fasta', mapping ? 'text/tab-separated-values' : 'text/plain');
+      setExportError(null);
+    } catch (cause) { setExportError(cause instanceof Error ? cause.message : String(cause)); }
+  };
   const grid: React.CSSProperties = { display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(220px,1fr))', gap: '.75rem' };
   const result = accepted?.result, pair = result?.pairs[pairIndex], pageCount = Math.ceil((pair?.windows.length ?? 0) / 50);
   const draftChanged = accepted && JSON.stringify(options) !== JSON.stringify(accepted.options);
   return <section aria-label="Private aligned codon comparison" style={{ display: 'grid', gap: '1rem', color: theme.colors.text, overflowWrap: 'anywhere' }}>
     <h3>Explicit coding-alignment dN/dS</h3>
-    <p>Load homologous CDS sequences already aligned by codons in coding 5′→3′ orientation. The selected raw genome and diff reference are not used as an alignment.
+    <p>Load homologous CDS sequences already aligned by codons, or project an existing protein alignment onto matching coding DNA in coding 5′→3′ orientation. The selected raw genome and diff reference are not used as an alignment.
       Inputs remain local. Counts and distances are descriptive; a large ratio alone is not evidence of positive selection. Save an accepted experiment locally or export before closing.</p>
     <SavedResearchPanel kind="codon-selection" suggestedName={`${accepted?.input.name ?? 'Aligned CDS'} · dN/dS`}
       capture={accepted?.record ? () => serializeAnalysisRecord(accepted.record!) : null}
@@ -79,16 +92,50 @@ export function CodonSelectionPanel(): React.ReactElement {
     <details open={!accepted}><summary>Prepare aligned CDS input</summary>
       <form onSubmit={event => {
         event.preventDefault(); if (!confirmed) return;
+        const read = (selected: File | null, pasted: string) => selected && selected.size > 2 * 1024 * 1024
+          ? Promise.reject(new Error('Each FASTA must be at most 2 MiB; the complete projected dataset, including sources, must also fit 2 MiB.'))
+          : selected ? selected.text() : Promise.resolve(pasted);
+        if (inputMode === 'protein') {
+          const declaration = { name, source: { kind, description, reference, license }, alignment: { geneticCode, method, reference: homology } };
+          run(Promise.all([read(proteinFile, proteinFasta), read(codingFile, codingFasta)]).then(([protein, coding]) => ({
+            kind: 'project' as const, input: { ...declaration, projection: { method: 'protein-cds-projection' as const, version: 1 as const,
+              proteinFasta: protein, codingFasta: coding, initiation, terminalStop } },
+          })));
+          return;
+        }
         const input: CodonAlignmentInput = { format: 'phage-explorer-codon-alignment', version: 1, name,
           source: { kind, description, reference, license }, alignment: { fasta, homologousCodons: true, orientation: 'coding-5to3', frame: 0, geneticCode, method, reference: homology } };
-        run(file && file.size > 2 * 1024 * 1024 ? Promise.reject(new Error('Aligned FASTA exceeds 2 MiB.'))
-          : (file ? file.text() : Promise.resolve(fasta)).then(content => ({ kind: 'load' as const, input: { ...input, alignment: { ...input.alignment, fasta: content } } })));
+        run(read(file, fasta).then(content => ({ kind: 'load' as const, input: { ...input, alignment: { ...input.alignment, fasta: content } } })));
       }}><fieldset disabled={busy} style={{ display: 'grid', gap: '.75rem' }}><legend>Coding-alignment input draft</legend>
-        <label style={label}>Aligned coding FASTA<textarea rows={5} value={fasta} disabled={!!file} spellCheck={false} onChange={event => setFasta(event.target.value)} /></label>
-        <label style={label}>Or choose aligned coding FASTA<input type="file" accept=".fa,.fasta,.fna,.aln,.txt" onChange={event => setFile(event.currentTarget.files?.[0] ?? null)} /></label>
-        {file && <button type="button" onClick={() => setFile(null)}>Use pasted coding alignment</button>}
-        <p>2–32 sequences, at most 30000 codons. Whole-codon gaps (---) are retained; partial-codon gaps and frameshifts are rejected.
-          Translate reverse-strand CDS into coding orientation before alignment. No strand, frame or homology is guessed.</p>
+        <label style={label}>Coding alignment input type<select value={inputMode} onChange={event => { setInputMode(event.target.value as typeof inputMode); setConfirmed(false); }}>
+          <option value="codon">Already aligned coding DNA</option><option value="protein">Aligned proteins and matching CDS DNA</option>
+        </select></label>
+        {inputMode === 'codon' ? <>
+          <label style={label}>Aligned coding FASTA<textarea rows={5} value={fasta} disabled={!!file} spellCheck={false} onChange={event => setFasta(event.target.value)} /></label>
+          <label style={label}>Or choose aligned coding FASTA<input type="file" accept=".fa,.fasta,.fna,.aln,.txt" onChange={event => setFile(event.currentTarget.files?.[0] ?? null)} /></label>
+          {file && <button type="button" onClick={() => setFile(null)}>Use pasted coding alignment</button>}
+          <p>2–32 sequences, at most 30000 codons. Whole-codon gaps (---) are retained; partial-codon gaps and frameshifts are rejected.
+            Translate reverse-strand CDS into coding orientation before alignment. No strand, frame or homology is guessed.</p>
+        </> : <>
+          <label style={label}>Aligned protein FASTA<textarea rows={5} value={proteinFasta} disabled={!!proteinFile} spellCheck={false} onChange={event => setProteinFasta(event.target.value)} /></label>
+          <label style={label}>Or choose aligned protein FASTA<input type="file" accept=".fa,.fasta,.faa,.afa,.aln,.txt" onChange={event => setProteinFile(event.currentTarget.files?.[0] ?? null)} /></label>
+          {proteinFile && <button type="button" onClick={() => setProteinFile(null)}>Use pasted protein alignment</button>}
+          <label style={label}>Matching coding DNA FASTA<textarea rows={5} value={codingFasta} disabled={!!codingFile} spellCheck={false} onChange={event => setCodingFasta(event.target.value)} /></label>
+          <label style={label}>Or choose matching coding DNA FASTA<input type="file" accept=".fa,.fasta,.fna,.ffn,.txt" onChange={event => setCodingFile(event.currentTarget.files?.[0] ?? null)} /></label>
+          {codingFile && <button type="button" onClick={() => setCodingFile(null)}>Use pasted coding DNA</button>}
+          <p>Both FASTAs must contain the same 2–32 unique record IDs. Proteins must already be aligned; CDS DNA must be ungapped and in coding orientation.
+            Each non-gap protein symbol consumes exactly one codon and each protein gap becomes ---. Translation mismatches, internal stops and frameshifts are refused.
+            X can match an ambiguous source codon; those codons remain excluded from dN/dS. Complete-CDS initiation sites are reported and excluded from the elongation dN/dS model.
+            The complete dataset with both original sources must fit 2 MiB.</p>
+          <label style={label}>CDS initiation convention<select value={initiation} onChange={event => setInitiation(event.target.value as typeof initiation)}>
+            <option value="elongation">Use elongation meanings at every codon (including partial CDS)</option>
+            <option value="complete-cds">Complete CDS: require a table-specific initiator and initial methionine</option>
+          </select></label>
+          <label style={label}>CDS terminal stop convention<select value={terminalStop} onChange={event => setTerminalStop(event.target.value as typeof terminalStop)}>
+            <option value="require-match">Require a matching * for any terminal stop codon</option>
+            <option value="omit">Permit omission of one actual final stop from the protein alignment</option>
+          </select></label>
+        </>}
         <div style={grid}>{[
           ['Codon dataset name', name, setName], ['Coding source description', description, setDescription], ['Coding source reference', reference, setReference],
           ['Coding license or permissions', license, setLicense], ['Codon alignment method and version', method, setMethod], ['Homologous CDS provenance', homology, setHomology],
@@ -97,8 +144,10 @@ export function CodonSelectionPanel(): React.ReactElement {
           {CODON_GENETIC_CODES.map(code => <option key={code} value={code}>NCBI table {code}</option>)}</select></div>
         <div><label htmlFor={`${id}-kind`}>Coding input provenance</label><select id={`${id}-kind`} value={kind} onChange={event => setKind(event.target.value as typeof kind)}>
           <option value="local">User-supplied local sequences</option><option value="demo">Explicit synthetic example</option></select></div>
-        <label><input type="checkbox" required checked={confirmed} onChange={event => setConfirmed(event.target.checked)} /> I declare homologous codon columns, coding 5′→3′ orientation and frame-zero boundaries.</label>
-        <button type="submit">Load and validate coding alignment</button>
+        <label><input type="checkbox" required checked={confirmed} onChange={event => setConfirmed(event.target.checked)} /> {inputMode === 'protein'
+          ? 'I declare homologous protein-alignment columns and matching CDS DNA in coding 5′→3′ orientation with frame-zero boundaries.'
+          : 'I declare homologous codon columns, coding 5′→3′ orientation and frame-zero boundaries.'}</label>
+        <button type="submit">{inputMode === 'protein' ? 'Project and validate codon alignment' : 'Load and validate coding alignment'}</button>
       </fieldset></form>
     </details>
     {accepted && options && <>
@@ -106,6 +155,9 @@ export function CodonSelectionPanel(): React.ReactElement {
       <p>{accepted.input.source.kind === 'demo' ? 'Explicit synthetic input' : 'User-supplied local input'}: {accepted.input.source.description}. Source: {accepted.input.source.reference}.
         Permissions: {accepted.input.source.license}. Alignment: {accepted.input.alignment.method}; {accepted.input.alignment.reference}.
         NCBI table {accepted.input.alignment.geneticCode}. {accepted.sequences.length} sequences, {accepted.sequences[0].sequence.length / 3} aligned codons.</p>
+      {accepted.input.projection && <p data-testid="codon-projection-summary">Protein/CDS projection verified from both retained source FASTAs.
+        {' '}Initiation: {accepted.input.projection.initiation}; terminal stop: {accepted.input.projection.terminalStop}.
+        {' '}The source map retains coding-DNA coordinates and explicitly omitted terminal stops. Homology remains a supplied declaration.</p>}
       <form onSubmit={event => { event.preventDefault(); run({ kind: 'analyze', input: accepted.input, options }); }}>
         <fieldset disabled={busy} style={{ display: 'grid', gap: '.75rem' }}><legend>Codon comparison settings</legend><div style={grid}>
           <div><label htmlFor={`${id}-comparison`}>Coding comparison mode</label><select id={`${id}-comparison`} value={options.comparison} onChange={event => {
@@ -124,7 +176,9 @@ export function CodonSelectionPanel(): React.ReactElement {
         </fieldset>
       </form>
       <div><button type="button" disabled={busy} onClick={() => save(false)}>Export accepted codon dataset</button>{' '}
-        <button type="button" disabled={busy || !accepted.record} onClick={() => save(true)}>Export accepted codon comparison</button></div>
+        <button type="button" disabled={busy || !accepted.record} onClick={() => save(true)}>Export accepted codon comparison</button>
+        {accepted.input.projection && <>{' '}<button type="button" disabled={busy} onClick={() => exportAlignment(false)}>Export projected codon FASTA</button>{' '}
+          <button type="button" disabled={busy} onClick={() => exportAlignment(true)}>Export codon source map</button></>}</div>
     </>}
     {result && accepted?.record && <section data-testid="codon-result" data-result-id={accepted.record.resultId}>
       <h4>Conditional coding-sequence estimates</h4>

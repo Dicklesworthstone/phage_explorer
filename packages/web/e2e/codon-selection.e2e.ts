@@ -95,3 +95,55 @@ test('explicit aligned CDS input reaches real workers and survives export, reloa
     await info.attach('coding-evidence-identities', { body: JSON.stringify({ original: record.resultId, windowed: windowRecord.resultId, counts: { S: fit.synonymousSites, N: fit.nonsynonymousSites, Sd: 1, Nd: 1 } }), contentType: 'application/json' });
   } finally { await finalize(); }
 });
+
+test('protein-guided codons retain exact sources, initiation rules and source maps through real workers and replay', async ({ page }, info) => {
+  test.setTimeout(180000); const {pageErrors,finalize} = setupTestHarness(page,info);
+  const proteins = '>a\nM-AQ\n>b\nMTAQ\n', coding = '>b\nGTGACCGCCCAGTAG\n>a\nATGGCTCAATAA\n';
+  const requests: string[] = []; page.on('request',request => requests.push(`${request.url()} ${request.postData() ?? ''}`));
+  await page.addInitScript(() => localStorage.setItem('phage-explorer-main-prefs',JSON.stringify({experienceLevel:'power'})));
+  try {
+    await page.goto('/?phage=lambda&model=0'); await expectExplorerIdentity(page,info);
+    const welcome = page.getByRole('dialog',{name:'Welcome to Phage Explorer'});
+    if (await welcome.isVisible()) await welcome.getByRole('button',{name:'Skip',exact:true}).click();
+    let panel = await openPanel(page);
+    await panel.getByLabel('Coding alignment input type',{exact:true}).selectOption('protein');
+    await panel.getByLabel('Aligned protein FASTA',{exact:true}).fill(proteins);
+    await panel.getByLabel('Matching coding DNA FASTA',{exact:true}).fill(coding);
+    for (const [label,value] of Object.entries({
+      'Codon dataset name':'Private protein projection', 'Coding source description':'Local protein and CDS inputs',
+      'Coding source reference':'Known synthetic matching translations', 'Coding license or permissions':'CC0 test fixture',
+      'Codon alignment method and version':'Hand-aligned proteins v1', 'Homologous CDS provenance':'Constructed matching protein columns',
+    })) await panel.getByLabel(label,{exact:true}).fill(value);
+    await panel.getByLabel('CDS initiation convention',{exact:true}).selectOption('complete-cds');
+    await panel.getByLabel('CDS terminal stop convention',{exact:true}).selectOption('omit');
+    await panel.getByRole('checkbox',{name:'I declare homologous protein-alignment columns and matching CDS DNA in coding 5′→3′ orientation with frame-zero boundaries.',exact:true}).check();
+    await panel.getByRole('button',{name:'Project and validate codon alignment',exact:true}).click();
+    await expect(panel.getByTestId('codon-projection-summary')).toContainText('complete-cds');
+    const projected = await download(page,()=>panel.getByRole('button',{name:'Export projected codon FASTA',exact:true}).click());
+    expect(projected).toBe('>a\nATG---GCTCAA\n>b\nGTGACCGCCCAG\n');
+    const dataset = JSON.parse(await download(page,()=>panel.getByRole('button',{name:'Export accepted codon dataset',exact:true}).click()));
+    expect(dataset.version).toBe(2); expect(dataset.projection.proteinFasta).toBe(proteins); expect(dataset.projection.codingFasta).toBe(coding);
+    const mapping = await download(page,()=>panel.getByRole('button',{name:'Export codon source map',exact:true}).click());
+    expect(mapping).toContain('"a"\t1\t2\t\t\t"-"\t"---"\t"alignment-gap"');
+    expect(mapping).toContain('"a"\t\t\t9\t12\t"*"\t"TAA"\t"omitted-terminal-stop"');
+    await panel.getByRole('button',{name:'Run aligned codon comparison',exact:true}).click();
+    await expect(panel.getByTestId('codon-status')).toContainText('Aligned codon comparison complete');
+    await expect(panel.getByTestId('codon-exclusions')).toContainText('initiation: 1');
+    const saved = await download(page,()=>panel.getByRole('button',{name:'Export accepted codon comparison',exact:true}).click());
+    const record = await parseAnalysisRecord(saved), evidence = record.fields.comparisons.value as unknown as CodonSelectionResult;
+    expect(evidence.pairs[0].overall.retained).toBe(2); expect(evidence.pairs[0].overall.nonsynonymousDifferences).toBe(0);
+    expect(evidence.sequences.map(row=>row.aminoAcids)).toEqual(['M-AQ','MTAQ']);
+    await panel.getByText('Prepare aligned CDS input',{exact:true}).click();
+    await panel.getByLabel('Matching coding DNA FASTA',{exact:true}).fill(coding.replace('GCT','GAT'));
+    await panel.getByRole('button',{name:'Project and validate codon alignment',exact:true}).click();
+    await expect(panel.getByRole('alert')).toContainText('Translation mismatch');
+    await expect(panel.getByTestId('codon-result')).toHaveAttribute('data-result-id',record.resultId);
+    await page.reload(); await expectExplorerIdentity(page,info); panel = await openPanel(page);
+    await panel.getByLabel('Import codon dataset or saved comparison JSON',{exact:true}).setInputFiles({name:'projected-codons.json',mimeType:'application/json',buffer:Buffer.from(saved)});
+    await expect(panel.getByTestId('codon-status')).toContainText('Verified codon replay');
+    await expect(panel.getByTestId('codon-result')).toHaveAttribute('data-result-id',record.resultId);
+    expect((await parseAnalysisRecord(await download(page,()=>panel.getByRole('button',{name:'Export accepted codon comparison',exact:true}).click()))).resultId).toBe(record.resultId);
+    expect(requests.filter(request=>request.includes('GTGACCGCCCAGTAG')||request.includes('ATGGCTCAATAA')||request.includes('Private protein projection'))).toEqual([]);
+    expect(pageErrors).toEqual([]);
+  } finally { await finalize(); }
+});

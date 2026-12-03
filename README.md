@@ -777,6 +777,63 @@ unknown topology, ambiguous DNA or an incompatible crossover is rejected.
 | **Periodicity Analysis** | Spectral analysis of GC% and purine runs; identifies repeating motifs (tandem repeats, period-3 codon patterns) |
 | **K-mer Frequency** | 256-element tetranucleotide vectors for phylogenetic profiling; base-4 encoding for O(1) lookup |
 
+#### Project protein alignments onto matching CDS
+
+Open **Selection pressure (dN/dS)** from the browser command palette, or press
+**Alt+Shift+S**. Under **Prepare aligned CDS input**, set **Coding alignment input
+type** to **Aligned proteins and matching CDS DNA**. Supply an existing protein
+alignment and ungapped DNA CDSs in coding 5′→3′ orientation, declare their source,
+alignment method and homology evidence, then choose **Project and validate codon
+alignment**. **Run aligned codon comparison** analyzes the accepted projection.
+The selected genome and diff reference do not supply an implicit alignment.
+
+The same workflow is available from local files:
+
+```bash
+phage-explorer codon-selection project aligned-proteins.faa --cds matching-cds.fna \
+  --name "Protein-guided CDS comparison" \
+  --source "Local supplied sequences" --reference "Dataset citation" \
+  --license "Dataset permissions" --alignment-method "Protein alignment method and version" \
+  --homology-reference "Evidence establishing homologous columns" --genetic-code 11 \
+  --initiation complete-cds --terminal-stop omit --output projected-codons.json
+phage-explorer codon-selection analyze projected-codons.json --output codon-comparison.json
+phage-explorer codon-selection replay codon-comparison.json --output verified-codon-comparison.json
+```
+
+Both FASTAs must have the same **2–32 unique record IDs**; record order may
+differ. Every protein residue consumes one source codon, and every protein gap
+becomes `---`. The protein alignment may have at most **30,000 columns**, and the
+complete dataset, including both original FASTAs, must fit **2 MiB**. Translation
+mismatches, internal stops, partial codons and gapped CDS DNA are refused. Protein
+`X` can match ambiguous DNA; those codons remain excluded from dN/dS.
+
+Choose NCBI table **1, 4, 11, 15 or 25** and explicit translation conventions:
+
+- **Initiation:** `elongation` (the default) uses ordinary codon meanings at every
+  position. `complete-cds` requires a table-specific initiator and matches it to
+  initial methionine. Declared initiation columns are reported and excluded from
+  the elongation dN/dS model, so an ATG/GTG start difference is not counted as an
+  amino-acid substitution.
+- **Terminal stop:** `require-match` (the default) requires a protein `*` for any
+  terminal stop codon. `omit` permits exactly one actual final stop to be absent
+  from the protein alignment; it never discards an extra sense codon.
+
+Export the accepted dataset or comparison JSON to retain both exact source texts,
+policies and provenance for fresh validation and replay. Browser exports also
+provide projected FASTA and a source-coordinate TSV; add `--format fasta` or
+`--format map` to the CLI projection command for those outputs. The map uses
+zero-based half-open coordinates in the supplied coding FASTA and records gaps
+and omitted terminal stops explicitly. Keep JSON for reproducible replay.
+
+Projection checks translation consistency with a supplied alignment. It does
+not align proteins or establish biological homology. The resulting pairwise
+dN/dS remains a conditional descriptive estimate, not a selection-significance
+test. [Core projection tests](packages/core/src/analysis/codon-selection.test.ts),
+[actual worker tests](packages/web/src/workers/CodonSelectionSession.native.test.ts)
+and [CLI round trips](packages/tui/src/commands/codon-selection.test.ts) cover
+known alignments, alternative initiation, stop handling, rejected inputs,
+cancellation and numerical replay.
+
 ### Non-B DNA Detection
 
 | Structure | Algorithm |

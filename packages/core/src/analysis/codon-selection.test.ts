@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createAnalysisRecord, parseAnalysisRecord, serializeAnalysisRecord } from '../analysis-result';
 import { analyzeCodonSelection, countCodonPair, createCodonSelectionRecord, parseCodonAlignmentFasta,
   replayCodonSelectionRecord, resolveCodonSelectionOptions, translateSelectionCodon, validateCodonAlignment,
-  type CodonAlignmentInput } from './codon-selection';
+  projectProteinCodonAlignment, exportCodonProjectionTsv, type CodonProjectionRequest, type CodonAlignmentInput } from './codon-selection';
 
 export const codingFixture = (): CodonAlignmentInput => ({
   format: 'phage-explorer-codon-alignment', version: 1, name: 'Hand-derived coding comparison',
@@ -78,6 +78,143 @@ describe('explicit codon inputs', () => {
     const input = changed(Array.from({length:32},(_,i)=>`>s${i}\nGCT`).join('\n'));
     assert.throws(() => analyzeCodonSelection(input, { comparison:'all-pairs' }), /budget/);
     assert.throws(() => analyzeCodonSelection(changed('>a\n'+'GCT'.repeat(5000)+'\n>b\n'+'GCT'.repeat(5000)), { windowCodons:1 }), /budget/);
+  });
+});
+
+const projectionFixture = (): CodonProjectionRequest => ({
+  name: 'Exact supplied protein/CDS projection', source: codingFixture().source,
+  alignment: { geneticCode: 11, method: 'Hand-aligned proteins', reference: 'Synthetic homologous columns by construction' },
+  projection: { method: 'protein-cds-projection', version: 1,
+    proteinFasta: '>left sampled protein\nM-AQ*\n>right second protein\nMTAQ*\n',
+    codingFasta: '>right coding source\nGTGACCGCCCAGTAG\n>left coding source\nATGGCTCAATAA\n',
+    initiation: 'complete-cds', terminalStop: 'require-match' },
+});
+describe('source-bound protein to codon projection', () => {
+  it('projects known gapped proteins onto their exact CDSs by ID, with complete source retention', () => {
+    const request = projectionFixture(), before = structuredClone(request), phases: string[] = [];
+    const input = projectProteinCodonAlignment(request, phase => phases.push(phase));
+    assert.equal(input.version, 2);
+    assert.equal(input.alignment.fasta, '>left sampled protein\nATG---GCTCAATAA\n>right second protein\nGTGACCGCCCAGTAG\n');
+    assert.deepEqual(input.projection, request.projection); assert.deepEqual(request, before);
+    assert.ok(phases.some(phase => phase.includes('Projecting protein 2/2')));
+    assert.deepEqual(validateCodonAlignment(input), input);
+    const parsed = parseCodonAlignmentFasta(input.alignment.fasta);
+    assert.equal(parsed[0].sequence.replaceAll('-', ''), 'ATGGCTCAATAA');
+    assert.equal(parsed[1].sequence, 'GTGACCGCCCAGTAG');
+    const result = analyzeCodonSelection(input);
+    assert.equal(result.pairs[0].overall.excluded.gap, 1); assert.equal(result.pairs[0].overall.excluded.stop, 1);
+    assert.equal(result.pairs[0].overall.retained, 2); assert.equal(result.pairs[0].overall.excluded.initiation, 1);
+    assert.deepEqual(result.initiationColumns, [{sequenceId:'left',alignmentCodon:0},{sequenceId:'right',alignmentCodon:0}]);
+    assert.equal(result.sequences[1].aminoAcids, 'MTAQ*');
+  });
+  it('does not misclassify alternative initiation as a nonsynonymous elongation change', () => {
+    const request = projectionFixture();
+    request.projection.proteinFasta = '>a\nMARA*\n>b\nMARA*\n';
+    request.projection.codingFasta = '>a\nATGGCTCGTGCTTAA\n>b\nGTGGCTCGTGCTTAA\n';
+    const result = analyzeCodonSelection(projectProteinCodonAlignment(request));
+    assert.equal(result.pairs[0].overall.excluded.initiation, 1);
+    assert.equal(result.pairs[0].overall.retained, 3);
+    assert.equal(result.pairs[0].overall.nonsynonymousDifferences, 0);
+    assert.equal(result.pairs[0].overall.synonymousDifferences, 0);
+    assert.equal(result.pairs[0].overall.dN.value, 0);
+    assert.equal(result.pairs[0].overall.omega, null);
+    assert.deepEqual(result.sequences.map(row => row.aminoAcids), ['MARA*','MARA*']);
+  });
+  it('keeps shifted initiation columns out of the selected pairwise or complete-deletion model', () => {
+    const request = projectionFixture();
+    request.projection.proteinFasta = '>a\nMAA\n>b\nMAA\n>c\n-MA\n';
+    request.projection.codingFasta = '>a\nATGGCTGCT\n>b\nGTGGCCGCC\n>c\nATGGCT\n';
+    const input = projectProteinCodonAlignment(request);
+    const pairwise = analyzeCodonSelection(input, {comparison:'all-pairs',missing:'pairwise'}).pairs[0].overall;
+    const complete = analyzeCodonSelection(input, {comparison:'all-pairs',missing:'complete'}).pairs[0].overall;
+    assert.equal(pairwise.retained, 2); assert.equal(pairwise.excluded.initiation, 1);
+    assert.equal(complete.retained, 1); assert.equal(complete.excluded.initiation, 1);
+    assert.equal(complete.excluded['complete-deletion'], 1);
+  });
+  it('uses explicit initiation and terminal-stop rules, retaining omitted stop coordinates', () => {
+    const request = projectionFixture(); request.projection.proteinFasta = request.projection.proteinFasta.replaceAll('*', '');
+    assert.throws(() => projectProteinCodonAlignment(request), /length mismatch/);
+    request.projection.terminalStop = 'omit';
+    const input = projectProteinCodonAlignment(request);
+    assert.equal(input.alignment.fasta, '>left sampled protein\nATG---GCTCAA\n>right second protein\nGTGACCGCCCAG\n');
+    const rows = exportCodonProjectionTsv(input).trim().split('\n').filter(line => !line.startsWith('#')).slice(1)
+      .map(line => line.split('\t').map(cell => cell === '' ? null : JSON.parse(cell)));
+    assert.deepEqual(rows.find(row => row[0] === 'left' && row[1] === 1), ['left',1,2,null,null,'-','---','alignment-gap']);
+    assert.deepEqual(rows.find(row => row[0] === 'left' && row[1] === 2), ['left',2,3,3,6,'A','GCT','translated']);
+    assert.deepEqual(rows.find(row => row[0] === 'right' && row[1] === 0), ['right',0,1,0,3,'M','GTG','initiator']);
+    assert.deepEqual(rows.find(row => row[0] === 'left' && row[7] === 'omitted-terminal-stop'), ['left',null,null,9,12,'*','TAA','omitted-terminal-stop']);
+    request.projection.initiation = 'elongation';
+    assert.throws(() => projectProteinCodonAlignment(request), /GTG translates to V, not M/);
+    const retained = projectionFixture(); retained.projection.terminalStop = 'omit';
+    assert.throws(() => projectProteinCodonAlignment(retained), /use require-match/);
+  });
+  it('uses the declared alternative genetic code and never guesses an initiator from M', () => {
+    for (const [code, aa, codon] of [[4,'W','TGA'],[15,'Q','TAG'],[25,'G','TGA']] as const) {
+      const request = projectionFixture(); request.alignment.geneticCode = code;
+      request.projection.proteinFasta = `>a\nM${aa}\n>b\nM${aa}\n`;
+      request.projection.codingFasta = `>a\nATG${codon}TAA\n>b\nATG${codon}TAA\n`; request.projection.terminalStop = 'omit';
+      assert.equal(parseCodonAlignmentFasta(projectProteinCodonAlignment(request).alignment.fasta)[0].sequence, 'ATG'+codon);
+      request.alignment.geneticCode = 1; assert.throws(() => projectProteinCodonAlignment(request), /Translation mismatch/);
+    }
+    const request = projectionFixture(); request.projection.codingFasta = request.projection.codingFasta.replace('GTG', 'GCC');
+    assert.throws(() => projectProteinCodonAlignment(request), /does not start with an initiator/);
+  });
+  it('preserves ambiguous source codons as missing evidence without inventing known residues', () => {
+    const request = projectionFixture(); request.projection.proteinFasta = '>a\nMX\n>b\nMA\n';
+    request.projection.codingFasta = '>a\nATGNNN\n>b\nATGGCT\n';
+    const input = projectProteinCodonAlignment(request), result = analyzeCodonSelection(input);
+    assert.match(input.alignment.fasta, /NNN/); assert.equal(result.pairs[0].overall.excluded.ambiguous, 1);
+    request.projection.codingFasta = '>a\nATGAAA\n>b\nATGGCT\n';
+    assert.throws(() => projectProteinCodonAlignment(request), /AAA translates to K, not X/);
+    request.projection.codingFasta = '>a\nATGNNN\n>b\nATGGCN\n';
+    assert.throws(() => projectProteinCodonAlignment(request), /GCN translates to X, not A/);
+  });
+  it('refuses duplicate/unmatched identifiers, malformed alphabets, internal stops and frameshifts', () => {
+    const changes: Array<(value: CodonProjectionRequest) => void> = [
+      value => { value.projection.proteinFasta = '>left\nMA\n>left\nMA'; },
+      value => { value.projection.codingFasta = '>left\nATGGCT\n>left\nATGGCT'; },
+      value => { value.projection.codingFasta = value.projection.codingFasta.replace('>right', '>other'); },
+      value => { value.projection.codingFasta += '>extra\nATG'; },
+      value => { value.projection.codingFasta = value.projection.codingFasta.replace('ATGGCT', 'ATGG'); },
+      value => { value.projection.codingFasta = value.projection.codingFasta.replace('ATG', 'AUG'); },
+      value => { value.projection.codingFasta = value.projection.codingFasta.replace('ATG', 'A-G'); },
+      value => { value.projection.proteinFasta = value.projection.proteinFasta.replace('M-AQ*', 'M*A-Q'); },
+      value => { value.projection.proteinFasta = value.projection.proteinFasta.replace('M-AQ*', '-----'); },
+      value => { value.projection.proteinFasta = value.projection.proteinFasta.replace('M-AQ*', 'M-AQ'); },
+      value => { value.projection.proteinFasta = value.projection.proteinFasta.replace('M-AQ*', 'M-BQ*'); },
+      value => { value.projection.proteinFasta = value.projection.proteinFasta.replace('M-AQ*', 'M A Q'); },
+    ];
+    for (const change of changes) { const value = projectionFixture(); change(value); assert.throws(() => projectProteinCodonAlignment(value)); }
+    const extraSense = projectionFixture(); extraSense.projection.terminalStop = 'omit';
+    extraSense.projection.proteinFasta = '>a\nM\n>b\nM'; extraSense.projection.codingFasta = '>a\nATGGCT\n>b\nATGGCT';
+    assert.throws(() => projectProteinCodonAlignment(extraSense), /length mismatch/);
+  });
+  it('bounds source size, rows and columns and supports aborting work through progress', () => {
+    const rows = projectionFixture(); rows.projection.proteinFasta = Array.from({length:33},(_,i)=>`>s${i}\nM`).join('\n');
+    assert.throws(() => projectProteinCodonAlignment(rows), /at most 32/);
+    const columns = projectionFixture(); columns.projection.proteinFasta = '>a\n'+'A'.repeat(30001)+'\n>b\n'+'A'.repeat(30001);
+    assert.throws(() => projectProteinCodonAlignment(columns), /30000/);
+    const bytes = projectionFixture(); bytes.projection.codingFasta = 'A'.repeat(2*1024*1024+1);
+    assert.throws(() => projectProteinCodonAlignment(bytes), /2 MiB/);
+    const combined = projectionFixture(); combined.projection.initiation = 'elongation';
+    combined.projection.proteinFasta = Array.from({length:32},(_,i)=>`>s${i}\n${'A'.repeat(10000)}`).join('\n');
+    combined.projection.codingFasta = Array.from({length:32},(_,i)=>`>s${i}\n${'GCT'.repeat(10000)}`).join('\n');
+    assert.throws(() => projectProteinCodonAlignment(combined), /2 MiB/);
+    assert.throws(() => projectProteinCodonAlignment(projectionFixture(), () => { throw new DOMException('cancelled', 'AbortError'); }), /cancelled/);
+  });
+  it('reprojects source-bound saved analyses and rejects validly rehashed inconsistent alignments', async () => {
+    const input = projectProteinCodonAlignment(projectionFixture()), result = analyzeCodonSelection(input, {windowCodons:2});
+    const record = await createCodonSelectionRecord(input, result);
+    const replay = await replayCodonSelectionRecord(serializeAnalysisRecord(record));
+    assert.deepEqual(replay.input, input); assert.deepEqual(replay.record, record);
+    assert.deepEqual(replay.result, result); assert.equal(record.method.version, '1');
+    const changed = structuredClone(input); changed.projection!.codingFasta = changed.projection!.codingFasta.replace('GCT', 'GCC');
+    assert.throws(() => validateCodonAlignment(changed), /differs from the retained/);
+    const forged = await createAnalysisRecord({...record,inputs:record.inputs.map(({sha256:_sha,...row})=>({...row,data:changed as any}))});
+    await assert.rejects(replayCodonSelectionRecord(serializeAnalysisRecord(forged)), /differs from the retained/);
+    assert.throws(() => validateCodonAlignment({...input,version:1}), /Unsupported/);
+    const {projection:_projection,...missing} = input; assert.throws(() => validateCodonAlignment(missing), /exact protein\/CDS/);
+    assert.throws(() => exportCodonProjectionTsv(codingFixture()), /requires an alignment projected/);
   });
 });
 

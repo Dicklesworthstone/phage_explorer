@@ -6,6 +6,26 @@ All notable changes to [Phage Explorer](https://github.com/Dicklesworthstone/pha
 
 ## Unreleased
 
+### Protein-guided codon alignments from matching CDSs
+
+- Project existing protein alignments onto matching ungapped CDS FASTAs by exact
+  unique IDs. Verify each residue under the declared genetic code, preserve
+  protein gaps as whole codon gaps, and reject translation mismatches, internal
+  stops, unmatched records and frameshifts without guessing homology.
+- Make initiation and terminal-stop conventions explicit. Accept table-specific
+  initiators as methionine only for declared complete CDSs, and report/exclude
+  initiation columns from the elongation dN/dS model. Optional stop omission
+  removes only an actual final stop and retains its source coordinates.
+- Add browser preparation controls and `codon-selection project`, projected
+  FASTA and source-map exports, and version-2 datasets retaining both original
+  source texts. Reconstruct the projection during validation and numerical replay;
+  preserve accepted evidence when worker work fails or is cancelled.
+- Verify known gapped alignments, alternative codes, start-only differences,
+  shifted initiation masks, source limits and tampered replay, plus actual worker
+  cancellation and CLI file/stdin round trips. The focused core, session, worker
+  and CLI suite passes 55 tests.
+  [Commands, browser controls and interpretation](README.md#project-protein-alignments-onto-matching-cds).
+
 ### Reproducible periodicity experiments
 
 - Run complete-genome periodicity in a cancellable dedicated browser worker,

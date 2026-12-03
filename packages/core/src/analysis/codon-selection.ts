@@ -11,20 +11,36 @@ export const CODON_SELECTION_LIMITS = { bytes: 2 * 1024 * 1024, samples: 32, cod
 export const CODON_GENETIC_CODES = SUPPORTED_GENETIC_CODES;
 export type CodonGeneticCode = GeneticCode;
 export interface CodonSequence { id: string; description: string; sequence: string }
+export interface CodonProjection {
+  method: 'protein-cds-projection'; version: 1;
+  /** Exact supplied texts, retained so validation and replay can redo the projection. */
+  proteinFasta: string; codingFasta: string;
+  /** Complete CDSs may translate a table-specific first initiator to methionine. */
+  initiation: 'elongation' | 'complete-cds';
+  /** Omission is explicit and removes exactly one final translated stop, if present. */
+  terminalStop: 'require-match' | 'omit';
+}
 export interface CodonAlignmentInput {
-  format: 'phage-explorer-codon-alignment'; version: 1; name: string;
+  format: 'phage-explorer-codon-alignment'; version: 1 | 2; name: string;
   source: { kind: 'local' | 'demo'; description: string; reference: string; license: string };
   alignment: { fasta: string; homologousCodons: true; orientation: 'coding-5to3'; frame: 0;
     geneticCode: CodonGeneticCode; method: string; reference: string };
+  /** Required for version 2; absent from existing version-1 aligned inputs. */
+  projection?: CodonProjection;
+}
+export interface CodonProjectionRequest {
+  name: string; source: CodonAlignmentInput['source'];
+  alignment: Pick<CodonAlignmentInput['alignment'], 'geneticCode' | 'method' | 'reference'>;
+  projection: CodonProjection;
 }
 export interface CodonSelectionOptions {
   comparison: 'reference' | 'all-pairs'; referenceId: string | null;
   startCodon: number; endCodon: number; windowCodons: number;
   missing: 'pairwise' | 'complete';
 }
-export type CodonExclusion = 'gap' | 'ambiguous' | 'stop' | 'no-sense-path' | 'complete-deletion';
+export type CodonExclusion = 'gap' | 'ambiguous' | 'stop' | 'no-sense-path' | 'complete-deletion' | 'initiation';
 export interface CodonCounts {
-  retained: number; excluded: Record<CodonExclusion, number>;
+  retained: number; excluded: Record<Exclude<CodonExclusion, 'initiation'>, number> & { initiation?: number };
   synonymousSites: number; nonsynonymousSites: number;
   synonymousDifferences: number; nonsynonymousDifferences: number;
   pathFilteredCodons: number; rejectedPaths: number;
@@ -39,6 +55,8 @@ export interface CodonSelectionResult {
   options: CodonSelectionOptions; geneticCode: CodonGeneticCode; alignmentCodons: number;
   sequences: Array<{ id: string; description: string; aminoAcids: string }>;
   pairs: CodonPairResult[]; warnings: string[];
+  /** Present only for source-projected complete CDSs; these sites are outside the elongation model. */
+  initiationColumns?: Array<{ sequenceId: string; alignmentCodon: number }>;
 }
 const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 function text(v: unknown, label: string): string {
@@ -49,7 +67,7 @@ function keys(v: Record<string, unknown>, allowed: string[], label: string): voi
   if (Object.keys(v).some(k => !allowed.includes(k))) throw new Error(`Unsupported ${label} field.`);
 }
 function size(v: string): void {
-  if (new TextEncoder().encode(v).length > CODON_SELECTION_LIMITS.bytes) throw new Error('Codon alignment input exceeds 2 MiB.');
+  if (v.length > CODON_SELECTION_LIMITS.bytes || new TextEncoder().encode(v).length > CODON_SELECTION_LIMITS.bytes) throw new Error('Codon alignment input exceeds 2 MiB.');
 }
 function codeTable(code: CodonGeneticCode): Readonly<Record<string, string>> {
   return getGeneticCode(code).codons;
@@ -85,9 +103,100 @@ export function parseCodonAlignmentFasta(content: string): CodonSequence[] {
   }
   return result;
 }
+
+function projectionFasta(content: string, molecule: 'protein' | 'coding'): CodonSequence[] {
+  if (typeof content !== 'string') throw new Error(`Supply ${molecule} FASTA text.`);
+  size(content);
+  const rows: CodonSequence[] = [], ids = new Set<string>();
+  const alphabet = molecule === 'protein' ? /^[ACDEFGHIKLMNPQRSTVWYX*-]+$/i : /^[ACGTRYSWKMBDHVN]+$/i;
+  const maximum = CODON_SELECTION_LIMITS.codons * (molecule === 'protein' ? 1 : 3);
+  for (const line of content.replace(/^\uFEFF/, '').split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    if (line.startsWith('>')) {
+      const header = text(line.slice(1), `${molecule} FASTA header`), id = header.split(/\s/)[0];
+      if (id.length > 256 || ids.has(id)) throw new Error(`Duplicate or oversized ${molecule} FASTA identifier: ${id}.`);
+      ids.add(id); rows.push({ id, description: header, sequence: '' });
+      if (rows.length > CODON_SELECTION_LIMITS.samples) throw new Error('Project at most 32 coding sequences.');
+    } else {
+      if (!rows.length || !alphabet.test(line)) throw new Error(molecule === 'protein'
+        ? 'Aligned proteins require canonical amino acids, X, terminal * or - gaps without embedded whitespace.'
+        : 'Coding FASTA requires ungapped DNA/IUPAC bases in coding orientation without embedded whitespace.');
+      const row = rows[rows.length - 1]; row.sequence += line.toUpperCase();
+      if (row.sequence.length > maximum) throw new Error('Codon projection exceeds the 30000-codon limit.');
+    }
+  }
+  if (rows.length < 2 || rows.some(row => !row.sequence.length)) throw new Error(`Supply 2–32 nonempty ${molecule} FASTA records.`);
+  if (molecule === 'protein' && rows.some(row => row.sequence.length !== rows[0].sequence.length)) {
+    throw new Error('Protein FASTA must already be aligned with equal column counts; no protein alignment is inferred.');
+  }
+  if (molecule === 'coding' && rows.some(row => row.sequence.length % 3)) throw new Error('Every CDS must contain complete codons in frame zero; frameshifts and partial codons are unsupported.');
+  return rows;
+}
+function projectionSettings(value: unknown): CodonProjection {
+  if (!object(value)) throw new Error('Version-2 codon input requires its exact protein/CDS projection sources.');
+  keys(value, ['method', 'version', 'proteinFasta', 'codingFasta', 'initiation', 'terminalStop'], 'codon projection');
+  if (value.method !== 'protein-cds-projection' || value.version !== 1 ||
+    !['elongation', 'complete-cds'].includes(String(value.initiation)) || !['require-match', 'omit'].includes(String(value.terminalStop)) ||
+    typeof value.proteinFasta !== 'string' || typeof value.codingFasta !== 'string') {
+    throw new Error('Declare protein-cds-projection version 1, elongation/complete-cds initiation and require-match/omit terminal stops.');
+  }
+  size(value.proteinFasta); size(value.codingFasta);
+  return { method: 'protein-cds-projection', version: 1, proteinFasta: value.proteinFasta, codingFasta: value.codingFasta,
+    initiation: value.initiation as CodonProjection['initiation'], terminalStop: value.terminalStop as CodonProjection['terminalStop'] };
+}
+interface ProjectedCodingRow extends CodonSequence { omittedTerminalStop: string | null }
+/** Every non-gap protein symbol consumes exactly one source codon. The supplied
+ * protein alignment establishes column placement, never the homology itself.
+ * This is bounded linear projection, not a frameshift-tolerant aligner.
+ */
+function projectRows(projection: CodonProjection, code: CodonGeneticCode, progress: (phase: string) => void): ProjectedCodingRow[] {
+  const proteins = projectionFasta(projection.proteinFasta, 'protein'), coding = projectionFasta(projection.codingFasta, 'coding');
+  const table = getGeneticCode(code), byId = new Map(coding.map(row => [row.id, row]));
+  if (coding.length !== proteins.length || proteins.some(row => !byId.has(row.id))) {
+    throw new Error('Protein and CDS FASTA must have exactly the same unique identifiers; unmatched records are not dropped or guessed.');
+  }
+  return proteins.map((protein, index) => {
+    const dna = byId.get(protein.id)!.sequence;
+    const ungapped = protein.sequence.replaceAll('-', '');
+    if (!ungapped.length || ungapped.slice(0, -1).includes('*')) throw new Error(`Protein ${protein.id} is empty or contains an internal stop; provide an intact coding translation.`);
+    const finalCodon = dna.slice(-3), omittedTerminalStop = projection.terminalStop === 'omit' && table.codons[finalCodon] === '*' ? finalCodon : null;
+    if (omittedTerminalStop && ungapped.endsWith('*')) throw new Error(`Protein ${protein.id} includes a terminal stop; use require-match to retain that column.`);
+    const sourceLength = dna.length - (omittedTerminalStop ? 3 : 0);
+    if (ungapped.length * 3 !== sourceLength) throw new Error(`Protein/CDS length mismatch for ${protein.id}; every residue must have one complete source codon and no bases may be silently discarded.`);
+    if (projection.initiation === 'complete-cds' && !table.starts.includes(dna.slice(0, 3))) {
+      throw new Error(`CDS ${protein.id} does not start with an initiator in NCBI table ${code}. Use elongation only for explicitly partial/trimmed coding input.`);
+    }
+    let offset = 0;
+    const projected: string[] = [];
+    for (let column = 0; column < protein.sequence.length; column++) {
+      if (column % 1024 === 0) progress(`Projecting protein ${index + 1}/${proteins.length}, alignment column ${column + 1}`);
+      const residue = protein.sequence[column];
+      if (residue === '-') { projected.push('---'); continue; }
+      const codon = dna.slice(offset, offset + 3);
+      const translated = offset === 0 && projection.initiation === 'complete-cds' ? 'M' : table.codons[codon] ?? 'X';
+      if (translated !== residue) throw new Error(`Translation mismatch for ${protein.id} at protein residue ${offset / 3 + 1}, alignment column ${column + 1}: ${codon} translates to ${translated}, not ${residue}, under table ${code}.`);
+      projected.push(codon); offset += 3;
+    }
+    return { id: protein.id, description: protein.description, sequence: projected.join(''), omittedTerminalStop };
+  });
+}
+const projectedFasta = (rows: readonly CodonSequence[]): string => rows.map(row => `>${row.description}\n${row.sequence}`).join('\n') + '\n';
+
+/** Prepare a source-bound codon alignment from an existing protein MSA and its
+ * matching coding FASTA. Original source text and explicit policies survive export.
+ */
+export function projectProteinCodonAlignment(value: CodonProjectionRequest, progress: (phase: string) => void = () => {}): CodonAlignmentInput {
+  if (!object(value) || !object(value.alignment)) throw new Error('Supply protein/CDS projection sources and coding provenance.');
+  keys(value, ['name', 'source', 'alignment', 'projection'], 'projection request');
+  keys(value.alignment, ['geneticCode', 'method', 'reference'], 'protein alignment declaration');
+  const projection = projectionSettings(value.projection), rows = projectRows(projection, value.alignment.geneticCode, progress);
+  return validateCodonAlignment({ format: 'phage-explorer-codon-alignment', version: 2, name: value.name, source: value.source,
+    alignment: { ...value.alignment, fasta: projectedFasta(rows), homologousCodons: true, orientation: 'coding-5to3', frame: 0 }, projection });
+}
+
 export function validateCodonAlignment(value: unknown): CodonAlignmentInput {
-  if (!object(value) || value.format !== 'phage-explorer-codon-alignment' || value.version !== 1 || !object(value.source) || !object(value.alignment)) throw new Error('Unsupported codon-alignment format/version.');
-  keys(value, ['format', 'version', 'name', 'source', 'alignment'], 'dataset');
+  if (!object(value) || value.format !== 'phage-explorer-codon-alignment' || (value.version !== 1 && value.version !== 2) || !object(value.source) || !object(value.alignment)) throw new Error('Unsupported codon-alignment format/version.');
+  keys(value, ['format', 'version', 'name', 'source', 'alignment', ...(value.version === 2 ? ['projection'] : [])], 'dataset');
   keys(value.source, ['kind', 'description', 'reference', 'license'], 'source');
   keys(value.alignment, ['fasta', 'homologousCodons', 'orientation', 'frame', 'geneticCode', 'method', 'reference'], 'alignment');
   const a = value.alignment, s = value.source;
@@ -95,11 +204,52 @@ export function validateCodonAlignment(value: unknown): CodonAlignmentInput {
     throw new Error('Declare homologous codons in coding 5′→3′ orientation starting at frame zero. Equal lengths, gene names or genomic coordinates do not establish an alignment.');
   }
   codeTable(a.geneticCode as CodonGeneticCode); parseCodonAlignmentFasta(a.fasta as string);
-  const input: CodonAlignmentInput = { format: 'phage-explorer-codon-alignment', version: 1, name: text(value.name, 'Dataset name'),
+  const projection = value.version === 2 ? projectionSettings(value.projection) : null;
+  if (projection && projectedFasta(projectRows(projection, a.geneticCode as CodonGeneticCode, () => {})) !== a.fasta) {
+    throw new Error('Projected codon alignment differs from the retained protein/CDS sources and policies.');
+  }
+  const input: CodonAlignmentInput = { format: 'phage-explorer-codon-alignment', version: value.version, name: text(value.name, 'Dataset name'),
     source: { kind: s.kind as 'local' | 'demo', description: text(s.description, 'Source description'), reference: text(s.reference, 'Source reference'), license: text(s.license, 'License/permissions') },
     alignment: { fasta: a.fasta as string, homologousCodons: true, orientation: 'coding-5to3', frame: 0,
-      geneticCode: a.geneticCode as CodonGeneticCode, method: text(a.method, 'Alignment method'), reference: text(a.reference, 'Homology/CDS provenance') } };
+      geneticCode: a.geneticCode as CodonGeneticCode, method: text(a.method, 'Alignment method'), reference: text(a.reference, 'Homology/CDS provenance') },
+    ...(projection ? { projection } : {}) };
   size(JSON.stringify(input)); return input;
+}
+
+/** Zero-based source coordinates are reconstructed, never trusted from a saved table. */
+export function exportCodonProjectionTsv(value: CodonAlignmentInput): string {
+  const input = validateCodonAlignment(value);
+  if (!input.projection) throw new Error('Coordinate mapping requires an alignment projected from retained protein/CDS sources.');
+  const rows = projectRows(input.projection, input.alignment.geneticCode, () => {});
+  const cell = (value: string | number | null) => value === null ? '' : JSON.stringify(value);
+  const lines = [
+    '# Protein-guided codon projection. Zero-based half-open coordinates in the supplied coding FASTA, not genomic coordinates.',
+    '# Text cells are JSON strings; blank coordinates are gaps or an explicitly omitted terminal stop. Protein/CDS identity does not prove homology.',
+    `# NCBI table=${input.alignment.geneticCode}; initiation=${input.projection.initiation}; terminal_stop=${input.projection.terminalStop}`,
+    'sequence_id\talignment_codon_start\talignment_codon_end\tcoding_base_start\tcoding_base_end\tamino_acid\tcodon\tstatus',
+  ];
+  let bytes = new TextEncoder().encode(lines.join('\n')).length + 1;
+  const append = (line: string) => {
+    bytes += new TextEncoder().encode(line).length + 1;
+    if (bytes > 10 * 1024 * 1024) throw new Error('Codon source map exceeds 10 MiB. Project a smaller alignment; no partial map was exported.');
+    lines.push(line);
+  };
+  for (const row of rows) {
+    // Keep formula-like identifiers literal in spreadsheet consumers. The exact
+    // identifier remains available in both retained source FASTAs and JSON.
+    const id = /^[=+@-]/.test(row.id) ? "'" + row.id : row.id;
+    let offset = 0;
+    for (let column = 0; column < row.sequence.length / 3; column++) {
+      const codon = row.sequence.slice(column * 3, column * 3 + 3), gap = codon === '---';
+      const initiated = !gap && offset === 0 && input.projection.initiation === 'complete-cds';
+      const aminoAcid = gap ? '-' : initiated ? 'M' : translateSelectionCodon(codon, input.alignment.geneticCode);
+      append([id, column, column + 1, gap ? null : offset, gap ? null : offset + 3, aminoAcid, codon,
+        gap ? 'alignment-gap' : initiated ? 'initiator' : aminoAcid === 'X' ? 'ambiguous-codon' : 'translated'].map(cell).join('\t'));
+      if (!gap) offset += 3;
+    }
+    if (row.omittedTerminalStop) append([id, null, null, offset, offset + 3, '*', row.omittedTerminalStop, 'omitted-terminal-stop'].map(cell).join('\t'));
+  }
+  return lines.join('\n') + '\n';
 }
 export function resolveCodonSelectionOptions(input: CodonAlignmentInput, settings: unknown = {}): CodonSelectionOptions {
   if (!object(settings)) throw new Error('Codon settings must be an object.');
@@ -118,7 +268,7 @@ export function resolveCodonSelectionOptions(input: CodonAlignmentInput, setting
 }
 const empty = (): CodonCounts => ({ retained: 0, excluded: { gap: 0, ambiguous: 0, stop: 0, 'no-sense-path': 0, 'complete-deletion': 0 },
   synonymousSites: 0, nonsynonymousSites: 0, synonymousDifferences: 0, nonsynonymousDifferences: 0, pathFilteredCodons: 0, rejectedPaths: 0 });
-function exclusion(codon: string, table: Readonly<Record<string, string>>): CodonExclusion | null {
+function exclusion(codon: string, table: Readonly<Record<string, string>>): Exclude<CodonExclusion, 'initiation'> | null {
   if (codon === '---') return 'gap';
   if (!/^[ACGT]{3}$/.test(codon)) return 'ambiguous';
   return table[codon] === '*' ? 'stop' : null;
@@ -172,12 +322,17 @@ function estimate(count: CodonCounts, startCodon: number, endCodon: number): Cod
 }
 function add(target: CodonCounts, source: CodonCounts): void {
   target.retained += source.retained;
-  for (const k of Object.keys(source.excluded) as CodonExclusion[]) target.excluded[k] += source.excluded[k];
+  for (const k of Object.keys(source.excluded) as CodonExclusion[]) target.excluded[k] = (target.excluded[k] ?? 0) + (source.excluded[k] ?? 0);
   for (const k of ['synonymousSites', 'nonsynonymousSites', 'synonymousDifferences', 'nonsynonymousDifferences', 'pathFilteredCodons', 'rejectedPaths'] as const) target[k] += source[k];
 }
 export function analyzeCodonSelection(value: CodonAlignmentInput, settings: unknown = {}, progress: (phase: string) => void = () => {}): CodonSelectionResult {
   const input = validateCodonAlignment(value), options = resolveCodonSelectionOptions(input, settings);
   const rows = parseCodonAlignmentFasta(input.alignment.fasta), table = codeTable(input.alignment.geneticCode);
+  const initiators = input.projection?.initiation === 'complete-cds'
+    ? rows.map(row => row.sequence.search(/[ACGTRYSWKMBDHVN]/) / 3) : null;
+  const initiationColumns = initiators ? rows.map((row, i) => ({ sequenceId: row.id, alignmentCodon: initiators[i] })) : null;
+  const anyInitiator = new Set(initiators ?? []);
+  const counts = () => { const result = empty(); if (initiators) result.excluded.initiation = 0; return result; };
   const pairIds: [number, number][] = [];
   for (let i = 0; i < rows.length; i++) for (let j = i + 1; j < rows.length; j++) {
     if (options.comparison === 'all-pairs' || rows[i].id === options.referenceId || rows[j].id === options.referenceId) {
@@ -191,15 +346,18 @@ export function analyzeCodonSelection(value: CodonAlignmentInput, settings: unkn
   const cache = new Map<string, CodonContribution | null>();
   const pairs = pairIds.map(([i, j], index): CodonPairResult => {
     progress(`Comparing coding pair ${index + 1}/${pairIds.length}`);
-    const overall = empty(), windows: CodonEstimate[] = [];
+    const overall = counts(), windows: CodonEstimate[] = [];
     for (let start = options.startCodon; start < options.endCodon; start += options.windowCodons) {
-      const end = Math.min(options.endCodon, start + options.windowCodons), count = empty();
+      const end = Math.min(options.endCodon, start + options.windowCodons), count = counts();
       for (let k = start; k < end; k++) {
         if ((k - options.startCodon) % 1024 === 0) progress(`Coding pair ${index + 1}/${pairIds.length}, alignment codon ${k + 1}`);
         const a = rows[i].sequence.slice(3 * k, 3 * k + 3), b = rows[j].sequence.slice(3 * k, 3 * k + 3);
         const why = exclusion(a, table) ?? exclusion(b, table);
         if (why) { count.excluded[why]++; continue; }
         if (masked.has(k)) { count.excluded['complete-deletion']++; continue; }
+        if (initiators && (options.missing === 'complete' ? anyInitiator.has(k) : initiators[i] === k || initiators[j] === k)) {
+          count.excluded.initiation = (count.excluded.initiation ?? 0) + 1; continue;
+        }
         const key = a + b;
         if (!cache.has(key)) cache.set(key, contribution(a, b, table));
         const item = cache.get(key);
@@ -214,8 +372,9 @@ export function analyzeCodonSelection(value: CodonAlignmentInput, settings: unkn
     return { left: rows[i].id, right: rows[j].id, overall: estimate(overall, options.startCodon, options.endCodon), windows };
   });
   return { options, geneticCode: input.alignment.geneticCode, alignmentCodons: rows[0].sequence.length / 3,
-    sequences: rows.map(row => ({ id: row.id, description: row.description,
-      aminoAcids: row.sequence.match(/.../g)!.map(c => c === '---' ? '-' : table[c] ?? 'X').join('') })), pairs,
+    sequences: rows.map((row, index) => ({ id: row.id, description: row.description,
+      aminoAcids: row.sequence.match(/.../g)!.map((c, column) => c === '---' ? '-' : initiators?.[index] === column ? 'M' : table[c] ?? 'X').join('') })), pairs,
+    ...(initiationColumns ? { initiationColumns } : {}),
     warnings: [
       'Conditional pairwise counting, not a statistical test of selection, branch-specific inference, fitness prediction or proof of homology. No adaptive/purifying classification or confidence interval is assigned.',
       'Homology, coding orientation, reading frame, genetic code and source are declarations supplied by the user, not inferred from equal length, reference names or a whole-genome comparison.',
@@ -224,7 +383,12 @@ export function analyzeCodonSelection(value: CodonAlignmentInput, settings: unkn
       'Gapped, ambiguous and stop-containing codons are excluded with counts, never translated as ordinary residues. Complete deletion additionally masks a column in all pairs when any supplied sequence is unusable there.',
       'JC69 corrections are applied separately to pooled synonymous and nonsynonymous counts/sites. Saturation is unavailable, not clamped. Overall estimates pool evidence and do not average window ratios.',
       'Coordinates are zero-based half-open alignment codons (multiply by three for alignment columns), not genomic locations. Codon gaps are not removed; partial-codon gaps/frameshifts are rejected.',
-      'Initiation-codon recoding is not modelled. Windows are descriptive and pairs share ancestry; many large ratios are not multiple independent demonstrations of adaptation.',
+      ...(initiators ? ['Declared complete-CDS initiation columns are excluded from the elongation dN/dS model: pairwise deletion excludes either member\'s initiator, while complete deletion excludes every supplied initiator column. Initiator methionine is retained in displayed protein translations.']
+        : ['Initiation-codon recoding is not modelled. Windows are descriptive and pairs share ancestry; many large ratios are not multiple independent demonstrations of adaptation.']),
+      ...(input.projection ? [
+        `Protein-guided input was reprojected from its exact retained protein/CDS FASTAs using ${input.projection.initiation} initiation and ${input.projection.terminalStop} terminal-stop handling. Every non-gap protein symbol consumes one source codon; every protein gap becomes ---.`,
+        'Projection checks residue/codon consistency under the declared code, not biological homology. X requires an ambiguous source codon and remains excluded from dN/dS. Initiation handling is explicit; retained non-initiation codons use elongation meanings. Windows are descriptive and shared ancestry is not an independent selection test.',
+      ] : []),
       ...(input.source.kind === 'demo' ? ['Explicit synthetic demonstration; no empirical sequence or organism-specific inference.'] : []),
     ] };
 }
