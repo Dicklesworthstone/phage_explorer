@@ -35,9 +35,12 @@ export function computeCGR(sequence: string, k: number = 6): CGRResult {
   let maxCount = 0;
   let totalPoints = 0;
 
-  // Current position in unit square
-  let x = 0.5;
-  let y = 0.5;
+  // Integer grid coordinates retain exactly the last k bases. Floating-point
+  // unit-square coordinates can round to 1 after a long homopolymer, then
+  // assign the following k-mer to the wrong cell even when k is small.
+  const highBit = k > 0 ? resolution / 2 : 0;
+  let x = 0;
+  let y = 0;
   let validSteps = 0;
 
   const seq = sequence.toUpperCase();
@@ -48,25 +51,21 @@ export function computeCGR(sequence: string, k: number = 6): CGRResult {
 
     // Reset on non-ACGT characters (e.g. N, gaps)
     if (!corner) {
-      x = 0.5;
-      y = 0.5;
+      x = 0;
+      y = 0;
       validSteps = 0;
       continue;
     }
 
-    // Move halfway to corner
-    x = (x + corner.x) / 2;
-    y = (y + corner.y) / 2;
+    // Shift the older bases down and put this base in the highest grid bit.
+    // The initial state has shifted out before the first k-mer is counted.
+    x = Math.floor(x / 2) + corner.x * highBit;
+    y = Math.floor(y / 2) + corner.y * highBit;
     validSteps++;
 
     // Only start plotting after k valid steps (transient removal)
     if (validSteps >= k) {
-      // Map to grid coordinates
-      // Clamp independently to prevent row wrapping artifacts at x=1.0 or y=1.0
-      const gridX = Math.min(Math.floor(x * resolution), resolution - 1);
-      const gridY = Math.min(Math.floor(y * resolution), resolution - 1);
-      
-      const idx = gridY * resolution + gridX;
+      const idx = y * resolution + x;
       
       grid[idx]++;
       maxCount = Math.max(maxCount, grid[idx]);
