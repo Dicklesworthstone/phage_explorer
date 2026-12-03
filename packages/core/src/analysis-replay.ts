@@ -39,6 +39,10 @@ export async function replayAnalysisRecord(
   if (saved.method.id === 'genbank-codon-reference') {
     const { replayCodonReferenceCorpus } = await import('./analysis/codon-reference-corpus');
     fresh = (await replayCodonReferenceCorpus(content)).record;
+  } else if (saved.method.id === 'annotated-codon-bias') {
+    const { replayAnnotatedCodonBiasRecord, exportAnnotatedCodonBiasTsv } = await import('./analysis/codon-bias');
+    fresh = (await replayAnnotatedCodonBiasRecord(content)).record;
+    table = exportAnnotatedCodonBiasTsv;
   } else if (saved.method.id === 'genome-annotated-cds-export') {
     const { replayGenomeCdsExperiment, exportGenomeCdsTable } = await import('./genome-cds-export');
     const experiment = await replayGenomeCdsExperiment(content);

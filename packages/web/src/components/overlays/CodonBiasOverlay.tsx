@@ -2,10 +2,10 @@
  * CodonBiasOverlay - Codon Usage Bias Analysis
  *
  * Visualizes Relative Synonymous Codon Usage (RSCU) and other
- * composition metrics from a forward frame-zero genome scan.
+ * annotated-CDS composition, with an explicit legacy frame-zero genome scan.
  */
 
-import React, { useMemo, useState, useEffect } from 'react';
+import React, { useMemo, useState, useEffect, useRef, useSyncExternalStore } from 'react';
 import type { PhageFull } from '@phage-explorer/core';
 import type { PhageRepository } from '../../db';
 import { useTheme } from '../../hooks/useTheme';
@@ -31,7 +31,13 @@ import {
   analyzeCodonBias,
   CODON_FAMILIES,
 } from '@phage-explorer/core';
-import type { CodonBiasAnalysis, RSCUResult } from '@phage-explorer/core';
+import type { CodonBiasAnalysis, RSCUResult, AnnotatedCodonBiasRequest, AnnotatedCodonBiasWorkResult } from '@phage-explorer/core';
+import { ANNOTATED_CODON_BIAS_METHOD, ANNOTATED_CODON_BIAS_LIMITS, codonFamilies,
+  exportAnnotatedCodonBiasTsv, serializeAnalysisRecord } from '@phage-explorer/core';
+import { CodonBiasSession } from '../../workers/CodonBiasSession';
+import { downloadString } from '../../utils/export';
+import { readLocalTextFile } from '../../utils/fileSystem';
+import { AnalysisRecordDetails } from './primitives/OverlayProvenance';
 
 // Color for RSCU value (green = preferred, red = avoided)
 function rscuColor(rscu: number): string {
@@ -153,6 +159,125 @@ function AminoAcidFamily({
   );
 }
 
+
+/** Render accepted transcript evidence from its own source, never the current form draft. */
+export function AnnotatedCodonBiasResults({ result }: { result: AnnotatedCodonBiasWorkResult }): React.ReactElement {
+  const { theme } = useTheme(), colors = theme.colors;
+  const [code, setCode] = useState<number | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const { request, analysis, record } = result;
+  const group = analysis.groups.find(item => item.geneticCode === code) ?? analysis.groups[0];
+  const rscuMap = new Map(group?.rscu.map(row => [row.codon, row]) ?? []);
+  const maxCount = group ? Math.max(1, ...group.rscu.map(row => row.count)) : 1;
+  const families = group ? Object.entries(codonFamilies(group.geneticCode)).filter(([aa]) =>
+    aa !== '*' && !group.missingFamilies.includes(aa)) : [];
+  const save = (format: 'json' | 'tsv') => {
+    try {
+      downloadString(format === 'json' ? serializeAnalysisRecord(record) : exportAnnotatedCodonBiasTsv(record),
+        'annotated-codon-bias.' + format, format === 'json' ? 'application/json' : 'text/tab-separated-values');
+      setSaveError(null);
+    } catch (cause) { setSaveError(cause instanceof Error ? cause.message : String(cause)); }
+  };
+  return <section aria-label="Annotated CDS codon evidence" data-result-id={record.resultId}>
+    <h3>{request.source.name}</h3>
+    <p>{request.source.accession ?? 'No accession'} · {request.source.source} · {analysis.sequenceLength.toLocaleString()} genome bases.
+      {' '}Included {analysis.includedCds.toLocaleString()} of {analysis.annotatedCds.toLocaleString()} annotated CDS;
+      {' '}{analysis.excludedCds.length.toLocaleString()} excluded. Method {ANNOTATED_CODON_BIAS_METHOD.id} v{ANNOTATED_CODON_BIAS_METHOD.version}.</p>
+    <p>Each supported CDS is reconstructed in transcript order on its annotated strand, including joined segments and codon_start.
+      Initiation codons and terminal stops are excluded as recorded below. Genetic-code groups remain separate.
+      These are descriptive coding-sequence counts, not estimates of expression or host adaptation.</p>
+    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '.5rem' }}>
+      <button type="button" onClick={() => save('json')}>Export replayable CDS bias JSON</button>
+      <button type="button" onClick={() => save('tsv')}>Export CDS counts and coverage TSV</button>
+    </div>
+    {saveError && <div role="alert">{saveError}</div>}
+    {!group ? <OverlayEmptyState message={analysis.annotatedCds === 0 ? 'No CDS annotations supplied' : 'No supported CDS remains'}
+      hint="Import annotated GenBank or GFF3, inspect the exclusions, or select the separate frame-zero genome-composition mode. No CDS was invented from an unannotated sequence." /> : <>
+      <label>Translation table <select aria-label="Codon bias translation table" value={group.geneticCode}
+        onChange={event => setCode(Number(event.target.value))}>
+        {analysis.groups.map(item => <option key={item.geneticCode} value={item.geneticCode}>
+          NCBI {item.geneticCode} · {item.genes.length} CDS</option>)}
+      </select></label>
+      <OverlayStatGrid columns={4}>
+        <OverlayStatCard label="Elongation codons" value={group.senseCodons.toLocaleString()} />
+        <OverlayStatCard label="Coding GC" value={(group.gcContent * 100).toFixed(1) + '%'} />
+        <OverlayStatCard label="Coding GC3" value={(group.gc3Content * 100).toFixed(1) + '%'} />
+        <OverlayStatCard label="Wright Nc" value={group.nc.value === null ? 'Unavailable' : group.nc.value.toFixed(2)} />
+      </OverlayStatGrid>
+      {group.nc.reason && <p role="status">{group.nc.reason}</p>}
+      {group.nc.clipped && <p>The finite-sample Nc estimate {group.nc.rawValue!.toFixed(2)} exceeds the standard-code maximum;
+        the displayed value is clipped to 61 and the raw estimate remains in the export.</p>}
+      <p>Nc class coverage: {group.nc.classes.map(item => item.degeneracy + '-fold ' + item.observedFamilies + '/' + item.expectedFamilies).join('; ')}.
+        {' '}No missing class is assigned uniform usage. Nc for tables 4, 15 and 25 is unavailable.</p>
+      {group.missingFamilies.length > 0 && <p>Unobserved amino-acid families: {group.missingFamilies.join(', ')}.
+        These are not classified as avoided. RSCU plots below show only observed families.</p>}
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(200px, 1fr))', gap: '.5rem' }}>
+        {families.map(([aa, codons]) => <AminoAcidFamily key={aa} aminoAcid={aa} codons={codons}
+          rscuMap={rscuMap} maxCount={maxCount} colors={colors} />)}
+      </div>
+      <details style={{ marginTop: '.75rem' }}><summary>Included CDS and exact coordinates ({group.genes.length})</summary>
+        <p>Positions below are 1-based inclusive, in transcript order; exported segments are zero-based and half-open.
+          Distinct overlapping CDS count independently. Duplicate annotations of the same oriented transcript count once.</p>
+        <div style={{ overflowX: 'auto', maxHeight: 320 }}><table aria-label="Included CDS codon coverage">
+          <thead><tr><th>CDS</th><th>Transcript segments</th><th>codon_start</th><th>Codons</th><th>Initiator excluded</th><th>Stop excluded</th></tr></thead>
+          <tbody>{group.genes.slice(0, 100).map(gene => <tr key={gene.geneId}><td>{gene.name}</td>
+            <td>{gene.segments.map(part => (part.start + 1) + '–' + part.end + '(' + part.strand + ')').join(', ')}</td>
+            <td>{gene.codonStart}</td><td>{gene.senseCodons}</td><td>{gene.initiatorExcluded ? 'Yes' : 'No'}</td>
+            <td>{gene.terminalStopExcluded ? 'Yes' : 'No'}</td></tr>)}</tbody>
+        </table></div>
+        {group.genes.length > 100 && <p>Showing the first 100 included CDS. JSON and TSV contain all {group.genes.length} records.</p>}
+      </details>
+    </>}
+    {analysis.excludedCds.length > 0 && <details style={{ marginTop: '.75rem' }}><summary>Excluded CDS ({analysis.excludedCds.length})</summary>
+      <div style={{ overflowX: 'auto', maxHeight: 320 }}><table aria-label="Excluded CDS reasons">
+        <thead><tr><th>CDS</th><th>Reason</th></tr></thead><tbody>{analysis.excludedCds.slice(0, 100).map(gene =>
+          <tr key={gene.geneId}><td>{gene.name}</td><td>{gene.reasons.join(' ')}</td></tr>)}</tbody>
+      </table></div>
+      {analysis.excludedCds.length > 100 && <p>Showing the first 100 exclusions. Exports retain every exclusion.</p>}
+    </details>}
+    <AnalysisRecordDetails record={record} />
+  </section>;
+}
+
+function AnnotatedCodonBiasPanel({ request, owner }: { request: AnnotatedCodonBiasRequest; owner: object }): React.ReactElement {
+  const session = useMemo(() => new CodonBiasSession(() =>
+    new Worker(new URL('../../workers/codon-bias.worker.ts', import.meta.url), { type: 'module' })), []);
+  const snapshot = useSyncExternalStore(session.subscribe, session.getSnapshot, session.getSnapshot);
+  const fileRead = useRef<AbortController | null>(null);
+  const [reading, setReading] = useState(false), [error, setError] = useState<string | null>(null);
+  useEffect(() => { session.activate(); return () => { fileRead.current?.abort(); fileRead.current = null; session.deactivate(); }; }, [session]);
+  useEffect(() => {
+    fileRead.current?.abort(); fileRead.current = null; setReading(false); setError(null);
+    session.reset(); void session.run(request, owner);
+    return () => { fileRead.current?.abort(); fileRead.current = null; session.cancel(); };
+  }, [request, owner, session]);
+  const cancel = () => {
+    fileRead.current?.abort(); fileRead.current = null; setReading(false); session.cancel();
+  };
+  const restore = async (file: File) => {
+    cancel(); const read = new AbortController(); fileRead.current = read; setReading(true); setError(null);
+    try {
+      const content = await readLocalTextFile(file, ANNOTATED_CODON_BIAS_LIMITS.recordBytes, read.signal);
+      if (fileRead.current !== read || read.signal.aborted) return;
+      await session.restore(content, owner);
+    } catch (cause) { if (!read.signal.aborted) setError(cause instanceof Error ? cause.message : String(cause)); }
+    finally { if (fileRead.current === read) { fileRead.current = null; setReading(false); } }
+  };
+  const busy = reading || snapshot.busy;
+  return <div style={{ display: 'grid', gap: '.75rem' }}>
+    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '.5rem' }}>
+      <button type="button" disabled={busy} onClick={() => { setError(null); void session.run(request, owner); }}>Analyze selected genome CDS</button>
+      <button type="button" disabled={!busy} onClick={cancel}>Cancel CDS analysis</button>
+      <label>Restore CDS bias experiment <input type="file" accept=".json,application/json" disabled={busy}
+        onChange={event => { const file = event.target.files?.[0]; event.target.value = ''; if (file) void restore(file); }} /></label>
+    </div>
+    {busy && <OverlayLoadingState message={reading ? 'Reading private CDS experiment…' : 'Reconstructing annotated CDS and counting codons…'}><AnalysisPanelSkeleton /></OverlayLoadingState>}
+    {snapshot.cancelled && <p role="status">CDS analysis cancelled. Any previous accepted result is preserved.</p>}
+    {(error ?? snapshot.error) && <OverlayErrorState message="CDS analysis could not complete" details={error ?? snapshot.error ?? ''} />}
+    {snapshot.accepted && <AnnotatedCodonBiasResults key={snapshot.accepted.record.resultId} result={snapshot.accepted} />}
+  </div>;
+}
+
 export function CodonBiasOverlay({
   repository,
   currentPhage,
@@ -168,6 +293,13 @@ export function CodonBiasOverlay({
     ? loaded.sequence : '';
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+
+  // Coding annotations and frame-zero composition remain explicitly separate.
+  const [analysisMode, setAnalysisMode] = useState<'cds' | 'composition'>('cds');
+  const annotatedRequest = useMemo<AnnotatedCodonBiasRequest | null>(() => sequence && currentPhage
+    ? { sequence, genes: currentPhage.genes, source: { name: currentPhage.name,
+      accession: currentPhage.accession || null, source: currentPhage.localGenome ? 'local' : 'catalog' } } : null,
+    [sequence, currentPhage]);
 
   // View options
   const [viewMode, setViewMode] = useState<'family' | 'ranked'>('family');
@@ -218,9 +350,9 @@ export function CodonBiasOverlay({
 
   // Compute codon bias analysis
   const analysis = useMemo((): CodonBiasAnalysis | null => {
-    if (!sequence || sequence.length < 300) return null;
+    if (analysisMode !== 'composition' || !sequence || sequence.length < 300) return null;
     return analyzeCodonBias(sequence);
-  }, [sequence]);
+  }, [sequence, analysisMode]);
 
   // Build RSCU map for quick lookup
   const rscuMap = useMemo(() => {
@@ -254,7 +386,7 @@ export function CodonBiasOverlay({
   if (!isOpen('codonBias')) return null;
 
   const hasData = !!analysis && analysis.totalCodons > 0;
-  const isEmpty = !loading && !error && !hasData;
+  const isEmpty = analysisMode === 'composition' && !loading && !error && !hasData;
 
   return (
     <Overlay
@@ -264,8 +396,17 @@ export function CodonBiasOverlay({
       size="lg"
     >
       <OverlayStack>
+        <OverlayToolbar>
+          <label>Analysis source <select aria-label="Codon bias analysis source" value={analysisMode}
+            onChange={event => setAnalysisMode(event.target.value as typeof analysisMode)}>
+            <option value="cds">Annotated coding sequences</option>
+            <option value="composition">Whole-genome frame-zero composition</option>
+          </select></label>
+        </OverlayToolbar>
+        {analysisMode === 'cds' && annotatedRequest && loaded && <AnnotatedCodonBiasPanel request={annotatedRequest} owner={loaded} />}
+        {analysisMode === 'cds' && !loading && !error && !annotatedRequest && <OverlayEmptyState message="No genome loaded" hint="Select a genome or import annotated GenBank/GFF3." />}
         {/* Description */}
-        <OverlayDescription
+        {analysisMode === 'composition' && <OverlayDescription
           title="Codon Usage Bias"
           action={
             hasData && currentPhage ? (
@@ -290,7 +431,7 @@ export function CodonBiasOverlay({
           This view counts consecutive triplets from the first genome base in forward frame zero.
           RSCU &gt; 1.0 indicates above-equal usage within a synonymous family; RSCU &lt; 1.0 indicates below-equal usage.
           CDS annotations and host tRNA reference data are not used, so these statistics alone do not establish translational adaptation.
-        </OverlayDescription>
+        </OverlayDescription>}
 
         {/* Loading State */}
         {loading && (
