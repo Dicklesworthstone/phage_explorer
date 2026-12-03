@@ -10,6 +10,7 @@ import { ROOTED_PHYLOGENY_METHOD, ROOTED_ANCESTRAL_METHOD, resolveOutgroupRootin
   replayRootedPhylogenyExperiment, type OutgroupRooting, type RootedPhylogenyExperiment } from '../packages/core/src/analysis/phylogeny-rooting';
 import { resolveTemporalOptions, type TemporalOptions } from '../packages/core/src/analysis/temporal-signal';
 import { resolveDatingOptions, exportDatedNewick, type DatingOptions } from '../packages/core/src/analysis/strict-clock';
+import { resolveSkylineOptions, type SkylineOptions } from '../packages/core/src/analysis/coalescent-skyline';
 import { ROOTED_TEMPORAL_METHOD, ROOTED_DATING_METHOD, createRootedTemporalExperiment,
   replayRootedTemporalExperiment, createRootedDatingExperiment, replayRootedDatingExperiment,
   type RootedTemporalMetadata, type RootedTemporalExperiment, type RootedDatingExperiment } from '../packages/core/src/analysis/phylogeny-temporal';
@@ -35,9 +36,11 @@ bun scripts/phylogeny.ts temporal --experiment rooted.json --dates samples.csv -
 bun scripts/phylogeny.ts date --experiment temporal.json --output dated.json
   [--rate-mode estimate|fixed] [--fixed-rate RATE --rate-source CITATION]
   [--minimum-rate RATE] [--maximum-rate RATE] [--iterations 1..20000]
+bun scripts/phylogeny.ts skyline --experiment fitted-dating.json --output skyline.json
+  [--events-per-group 1..127] [--timeout-ms 300000]
 bun scripts/phylogeny.ts replay --experiment experiment.json [--output verified.json]
 bun scripts/phylogeny.ts export --experiment experiment.json --format FORMAT --output NEW_FILE
-  FORMAT: newick|distances|distances-tsv|splits|splits-tsv|dated-newick|alignment-fasta|ancestral-fasta|pangenome-experiment
+  FORMAT: newick|distances|distances-tsv|splits|splits-tsv|dated-newick|alignment-fasta|ancestral-fasta|pangenome-experiment|skyline-tsv|dating-experiment
   distances-tsv and splits-tsv include provenance and sampling metadata; splits is JSON.
 
 Input must already be aligned DNA: 3–64 unique taxa, equal nonzero lengths,
@@ -115,7 +118,17 @@ recomputes the complete alignment/root/date lineage. Strict-clock dating consume
 that verified temporal record and preserves its diagnostic settings; date-based
 diagnostic exclusions are not silently reused as clock-fit pruning.
 
-Replay accepts original, rooted, ancestral, temporal OR dated experiment JSON and verifies
+skyline accepts a fitted standalone or alignment-linked dating record and replays
+its complete input chain before counting lineages and binary coalescent events.
+Serial collection dates change lineage exposure; equal-time events stay together.
+The grouping parameter is explicit (default one event), and true polytomies are
+rejected. Conditional lineage-pair years per event are a population scale in
+years, not an organism count or an epidemic reconstruction. Zero-exposure groups
+are unavailable. No uncertainty interval or clock validation is inferred.
+skyline-tsv exports the resulting groups; dating-experiment recovers the complete
+verified dated parent. The full skyline JSON retains both source and settings.
+
+Replay accepts original, rooted, ancestral, temporal, dated OR skyline experiment JSON and verifies
 hashes AND recomputes the complete result. Newick from a rooted record uses the
 specified root; distance and split exports remain the original UNROOTED results.
 root requires the original unrooted record; rerooting is an explicit new operation
@@ -132,18 +145,20 @@ export type PhylogenyCommand = { type: 'help' }
   | { type: 'ancestral'; experiment: string; output: string; license: string; optionsPath?: string; timeoutMs: number }
   | { type: 'temporal'; experiment: string; dates: string; output: string; metadata: Omit<RootedTemporalMetadata, 'sampleTable'>; options: TemporalOptions }
   | { type: 'date'; experiment: string; output: string; options: DatingOptions }
+  | { type: 'skyline'; experiment: string; output: string; options: SkylineOptions; timeoutMs: number }
   | { type: 'replay'; experiment: string; output?: string }
-  | { type: 'export'; experiment: string; output: string; format: 'newick' | 'distances' | 'distances-tsv' | 'splits' | 'splits-tsv' | 'dated-newick' | 'alignment-fasta' | 'ancestral-fasta' | 'pangenome-experiment' };
+  | { type: 'export'; experiment: string; output: string; format: 'newick' | 'distances' | 'distances-tsv' | 'splits' | 'splits-tsv' | 'dated-newick' | 'alignment-fasta' | 'ancestral-fasta' | 'pangenome-experiment' | 'skyline-tsv' | 'dating-experiment' };
 export function parsePhylogenyCommand(args: readonly string[]): PhylogenyCommand {
   if (args.length === 1 && ['help', '--help', '-h'].includes(args[0])) return { type: 'help' };
   const [type, ...rest] = args;
-  if (!['inspect', 'infer', 'infer-pangenome', 'root', 'ancestral', 'temporal', 'date', 'replay', 'export'].includes(type)) throw new Error('Choose inspect, infer, infer-pangenome, root, ancestral, temporal, date, replay or export; use --help for usage.');
+  if (!['inspect', 'infer', 'infer-pangenome', 'root', 'ancestral', 'temporal', 'date', 'skyline', 'replay', 'export'].includes(type)) throw new Error('Choose inspect, infer, infer-pangenome, root, ancestral, temporal, date, skyline, replay or export; use --help for usage.');
   const allowed = type === 'infer' ? ['--alignment', '--output', '--source', '--name', '--distance', '--bootstrap', '--bootstrap-block-size', '--seed', '--demo', '--exclude-regions']
     : type === 'infer-pangenome' ? ['--experiment', '--column-policy', '--output', '--source', '--name', '--distance', '--bootstrap', '--bootstrap-block-size', '--seed', '--timeout-ms', '--exclude-regions']
     : type === 'root' ? ['--experiment', '--output', '--outgroup', '--fraction', '--rooting-evidence', '--date-independent']
     : type === 'ancestral' ? ['--experiment', '--output', '--license', '--options', '--timeout-ms']
     : type === 'temporal' ? ['--experiment', '--dates', '--output', '--name', '--source', '--reference', '--license', '--date-independent', '--demo-dates', '--permutations', '--seed', '--scheme', '--exclude']
     : type === 'date' ? ['--experiment', '--output', '--rate-mode', '--fixed-rate', '--rate-source', '--minimum-rate', '--maximum-rate', '--iterations']
+    : type === 'skyline' ? ['--experiment', '--output', '--events-per-group', '--timeout-ms']
     : type === 'inspect' ? ['--alignment'] : type === 'export' ? ['--experiment', '--output', '--format'] : ['--experiment', '--output'];
   const values = new Map<string, string>();
   for (let i = 0; i < rest.length; i++) {
@@ -171,6 +186,16 @@ export function parsePhylogenyCommand(args: readonly string[]): PhylogenyCommand
     }
     return { type, experiment: required('--experiment'), output: required('--output'), license: required('--license'), timeoutMs: Number(timeout),
       ...(values.has('--options') ? { optionsPath: required('--options') } : {}) };
+  }
+  if (type === 'skyline') {
+    const timeout = values.get('--timeout-ms') ?? '300000';
+    if (!/^\d+$/.test(timeout) || !Number.isSafeInteger(Number(timeout)) || Number(timeout) < 1 || Number(timeout) > 3600000) {
+      throw new Error('--timeout-ms must be an integer from 1 to 3600000.');
+    }
+    const events = values.get('--events-per-group') ?? '1';
+    if (!/^\d+$/.test(events)) throw new Error('--events-per-group requires a positive decimal integer.');
+    return { type, experiment: required('--experiment'), output: required('--output'), timeoutMs: Number(timeout),
+      options: resolveSkylineOptions({ eventsPerGroup: Number(events) }) };
   }
   if (type === 'temporal') {
     if (!values.has('--date-independent')) throw new Error('Declare --date-independent for alignment/cohort selection, inference and rooting.');
@@ -210,7 +235,8 @@ export function parsePhylogenyCommand(args: readonly string[]): PhylogenyCommand
   if (type === 'export') {
     const format = required('--format');
     if (format !== 'newick' && format !== 'distances' && format !== 'distances-tsv' && format !== 'splits' && format !== 'splits-tsv' && format !== 'dated-newick'
-      && format !== 'alignment-fasta' && format !== 'ancestral-fasta' && format !== 'pangenome-experiment') throw new Error('Export format must be newick, distances, distances-tsv, splits, splits-tsv, dated-newick, alignment-fasta, ancestral-fasta or pangenome-experiment.');
+      && format !== 'alignment-fasta' && format !== 'ancestral-fasta' && format !== 'pangenome-experiment'
+      && format !== 'skyline-tsv' && format !== 'dating-experiment') throw new Error('Export format must be newick, distances, distances-tsv, splits, splits-tsv, dated-newick, alignment-fasta, ancestral-fasta, pangenome-experiment, skyline-tsv or dating-experiment.');
     return { type, experiment: required('--experiment'), output: required('--output'), format };
   }
   const number = (key: string, fallback: number): number => {
@@ -289,7 +315,8 @@ async function replay(content: string): Promise<ReplayablePhylogeny> {
 function replayRecord(experiment: ReplayablePhylogeny): AnalysisRecord {
   return 'datingRecord' in experiment ? experiment.datingRecord : experiment.record;
 }
-export async function executePhylogenyCommand(command: Exclude<PhylogenyCommand, { type: 'help' }>): Promise<Record<string, unknown>> {
+export async function executePhylogenyCommand(command: Exclude<PhylogenyCommand, { type: 'help' }>, signal?: AbortSignal): Promise<Record<string, unknown>> {
+  signal?.throwIfAborted();
   if (command.type === 'inspect') {
     const taxa = parseAlignedDNA(await readPhylogenyInput(command.alignment, PHYLOGENY_LIMITS.bytes));
     return { taxa: taxa.map(taxon => taxon.id), alignmentSites: taxa[0].sequence.length,
@@ -337,18 +364,28 @@ export async function executePhylogenyCommand(command: Exclude<PhylogenyCommand,
     await writeOutput(command.output, serializeAnalysisRecord(experiment.datingRecord));
     return summary(experiment, false);
   }
+  if (command.type === 'skyline') {
+    const { runPhylogenyCommand } = await import('../packages/tui/src/headless-phylogeny');
+    const result = await runPhylogenyCommand(['skyline', '--experiment', command.experiment,
+      '--events-per-group', String(command.options.eventsPerGroup), '--output', command.output,
+      '--timeout-ms', String(command.timeoutMs)], signal);
+    if (typeof result === 'string') throw new Error('Skyline worker returned no result summary.');
+    return { ...result, verified: false };
+  }
   const savedContent = await readPhylogenyInput(command.experiment, 10 * 1024 * 1024);
   const selected: unknown = JSON.parse(savedContent);
   const method = selected && typeof selected === 'object' && 'method' in selected ? selected.method : null;
-  if (method && typeof method === 'object' && 'id' in method && method.id === ROOTED_ANCESTRAL_METHOD.id
+  if (method && typeof method === 'object' && 'id' in method
+      && (method.id === ROOTED_ANCESTRAL_METHOD.id || method.id === 'conditional-coalescent-skyline')
     || command.type === 'export' && (command.format === 'ancestral-fasta' || command.format === 'alignment-fasta' || command.format === 'pangenome-experiment'
-      || command.format === 'distances-tsv' || command.format === 'splits-tsv')
+      || command.format === 'distances-tsv' || command.format === 'splits-tsv' || command.format === 'skyline-tsv' || command.format === 'dating-experiment')
     || method && typeof method === 'object' && 'id' in method && 'version' in method && ['2.0.0', '3.0.0', '4.0.0', '5.0.0', '6.0.0'].includes(String(method.version))
       && (method.id === 'aligned-dna-neighbor-joining' || method.id === ROOTED_PHYLOGENY_METHOD.id)) {
     const { executePhylogenyTask } = await import('../packages/tui/src/headless-phylogeny');
     const result = await executePhylogenyTask(command.type === 'replay' ? { type: 'verify', content: savedContent }
       : { type: 'export', content: savedContent, format: command.format === 'distances' ? 'distances-tsv'
-        : command.format === 'splits' ? 'splits-json' : command.format }, 300000);
+        : command.format === 'splits' ? 'splits-json' : command.format }, 300000, signal);
+    signal?.throwIfAborted();
     if (command.output !== undefined) {
       if (result.output === undefined) throw new Error('Ancestral worker returned no export.');
       await writeOutput(command.output, result.output);
@@ -361,7 +398,7 @@ export async function executePhylogenyCommand(command: Exclude<PhylogenyCommand,
   } else {
     if (command.format === 'dated-newick') {
       if (!('datingRecord' in experiment)) throw new Error('dated-newick export requires a verified strict-clock dating record.');
-      await writeOutput(command.output, exportDatedNewick(experiment.dating) + '\n');
+      await writeOutput(command.output, exportDatedNewick(experiment.dating));
       return summary(experiment, true);
     }
     if ('rootedSource' in experiment) throw new Error('Temporal/dating records support dated-newick only after strict-clock fitting; use their JSON record for diagnostics.');
