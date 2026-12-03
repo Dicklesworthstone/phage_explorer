@@ -8,6 +8,7 @@ import { EXACT_REPEAT_METHOD } from './analysis/exact-repeat-pairs';
 import { MOSAIC_METHOD } from './analysis/recombination-radar';
 import { PROTEIN_ALIGNMENT_METHOD, PROTEIN_COORDINATE_METHOD, PROTEIN_STRUCTURE_METHOD } from './analysis/tail-fiber-structure';
 import { SPACER_METHOD } from './analysis/spacer-reference';
+import { PERIODICITY_METHOD } from './analysis/periodicity';
 
 export type AnalysisReplayFormat = 'json' | 'tsv' | 'fasta';
 export interface AnalysisReplayResult {
@@ -206,6 +207,10 @@ export async function replayAnalysisRecord(
   } else if (saved.method.id === 'reference-codon-adaptation') {
     const { replayReferenceCodonExperiment } = await import('./analysis/codon-reference');
     fresh = (await replayReferenceCodonExperiment(content)).record;
+  } else if (saved.method.id === PERIODICITY_METHOD.id) {
+    const { replayPeriodicityRecord, exportPeriodicityTsv } = await import('./analysis/periodicity');
+    fresh = (await replayPeriodicityRecord(content)).record;
+    table = exportPeriodicityTsv;
   } else if (saved.method.id === 'non-b-dna-motifs') {
     const { replayNonBDNARecord, exportNonBDNATsv } = await import('./analysis/non-b-dna');
     fresh = (await replayNonBDNARecord(content)).record;

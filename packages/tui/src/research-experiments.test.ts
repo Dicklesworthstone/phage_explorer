@@ -29,6 +29,8 @@ import { createGenomeComparisonExperiment, type ComparisonGenomeInput } from '..
 import { buildAlignmentPangenome, createAlignmentPangenomeRecord, type PangenomeInput, type AlignmentPangenome } from '../../core/src/analysis/alignment-pangenome';
 import { createAlignedPhylogenyExperiment, createPangenomePhylogenyExperiment } from '../../core/src/analysis/aligned-phylogeny';
 import { executeNonBDNARequest, DEFAULT_NON_B_DNA_OPTIONS, exportNonBDNATsv } from '../../core/src/analysis/non-b-dna';
+import { executePeriodicityRequest, resolvePeriodicityOptions, exportPeriodicityTsv,
+  type PeriodicityAnalysis } from '../../core/src/analysis/periodicity';
 
 const signal = () => new AbortController().signal;
 async function fixtures() {
@@ -53,6 +55,84 @@ async function workspace() { return mkdtemp(join(tmpdir(), 'phage-experiment-tes
 async function absent(path: string) {
   await assert.rejects(lstat(path), (cause: NodeJS.ErrnoException) => cause.code === 'ENOENT');
 }
+
+describe('standalone periodicity experiments', () => {
+  async function periodicityFixture() {
+    return executePeriodicityRequest({ sequence: 'AT'.repeat(32) + 'N'.repeat(64),
+      source: { name: '=Private periodicity source', accession: 'PRIVATE.PERIOD.1', source: 'local' },
+      options: resolvePeriodicityOptions({ encoding: 'purine', windowSize: 64, stepSize: 64,
+        minPeriod: 1, maxPeriod: 4, minValidPairs: 1, candidateThreshold: 0.75,
+        maxTopPeriods: 4, maxCandidates: 10 }) });
+  }
+
+  it('recomputes missing cells and resolved-pair coverage in shared and native workers', async () => {
+    const experiment = await periodicityFixture();
+    assert.deepEqual(experiment.analysis.spectrum.values, [0, null, 1, null, 0, null, 1, null]);
+    assert.deepEqual(experiment.analysis.spectrum.validPairs, [63, 0, 62, 0, 61, 0, 60, 0]);
+    const content = '\uFEFF\n' + JSON.stringify(experiment.record) + '\n';
+    const shared = await replayAnalysisRecord(content);
+    const native = await runTerminalResearchWorker({ type: 'replay-experiment', content, outputFormat: 'json' }, signal());
+    assert(native.type === 'experiment-replayed');
+    assert.deepEqual(shared.record, experiment.record);
+    assert.equal(native.exportText, shared.exportText);
+    assert.equal(native.report.inputRecordSha256, createHash('sha256').update(content).digest('hex'));
+    assert.equal(native.report.resultId, experiment.record.resultId);
+    assert.equal(native.report.verified, true);
+    assert.deepEqual(shared.formats, ['json', 'tsv']);
+    assert.equal((await replayAnalysisRecord(content, 'none')).exportText, null);
+    assert(!JSON.stringify(native.report).includes('Private periodicity source'));
+    assert(!JSON.stringify(native.report).includes(experiment.request.sequence));
+  });
+
+  it('exports every lag/window through the CLI, preserves missing cells, and never overwrites evidence', async () => {
+    const experiment = await periodicityFixture(), dir = await workspace();
+    const input = join(dir, 'periodicity.json'), output = join(dir, 'all-periodicity.tsv');
+    const content = '\uFEFF\n' + JSON.stringify(experiment.record) + '\n';
+    await writeFile(input, content);
+    const replay = await invoke(['replay-experiment', '--input', input, '--format', 'tsv', '--output', output]);
+    assert.equal(replay.code, 0, replay.error);
+    assert.equal(JSON.parse(replay.output).verified, true);
+    const table = await readFile(output, 'utf8');
+    assert.equal(table, exportPeriodicityTsv(experiment.record));
+    const lines = table.split('\n').filter(line => line && !line.startsWith('#'));
+    assert.equal(lines.length, 9);
+    assert.equal(lines[1], '0\t64\t1\t63\t63\t0');
+    assert.equal(lines[2], '64\t128\t1\t0\t63\t');
+    assert.equal(lines[8], '64\t128\t4\t0\t60\t');
+    assert.equal((await stat(output)).mode & 0o777, 0o600);
+    assert(!replay.output.includes('Private periodicity source'));
+    assert(!replay.output.includes(experiment.request.sequence));
+    assert.notEqual((await invoke(['replay-experiment', '--input', input, '--format', 'tsv', '--output', output])).code, 0);
+    assert.notEqual((await invoke(['replay-experiment', '--input', input, '--output', input])).code, 0);
+    assert.equal(await readFile(input, 'utf8'), content);
+    assert.equal(await readFile(output, 'utf8'), table);
+
+    const rejectedOutput = join(dir, 'unsupported.fasta');
+    const rejected = await invoke(['replay-experiment', '--input', input, '--format', 'fasta', '--output', rejectedOutput]);
+    assert.equal(rejected.code, 1); assert.match(rejected.error, /FASTA output is defined only/);
+    await absent(rejectedOutput);
+  });
+
+  it('rejects a validly rehashed false score without creating a verified output', async () => {
+    const experiment = await periodicityFixture();
+    const content = await resign(experiment.record, copy => {
+      const analysis = copy.fields.analysis.value as unknown as PeriodicityAnalysis;
+      // Changing a clipped lag-1 score leaves the winning lag and candidate
+      // unchanged, so integrity alone must never count as numerical replay.
+      analysis.spectrum.values[0] = 0.25;
+      const lag = analysis.topPeriods.find(row => row.period === 1)!;
+      lag.meanScore = 0.25; lag.maxScore = 0.25;
+    });
+    await parseAnalysisRecord(content);
+    await assert.rejects(replayAnalysisRecord(content));
+    await assert.rejects(runTerminalResearchWorker({ type: 'replay-experiment', content, outputFormat: 'json' }, signal()));
+    const dir = await workspace(), input = join(dir, 'false-periodicity.json'), output = join(dir, 'must-not-exist.tsv');
+    await writeFile(input, content);
+    const rejected = await invoke(['replay-experiment', '--input', input, '--format', 'tsv', '--output', output]);
+    assert.equal(rejected.code, 1); assert.equal(rejected.output, '');
+    await absent(output); assert.equal(await readFile(input, 'utf8'), content);
+  });
+});
 
 async function measuredAssayRecord(): Promise<AnalysisRecord> {
   const dataset: EpistasisAssayDataset = {

@@ -6,6 +6,33 @@ All notable changes to [Phage Explorer](https://github.com/Dicklesworthstone/pha
 
 ## Unreleased
 
+### Reproducible periodicity experiments
+
+- Run complete-genome periodicity in a cancellable dedicated browser worker,
+  with explicit settings, accepted-result identity and source-change handling.
+- Retain every lag/window score and resolved-pair count, distinguish missing
+  observations from zero scores, sample only complete windows, and finish
+  candidate merging before applying the reported summary limit.
+- Export portable JSON and complete TSV, reopen saved sources with fresh
+  numerical verification, and replay the same experiments through the native
+  `workflow replay-experiment` command. Create new experiments directly from
+  local genomes with `workflow analyze-experiment --method periodicity`, with
+  exact source selection, every effective option and complete JSON/TSV output.
+  Bound sequence, matrix, work and serialized-output sizes before allocation.
+- Verify independent binary-lag arithmetic, complete table exports, unavailable
+  coverage, cancellation and actual worker transport. Interpret these as
+  composition scores; remove unsupported biological explanations for lag peaks.
+  [Usage, conventions and limits](README.md#reproducible-periodicity-analysis).
+
+### Exact CGR coordinates after long base runs
+
+- Use integer grid coordinates in the shared TypeScript CGR kernel, preventing
+  long homogeneous runs from rounding the following k-mer into the wrong cell.
+- Verify the full grid after 100 G bases followed by A, together with contiguous
+  ambiguity-separated counts. Accelerated ambiguity handling remains separate
+  work until both WASM variants are rebuilt and verified.
+  [Core correction](https://github.com/Dicklesworthstone/phage_explorer/commit/020ea8f2795478a946ac0875c6bc955bd52f5259).
+
 ### Conditional minimum recombination from aligned DNA
 
 - Add the opt-in Hudson–Kaplan R_m lower bound from the maximum number of

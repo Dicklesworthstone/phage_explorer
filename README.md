@@ -1616,6 +1616,70 @@ explicit actions in their panel; actions in other panels are not recorded.
 Broader overlay coverage, TUI evidence display and complete action replay remain
 open work.
 
+### Reproducible periodicity analysis
+
+**Periodicity Spectrogram** (`Alt+W`) analyzes the selected catalog or imported
+genome in a dedicated worker. Set the binary encoding, window length and step,
+lag range, minimum resolved-pair count, candidate threshold and summary limits,
+then choose **Analyze genome**. You can cancel a running analysis and retry;
+editing the controls leaves the previously accepted result and its settings
+intact until the replacement succeeds. Selecting another genome clears the
+previous genome's evidence.
+
+The score is the positive part of the mean product of paired binary encodings:
+GC versus AT, or purines versus pyrimidines. It is an uncentered composition
+score. A constant window can score one at many lags, so a high score does not
+establish an exact repeat, structural property or biological mechanism. Pairs
+touching an ambiguous base are excluded without deleting genome positions.
+Cells with too few resolved pairs remain **unavailable**, distinct from an
+available score of zero. Every cell includes its resolved and possible pair
+counts; top-lag means use available windows only.
+
+Only complete linear windows are sampled, including for circular genomes.
+The panel reports the unsampled tail and any gaps between windows. Displayed
+positions are 1-based and inclusive; exported coordinates are explicitly
+zero-based and half-open. Candidate windows are merged before applying the
+summary limit, and the number of omitted regions is reported.
+
+**Export replayable periodicity JSON** retains the exact DNA sequence, source
+metadata, effective settings, complete score matrix, coverage and summaries.
+**Export all window scores TSV** includes every window–lag cell, with blank
+unavailable scores. The summary limits do not truncate the matrix. Reopen the
+JSON in the panel to recompute the embedded source and compare the complete
+record. This saved-source view is independent of the current explorer selection.
+The same experiment can be verified and exported without a browser:
+
+```bash
+bun run workflow replay-experiment --input periodicity-analysis.json \
+  --output verified-periodicity.json
+bun run workflow replay-experiment --input periodicity-analysis.json \
+  --format tsv --output all-window-scores.tsv
+```
+
+To create a new experiment directly from a local FASTA or annotated genome,
+use the same shared importer and numerical method:
+
+```bash
+bun run workflow analyze-experiment --input genome.fa --method periodicity \
+  --encoding purine --window 2048 --step 512 --min-period 2 --max-period 80 \
+  --min-valid-pairs 128 --candidate-threshold 0.65 --max-top-periods 10 \
+  --max-candidates 12 --output periodicity-analysis.json
+```
+
+For a multi-genome source, run `workflow inspect-genomes --input genomes.fa`
+and select one exact content ID with `--record CONTENT_ID`. Add `--format tsv`
+to create the complete score table directly. `--max-candidates 0` suppresses
+candidate summaries while preserving all matrix cells. Outputs are created as
+new private files; existing inputs and outputs are never overwritten.
+
+Inputs are bounded at 1,000,000 DNA bases, 65,536 bases per window, 1,024
+distinct lags, 20,000 windows, 200,000 cells and 250,000,000 pair comparisons.
+A conservative serialized-size check also keeps portable results within the
+10 MiB record limit. Exceeding a limit returns an actionable error before
+matrix allocation; no partial genome or matrix is accepted. JSON contains the
+source sequence and is not anonymized. Successful replay establishes numerical
+reproducibility, not source authenticity or biological significance.
+
 ### Exclude alignment regions from phylogeny
 
 Phylogeny inference accepts explicit regions to exclude from every pairwise

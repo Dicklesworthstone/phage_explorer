@@ -8,6 +8,8 @@ import { COMMAND_LIMITS, parseCommandTape, parseCommandPlan, commandValuesEqual,
 import { analysisJson, parseAnalysisRecord, serializeAnalysisRecord } from '../packages/core/src/analysis-result';
 import { WORKFLOW_RESULTS_LIMITS, parseWorkflowResults, workflowResultIndex, type WorkflowResults } from '../packages/core/src/workflow-results';
 import { resolveGCSkewOptions } from '../packages/core/src/analysis/gc-skew';
+import { PERIODICITY_METHOD, PERIODICITY_LIMITS, resolvePeriodicityOptions, parsePeriodicityRecord,
+  exportPeriodicityTsv } from '../packages/core/src/analysis/periodicity';
 import { resolveExactRepeatOptions } from '../packages/core/src/analysis/exact-repeat-pairs';
 import { GENOME_IMPORT_LIMITS } from '../packages/core/src/genome-import';
 import { parseRNAInterval, parseRNAStructureRecord, exportRNAStructureTsv } from '../packages/core/src/analysis/rna-structure-experiment';
@@ -24,7 +26,7 @@ import { INACTIVATION_METHOD, INACTIVATION_LIMITS, parseInactivationInput, creat
 import { ATTACHMENT_LIMITS, resolveAttachmentOptions, exportAttachmentProductsFasta,
   type AttachmentOptions, type AttachmentReconstructionInput, type ProphageExcisionInput } from '../packages/core/src/analysis/prophage-excision';
 import { validateTerminalResearchRequest, validateTerminalAnalysis, isTerminalGenomeSummary, terminalAnalysisRequestSha256, terminalAnalysisParametersMatch, terminalSequenceSummary,
-  terminalResultsInspection, terminalResultExtraction, terminalMosaicInspection, terminalMosaicRequestSha256,
+  terminalResultsInspection, terminalResultExtraction, terminalMosaicInspection, terminalMosaicRequestSha256, prepareTerminalPeriodicity,
   terminalProteinReferenceInspection, terminalProteinStructureRequestSha256, prepareTerminalRNA, terminalRNARequestSha256,
   parseTerminalAttachmentInput, terminalAttachmentRequestSha256, terminalAttachmentRecordMatches, terminalAttachmentSummary,
   type TerminalAnalysis, type TerminalResearchRequest, type TerminalResearchResult,
@@ -96,6 +98,11 @@ bun run workflow analyze-experiment --input genome.fa --method gc-skew
 bun run workflow analyze-experiment --input genome.fa --method exact-repeats
   --topology linear|circular [--arm-length BP] [--max-gap BP] [--max-pairs COUNT]
   [--record CONTENT_ID] [--output NEW_FILE] [--format json|tsv] [--timeout-ms 300000]
+bun run workflow analyze-experiment --input genome.fa --method periodicity
+  [--encoding purine|gc] [--window BP] [--step BP] [--min-period BP] [--max-period BP]
+  [--min-valid-pairs COUNT] [--candidate-threshold 0.65] [--max-top-periods COUNT]
+  [--max-candidates COUNT] [--record CONTENT_ID] [--output NEW_FILE]
+  [--format json|tsv] [--timeout-ms 300000]
 
 --results changes the record/replay output to a complete workflow-results JSON
 archive, preserving the exact tape and every distinct analysis in first-execution
@@ -234,6 +241,20 @@ through the shared core defaults (500 and one quarter of the chosen window).
 Only complete linear windows are sampled. No-GC ratios are null (empty TSV cells),
 not zero; a short sequence can have no windows. The report counts informative
 windows. More than 20,000 windows fails rather than silently reducing resolution.
+
+Periodicity computes positive binary lag associations in complete linear windows.
+Defaults are purine encoding, a 2048-base window, quarter-window step, lags 2–80,
+128 minimum resolved pairs, threshold 0.65, 10 ranked lags and 12 merged candidates.
+Smaller windows resolve fitting default lags/pair minima; explicit settings are
+validated without clamping. Short sources can have no complete windows. Ambiguous
+bases are excluded pairwise, preserving coordinates; insufficient cells are null
+(blank TSV scores), while valid anticorrelation is clipped to zero. Means exclude
+unavailable windows. Uniform composition can score 1 without an exact repeat or
+biological mechanism. --max-candidates 0 omits interval summaries while retaining
+every matrix score and pair count. Reports count available/unavailable cells and
+retained/omitted candidates; JSON embeds exact normalized DNA and source metadata.
+All settings are bound to the result identity. The 1,000,000-base, 200,000-cell,
+250,000,000-pair-work and 10 MiB record bounds fail before matrix allocation.
 
 Exact repeats enumerate fixed-length, non-overlapping direct/inverted pairs with
 resolved A/C/G/T arms. --arm-length, --max-gap and --max-pairs use shared defaults
@@ -485,7 +506,8 @@ export function parseWorkflowCommand(args: readonly string[]): WorkflowCommand {
     : type === 'analyze-protein-structure' ? ['--input', '--output', '--format', '--section', '--protein', '--chain', '--cutoff', '--min-separation', '--contact-scope', '--timeout-ms']
     : type === 'analyze-mosaic' ? ['--input', '--output', '--format', '--section', '--k', '--window', '--step', '--min-similarity', '--max-references', '--top-n', '--timeout-ms']
     : type === 'record' || type === 'replay-results' ? ['--input', '--timeout-ms', '--output'] : type === 'inspect' || type === 'inspect-genomes' || type === 'inspect-results' || type === 'inspect-mosaic' || type === 'inspect-protein-reference' ? ['--input', '--timeout-ms'] : type === 'analyze-experiment'
-    ? ['--input', '--timeout-ms', '--output', '--format', '--method', '--record', '--compare-record', '--bins', '--window', '--enzymes', '--topology', '--step', '--arm-length', '--max-gap', '--max-pairs'] : type === 'replay-experiment' || type === 'fit-growth' || type === 'fit-pfu-growth' || type === 'fit-stability'
+    ? ['--input', '--timeout-ms', '--output', '--format', '--method', '--record', '--compare-record', '--bins', '--window', '--enzymes', '--topology', '--step', '--arm-length', '--max-gap', '--max-pairs',
+      '--encoding', '--min-period', '--max-period', '--min-valid-pairs', '--candidate-threshold', '--max-top-periods', '--max-candidates'] : type === 'replay-experiment' || type === 'fit-growth' || type === 'fit-pfu-growth' || type === 'fit-stability'
     ? ['--input', '--timeout-ms', '--output', '--format'] : ['--input', '--timeout-ms', '--output', '--repetitions'];
   const values = new Map<string, string>(); let progress = false, allResults = false;
   for (let i = 0; i < rest.length;) {
@@ -618,8 +640,8 @@ export function parseWorkflowCommand(args: readonly string[]): WorkflowCommand {
     if (values.has('--format') && !values.has('--output')) throw new Error('--format requires --output NEW_FILE.');
     if (type === 'analyze-experiment') {
       const method = values.get('--method');
-      if (method !== 'dot-plot' && method !== 'pairwise-dot-plot' && method !== 'restriction-digest' && method !== 'gc-skew' && method !== 'exact-repeats') {
-        throw new Error('Choose --method dot-plot, pairwise-dot-plot, restriction-digest, gc-skew or exact-repeats.');
+      if (method !== 'dot-plot' && method !== 'pairwise-dot-plot' && method !== 'restriction-digest' && method !== 'gc-skew' && method !== 'exact-repeats' && method !== 'periodicity') {
+        throw new Error('Choose --method dot-plot, pairwise-dot-plot, restriction-digest, gc-skew, exact-repeats or periodicity.');
       }
       const contentId = values.get('--record') ?? null;
       if (contentId !== null && !/^[a-f0-9]{64}$/.test(contentId)) throw new Error('--record requires a complete content ID from inspect-genomes.');
@@ -628,8 +650,10 @@ export function parseWorkflowCommand(args: readonly string[]): WorkflowCommand {
         'dot-plot': ['--bins', '--window'], 'pairwise-dot-plot': ['--compare-record', '--bins', '--window'],
         'restriction-digest': ['--enzymes', '--topology'], 'gc-skew': ['--window', '--step'],
         'exact-repeats': ['--arm-length', '--max-gap', '--max-pairs', '--topology'],
+        'periodicity': ['--encoding', '--window', '--step', '--min-period', '--max-period', '--min-valid-pairs', '--candidate-threshold', '--max-top-periods', '--max-candidates'],
       };
-      for (const key of ['--compare-record', '--bins', '--window', '--enzymes', '--topology', '--step', '--arm-length', '--max-gap', '--max-pairs']) {
+      for (const key of ['--compare-record', '--bins', '--window', '--enzymes', '--topology', '--step', '--arm-length', '--max-gap', '--max-pairs',
+        '--encoding', '--min-period', '--max-period', '--min-valid-pairs', '--candidate-threshold', '--max-top-periods', '--max-candidates']) {
         if (values.has(key) && !methodFlags[method].includes(key)) throw new Error(`${key} is not an option for ${method}.`);
       }
       if (method !== 'pairwise-dot-plot' && values.has('--compare-record')) throw new Error('--compare-record is only valid for pairwise-dot-plot.');
@@ -644,6 +668,25 @@ export function parseWorkflowCommand(args: readonly string[]): WorkflowCommand {
       } else if (method === 'dot-plot') {
         if (values.has('--enzymes') || values.has('--topology')) throw new Error('Enzymes and topology are restriction-digest options, not dot-plot options.');
         analysis = { method, bins: integer('--bins', 120, 200), window: values.has('--window') ? integer('--window', 1, 5000000) : null };
+      } else if (method === 'periodicity') {
+        const cap = values.get('--max-candidates'), threshold = values.get('--candidate-threshold');
+        if (cap !== undefined && (!/^(0|[1-9]\d*)$/.test(cap) || !Number.isSafeInteger(Number(cap)) || Number(cap) > 1000)) {
+          throw new Error('--max-candidates must be an integer from 0 to 1000.');
+        }
+        if (threshold !== undefined && !/^(?:0|1|0?\.\d+|1\.0+)$/.test(threshold)) {
+          throw new Error('--candidate-threshold must be a decimal from 0 to 1.');
+        }
+        analysis = { method, ...resolvePeriodicityOptions({
+          ...(values.has('--encoding') ? { encoding: values.get('--encoding') } : {}),
+          ...(values.has('--window') ? { windowSize: integer('--window', 2048, PERIODICITY_LIMITS.windowBases) } : {}),
+          ...(values.has('--step') ? { stepSize: integer('--step', 512, PERIODICITY_LIMITS.sequenceBases) } : {}),
+          ...(values.has('--min-period') ? { minPeriod: integer('--min-period', 2, PERIODICITY_LIMITS.windowBases - 1) } : {}),
+          ...(values.has('--max-period') ? { maxPeriod: integer('--max-period', 80, PERIODICITY_LIMITS.windowBases - 1) } : {}),
+          ...(values.has('--min-valid-pairs') ? { minValidPairs: integer('--min-valid-pairs', 128, PERIODICITY_LIMITS.windowBases - 1) } : {}),
+          ...(values.has('--max-top-periods') ? { maxTopPeriods: integer('--max-top-periods', 10, 1000) } : {}),
+          ...(threshold === undefined ? {} : { candidateThreshold: Number(threshold) }),
+          ...(cap === undefined ? {} : { maxCandidates: Number(cap) }),
+        }) };
       } else if (method === 'gc-skew') {
         analysis = { method, ...resolveGCSkewOptions({
           ...(values.has('--window') ? { windowSize: integer('--window', 500, 1000000) } : {}),
@@ -772,6 +815,8 @@ export async function runTerminalResearchWorker(request: TerminalResearchRequest
   const plan = submitted.type === 'record' ? parseCommandPlan(submitted.content) : null;
   const saved = submitted.type === 'replay-experiment' ? await parseAnalysisRecord(submitted.content.replace(/^\uFEFF/, '')) : null;
   const rnaPrepared = submitted.type === 'inspect-rna' || submitted.type === 'analyze-rna' ? await prepareTerminalRNA(submitted, signal) : null;
+  const periodicityPrepared = submitted.type === 'analyze-experiment' && submitted.analysis.method === 'periodicity'
+    ? await prepareTerminalPeriodicity(submitted, signal) : null;
   const stabilityInput = submitted.type === 'fit-stability' ? parseInactivationInput(submitted.content) : null;
   const attachmentInput = submitted.type === 'analyze-attachment' || submitted.type === 'analyze-excision'
     ? parseTerminalAttachmentInput(submitted) : null;
@@ -947,7 +992,29 @@ export async function runTerminalResearchWorker(request: TerminalResearchRequest
           && terminalAnalysisParametersMatch(submitted.analysis, value.report)
           && /^[a-f0-9]{64}$/.test(value.report.cacheKey) && /^[a-f0-9]{64}$/.test(value.report.resultId)
           && (submitted.outputFormat === 'none' ? value.exportText === null
-            : typeof value.exportText === 'string' && new TextEncoder().encode(value.exportText).length <= COMMAND_LIMITS.bytes)) finish(value);
+            : typeof value.exportText === 'string' && new TextEncoder().encode(value.exportText).length <= COMMAND_LIMITS.bytes)) {
+          if (submitted.analysis.method !== 'periodicity') finish(value);
+          else {
+            if (!periodicityPrepared || !commandValuesEqual(value.report.genome, periodicityPrepared.genome)
+              || typeof value.recordJson !== 'string' || value.recordJson.length > PERIODICITY_LIMITS.recordBytes
+              || new TextEncoder().encode(value.recordJson).length > PERIODICITY_LIMITS.recordBytes) {
+              throw new Error('Unexpected periodicity source or missing complete worker record.');
+            }
+            validating = true;
+            void parsePeriodicityRecord(value.recordJson, signal).then(({ request: captured, record }) => {
+              abort(signal);
+              const expectedExport = submitted.outputFormat === 'json' ? serializeAnalysisRecord(record)
+                : submitted.outputFormat === 'tsv' ? exportPeriodicityTsv(record) : null;
+              if (!commandValuesEqual(captured, periodicityPrepared.request)
+                || record.cacheKey !== value.report.cacheKey || record.resultId !== value.report.resultId
+                || !commandValuesEqual(terminalSequenceSummary(record), value.report.summary)
+                || value.exportText !== expectedExport) {
+                throw new Error('Periodicity output differs from the selected source, requested settings or complete experiment.');
+              }
+              finish(value);
+            }).catch(cause => finish(undefined, cause));
+          }
+        }
         else if (value?.type === 'experiment-replayed' && submitted.type === 'replay-experiment' && saved
           && value.report?.format === 'phage-explorer-experiment-replay' && value.report.version === 1
           && value.report.headless === true && value.report.verified === true && value.report.inputRecordSha256 === tapeSha256
@@ -962,6 +1029,10 @@ export async function runTerminalResearchWorker(request: TerminalResearchRequest
           }
           if (submitted.outputFormat === 'fasta' && value.exportText !== exportAttachmentProductsFasta(saved)) {
             throw new Error('FASTA output differs from the verified experiment products.');
+          }
+          if (submitted.outputFormat === 'tsv' && saved.method.id === PERIODICITY_METHOD.id
+            && value.exportText !== exportPeriodicityTsv(saved)) {
+            throw new Error('Periodicity TSV output differs from the complete verified experiment.');
           }
           finish(value);
         }
@@ -1231,7 +1302,10 @@ export async function executeWorkflowCommand(command: Exclude<WorkflowCommand, {
         if (command.outputFormat === 'json') {
           const record = await parseAnalysisRecord(result.exportText);
           const pairwise = command.analysis.method === 'pairwise-dot-plot';
-          const axes = pairwise ? [
+          const periodicity = command.analysis.method === 'periodicity';
+          // Periodicity's structured source and complete projection were bound
+          // before accepting the worker result, including summary-only/TSV jobs.
+          const axes = periodicity ? [] : pairwise ? [
             { input: record.inputs[0], id: 'rowSequence', genome: result.report.genome },
             { input: record.inputs[1], id: 'columnSequence', genome: result.report.comparison },
           ] : [{ input: record.inputs[0], id: 'sequence', genome: result.report.genome }];
@@ -1239,6 +1313,7 @@ export async function executeWorkflowCommand(command: Exclude<WorkflowCommand, {
             || JSON.stringify(analysisJson(record.method)) !== JSON.stringify(analysisJson(result.report.method))
             || JSON.stringify(analysisJson(record.parameters)) !== JSON.stringify(analysisJson(result.report.parameters))
             || JSON.stringify(analysisJson(terminalSequenceSummary(record) ?? null)) !== JSON.stringify(analysisJson(result.report.summary ?? null))
+            || periodicity && result.exportText !== result.recordJson
             || pairwise && record.inputs.length !== 2
             || axes.some(({ input, id, genome }) => !input || !genome || input.id !== id || input.source !== 'local'
               || input.accession !== genome.accession || typeof input.data !== 'string' || input.data.length !== genome.bases

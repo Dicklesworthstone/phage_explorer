@@ -11,6 +11,9 @@ import type { ReplayProgress, ResearchTapeInspection, ResearchReplayResult, Rese
 import { GENOME_IMPORT_LIMITS, type LocalGenome } from '../../core/src/genome-import';
 import { resolveRestrictionDigestOptions, type RestrictionDigestOptions } from '../../core/src/analysis/restriction-digest';
 import { GC_SKEW_METHOD, GC_SKEW_LIMITS, resolveGCSkewOptions, type ResolvedGCSkewOptions, type GCSkewScan } from '../../core/src/analysis/gc-skew';
+import { PERIODICITY_METHOD, PERIODICITY_LIMITS, resolvePeriodicityOptions, validatePeriodicityRequest,
+  executePeriodicityRequest, exportPeriodicityTsv, type PeriodicityOptions, type PeriodicityRequest,
+  type PeriodicityAnalysis } from '../../core/src/analysis/periodicity';
 import { EXACT_REPEAT_METHOD, CIRCULAR_EXACT_REPEAT_METHOD, resolveExactRepeatOptions, type ExactRepeatScan } from '../../core/src/analysis/exact-repeat-pairs';
 import { MOSAIC_METHOD, parseMosaicDataset, resolveMosaicRadarConfig,
   type MosaicDataset, type MosaicRadarConfig } from '../../core/src/analysis/recombination-radar';
@@ -185,9 +188,13 @@ export interface TerminalGenomeInspection {
 export type TerminalAnalysis = { method: 'dot-plot'; bins: number; window: number | null } |
   { method: 'pairwise-dot-plot'; columnContentId: string; bins: number; window: number | null } |
   ({ method: 'gc-skew' } & ResolvedGCSkewOptions) |
+  ({ method: 'periodicity' } & PeriodicityOptions) |
   { method: 'exact-repeats'; armLength: number; maxGap: number; maxPairs: number; topology: 'linear' | 'circular' } |
   ({ method: 'restriction-digest' } & RestrictionDigestOptions);
 export type TerminalSequenceSummary = { kind: 'gc-skew'; sampledWindows: number; definedSkewWindows: number } |
+  { kind: 'periodicity'; sampledWindows: number; sampledLags: number; totalCells: number;
+    availableCells: number; unavailableCells: number; rankedPeriods: number;
+    candidateCount: number; retainedCandidates: number; omittedCandidates: number } |
   { kind: 'exact-repeats'; pairCount: number; complete: boolean; stoppedAtRightStart: number | null };
 export interface TerminalAnalysisReport {
   format: 'phage-explorer-experiment-analysis'; version: 1; headless: true;
@@ -204,6 +211,15 @@ const hashText = (text: string): string => createHash('sha256').update(text, 'ut
 const sameJson = (a: unknown, b: unknown): boolean => JSON.stringify(analysisJson(a)) === JSON.stringify(analysisJson(b));
 /** One projection for worker reports and the parent's accepted JSON output. */
 export function terminalSequenceSummary(record: AnalysisRecord): TerminalSequenceSummary | undefined {
+  if (record.method.id === PERIODICITY_METHOD.id) {
+    const result = record.fields.analysis.value as unknown as PeriodicityAnalysis;
+    const availableCells = result.spectrum.values.filter(value => value !== null).length;
+    return { kind: 'periodicity', sampledWindows: result.spectrum.cols, sampledLags: result.spectrum.rows,
+      totalCells: result.spectrum.values.length, availableCells,
+      unavailableCells: result.spectrum.values.length - availableCells, rankedPeriods: result.topPeriods.length,
+      candidateCount: result.candidateCount, retainedCandidates: result.candidates.length,
+      omittedCandidates: result.omittedCandidates };
+  }
   if (record.method.id === GC_SKEW_METHOD.id) {
     const windows = record.fields.windows.value as unknown as GCSkewScan['windows'];
     return { kind: 'gc-skew', sampledWindows: windows.length, definedSkewWindows: windows.filter(w => w.skew !== null).length };
@@ -218,6 +234,13 @@ export function terminalSequenceSummary(record: AnalysisRecord): TerminalSequenc
 export function validateTerminalAnalysis(value: unknown): asserts value is TerminalAnalysis {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Explicit analysis settings are required.');
   const settings = value as Record<string, unknown>;
+  if (settings.method === 'periodicity') {
+    const { method: _method, ...options } = settings;
+    if (!sameJson(options, resolvePeriodicityOptions(options))) {
+      throw new Error('Periodicity requires every effective setting explicitly.');
+    }
+    return;
+  }
   if (settings.method === 'gc-skew') {
     if (Object.keys(settings).sort().join('|') !== 'method|stepSize|windowSize'
       || typeof settings.windowSize !== 'number' || typeof settings.stepSize !== 'number') {
@@ -272,12 +295,35 @@ function genomeSummary(genome: LocalGenome): TerminalGenomeSummary {
     bases: genome.sequence.length, resolvedBases, mappedFeatures: genome.phage.genes.length,
     warningCount: genome.warnings.length, format: local.format, topology: local.topology };
 }
+function periodicityRequestForGenome(genome: LocalGenome, analysis: Extract<TerminalAnalysis, { method: 'periodicity' }>): PeriodicityRequest {
+  const { method: _method, ...options } = analysis;
+  return validatePeriodicityRequest({ sequence: genome.sequence,
+    source: { name: genome.phage.name, accession: genome.phage.accession, source: 'local' }, options });
+}
+/** Bind the exact normalized source before allocating the owned CPU worker.
+ * This performs importer validation and resource checks, never matrix work.
+ */
+export async function prepareTerminalPeriodicity(request: Extract<TerminalResearchRequest, { type: 'analyze-experiment' }>,
+  signal?: AbortSignal): Promise<{ request: PeriodicityRequest; genome: TerminalGenomeSummary }> {
+  signal?.throwIfAborted();
+  validateTerminalResearchRequest(request);
+  if (request.analysis.method !== 'periodicity') throw new Error('Expected a periodicity authoring request.');
+  const captured = structuredClone(request);
+  const analysis = captured.analysis as Extract<TerminalAnalysis, { method: 'periodicity' }>;
+  const { importLocalGenomes } = await import('../../core/src/genome-import');
+  const { genomes } = await importLocalGenomes({ name: 'workflow-input', text: captured.content });
+  signal?.throwIfAborted();
+  const matches = captured.contentId === null ? genomes : genomes.filter(genome => genome.phage.localGenome!.contentId === captured.contentId);
+  if (matches.length !== 1) throw new Error('Select exactly one genome with --record CONTENT_ID from inspect-genomes; missing, stale or ambiguous selections are not analyzed.');
+  return { request: periodicityRequestForGenome(matches[0], analysis), genome: genomeSummary(matches[0]) };
+}
 /** Bind worker replies to the raw file, explicit selection and requested settings. */
 export function terminalAnalysisRequestSha256(request: Extract<TerminalResearchRequest, { type: 'analyze-experiment' }>): string {
   return hashText(JSON.stringify([hashText(request.content), request.contentId, request.analysis.method,
     ...(request.analysis.method === 'dot-plot' ? [request.analysis.bins, request.analysis.window]
       : request.analysis.method === 'pairwise-dot-plot' ? [request.analysis.columnContentId, request.analysis.bins, request.analysis.window]
       : request.analysis.method === 'gc-skew' ? [request.analysis.windowSize, request.analysis.stepSize]
+      : request.analysis.method === 'periodicity' ? [analysisJson(request.analysis)]
       : request.analysis.method === 'exact-repeats' ? [request.analysis.armLength, request.analysis.maxGap, request.analysis.maxPairs, request.analysis.topology]
       : [request.analysis.enzymes, request.analysis.topology])]));
 }
@@ -285,6 +331,22 @@ export function terminalAnalysisRequestSha256(request: Extract<TerminalResearchR
 export function terminalAnalysisParametersMatch(analysis: TerminalAnalysis, report: TerminalAnalysisReport): boolean {
   const parameters = report.parameters;
   if (!parameters || typeof parameters !== 'object' || Array.isArray(parameters)) return false;
+  if (analysis.method === 'periodicity') {
+    const { method: _method, ...options } = analysis, summary = report.summary;
+    const windows = report.genome.bases < options.windowSize ? 0 : Math.floor((report.genome.bases - options.windowSize) / options.stepSize) + 1;
+    const lags = windows ? options.maxPeriod - options.minPeriod + 1 : 0, cells = windows * lags;
+    if (report.comparison !== undefined || !sameJson(report.method, PERIODICITY_METHOD) || !sameJson(parameters, options)
+      || report.genome.bases > PERIODICITY_LIMITS.sequenceBases || windows > PERIODICITY_LIMITS.windows
+      || cells > PERIODICITY_LIMITS.cells || summary?.kind !== 'periodicity'
+      || summary.sampledWindows !== windows || summary.sampledLags !== lags || summary.totalCells !== cells) return false;
+    const count = (value: number, maximum: number) => Number.isSafeInteger(value) && value >= 0 && value <= maximum;
+    return count(summary.availableCells, cells) && summary.unavailableCells === cells - summary.availableCells
+      && (report.genome.resolvedBases > options.minValidPairs || summary.availableCells === 0)
+      && count(summary.rankedPeriods, Math.min(options.maxTopPeriods, lags, summary.availableCells))
+      && count(summary.candidateCount, Math.min(windows, summary.availableCells))
+      && summary.retainedCandidates === Math.min(options.maxCandidates, summary.candidateCount)
+      && summary.omittedCandidates === summary.candidateCount - summary.retainedCandidates;
+  }
   if (analysis.method === 'gc-skew') {
     const summary = report.summary;
     const count = report.genome.bases < analysis.windowSize ? 0 : Math.floor((report.genome.bases - analysis.windowSize) / analysis.stepSize) + 1;
@@ -405,7 +467,9 @@ export type TerminalResearchResult = { type: 'growth-fitted'; inputFileSha256: s
   { type: 'inspection'; inspection: ResearchTapeInspection } |
   ({ type: 'recorded' } & ResearchRecordingResult) |
   { type: 'genomes-inspected'; report: TerminalGenomeInspection } |
-  { type: 'experiment-analyzed'; report: TerminalAnalysisReport; exportText: string | null } |
+  { type: 'experiment-analyzed'; report: TerminalAnalysisReport; exportText: string | null;
+    /** Periodicity always returns its full record so the parent can bind even TSV/summary replies. */
+    recordJson?: string } |
   { type: 'replayed'; report: ResearchReplayResult['report']; analysisJson: string | null; allResultsJson?: string } |
   { type: 'results-replayed'; report: ResearchReplayResult['report']; inputArchiveSha256: string; archiveJson: string } |
   { type: 'results-inspected'; report: TerminalResultsInspection } |
@@ -599,6 +663,11 @@ export async function executeTerminalResearchRequest(request: TerminalResearchRe
         { bins: request.analysis.bins, ...(request.analysis.window === null ? {} : { window: request.analysis.window }) })).record;
       table = exportPairwiseDotPlotExperimentTsv;
       interpretation = 'The selected record is row/Y and the comparison record is column/X. Linear sampled windows use a common length fitting both genomes, even for circular records; no origin wrapping. Coverage is counted independently for each axis, not inferred from the cross-genome diagonal. Scores are not alignments or variant calls.';
+    } else if (request.analysis.method === 'periodicity') {
+      record = (await executePeriodicityRequest(periodicityRequestForGenome(genome, request.analysis))).record;
+      table = exportPeriodicityTsv;
+      summary = terminalSequenceSummary(record);
+      interpretation = 'Complete linear windows only, including for circular inputs; requested windows larger than the source produce no cells. Insufficient resolved-pair coverage is null, while valid anticorrelation is clipped to zero. Means exclude unavailable windows. These uncentered binary composition scores can be high in a homogeneous sequence; lag peaks are not exact repeats or evidence of a biological mechanism. Candidate retention caps merged intervals only; every matrix score and pair count remains in JSON/TSV.';
     } else if (request.analysis.method === 'gc-skew') {
       const { createGCSkewRecord, exportGCSkewTsv } = await import('../../core/src/analysis/gc-skew');
       record = await createGCSkewRecord(genome.sequence,
@@ -641,7 +710,8 @@ export async function executeTerminalResearchRequest(request: TerminalResearchRe
       ...(summary ? { summary } : {}),
       method: record.method, parameters: record.parameters, cacheKey: record.cacheKey, resultId: record.resultId,
       interpretation: `Fresh computation from locally parsed DNA, not replay verification or biological validation. Whitespace/case normalization follows the shared importer. ${interpretation}`,
-    }, exportText: request.outputFormat === 'json' ? serializeAnalysisRecord(record)
+    }, ...(request.analysis.method === 'periodicity' ? { recordJson: serializeAnalysisRecord(record) } : {}),
+    exportText: request.outputFormat === 'json' ? serializeAnalysisRecord(record)
       : request.outputFormat === 'tsv' ? table(record) : null };
   }
   if (request.type === 'replay-experiment') {
