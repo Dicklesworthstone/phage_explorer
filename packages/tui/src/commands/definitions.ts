@@ -85,6 +85,15 @@ export function initializeCommands(navigation?: { back: () => void; forward: () 
 
   // Analysis
   registerCommand({
+    id: 'gene-start-logo',
+    label: 'Gene-start sequence logo and exports',
+    description: 'Inspect real annotated initiation-site windows, base counts and exclusions; export FASTA or numerical TSV.',
+    keywords: ['logo', 'motif', 'gene', 'cds', 'start', 'initiation', 'fasta', 'tsv', 'export'],
+    category: 'Analysis',
+    action: () => usePhageStore.getState().openOverlay('logo'),
+  });
+
+  registerCommand({
     id: 'diff-toggle',
     label: 'Toggle diff',
     description: 'Diff vs reference',

@@ -702,8 +702,31 @@ genetic codes. They display each -20 to +9 genomic window in coding orientation,
 its source gene and every exclusion reason. Joined and reverse-strand starts
 retain annotation order; edge windows wrap only for explicitly circular records.
 Partial starts, unsupported initiators and split noncontiguous initiation codons
-are excluded. Custom alignments accept IUPAC DNA and are bounded to 2 MiB,
+are excluded. Browser custom alignments accept IUPAC DNA and are bounded to 2 MiB,
 1,000 sequences and 1,000 columns.
+
+**Terminal gene-start logos:** Open the command palette (`:` or `Ctrl+P`) and
+choose **Gene-start sequence logo and exports**, or choose **Gene-start Sequence
+Logo** in the analysis menu. This uses the complete accepted catalog or imported
+genome with its annotations. The current viewport does not determine the input.
+
+`Tab` cycles through **Logo**, **Counts**, **Windows**, **Excluded** and **Identity**.
+Use Left/Right to page logo columns, and Up/Down or Page Up/Page Down to inspect
+long reports. The terminal stacks are rounded to 0.25 bits; the counts view and
+TSV retain the actual information values. Ambiguous bases are reported separately
+and excluded from each column's resolved-base denominator.
+
+Press `F` to save all accepted, coding-oriented windows as FASTA, or `T` to save
+the complete numerical TSV. The TSV includes every position, base count, letter
+height, source window and excluded CDS, regardless of the visible page. Both
+exports carry genome and annotation fingerprints. Enter a new output path;
+existing files are never overwritten. Escape cancels an export form or returns
+to the explorer. Source replacement invalidates the old view and pending work.
+
+Sources without eligible starts show explicit reasons and can still export an
+exclusion TSV. An unavailable logo does not establish absence of initiation
+motifs. These within-genome start-context statistics do not measure expression
+or conservation across genomes.
 
 ### Supplied Integration and Prophage Excision
 

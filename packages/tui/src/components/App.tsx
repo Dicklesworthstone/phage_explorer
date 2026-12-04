@@ -21,6 +21,7 @@ import { AnalysisMenuOverlay } from './MenuOverlays';
 import { GCOverlay } from './GCOverlay';
 import { CommandPalette } from './CommandPalette';
 import { SelectedCdsView } from './SelectedCdsView';
+import { LogoOverlay } from './LogoOverlay';
 import { SavedViewsView } from './SavedViewsView';
 import { TerminalNavigationSession } from '../terminal-navigation-session';
 import { SequenceComplexityOverlay } from './SequenceComplexityOverlay';
@@ -1197,6 +1198,10 @@ export function App({ repository, foldEmbeddings = [], navigation: suppliedNavig
   if (activeOverlay === 'selectedCds') {
     return <SelectedCdsView source={selectedCdsSource} isCurrentSource={isCurrentCdsSource}
       onClose={() => closeOverlay('selectedCds')} />;
+  }
+  if (activeOverlay === 'logo') {
+    return <LogoOverlay source={selectedCdsSource} isCurrentSource={isCurrentCdsSource}
+      onClose={() => closeOverlay('logo')} />;
   }
 
   // Loading display

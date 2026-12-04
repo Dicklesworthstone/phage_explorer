@@ -49,6 +49,14 @@ export function AnalysisMenuOverlay({ onClose }: MenuOverlayProps): React.ReactE
       name: 'Analysis',
       items: [
         {
+          id: 'analysis-gene-start-logo',
+          label: 'Gene-start Sequence Logo',
+          description: 'Real CDS start windows, nucleotide counts and exclusions; FASTA / TSV exports',
+          icon: '🧬',
+          action: () => openOverlay('logo'),
+          minLevel: 'novice',
+        },
+        {
           id: 'analysis-diff',
           label: 'Toggle Diff vs Reference',
           description: 'Enable/disable diff mode against reference phage',
