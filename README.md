@@ -2074,6 +2074,58 @@ does not replace it. Missing or changed inputs preserve the current explorer vie
 cancels the handoff. Reopening retains the accepted graph and allows another
 navigation attempt.
 
+### Detect exact inversion-compatible blocks
+
+**Sequence Pangenome & Variants** can scan a graph built with **Use provided
+alignment** for query blocks that equal the reverse complement of the corresponding
+reference block. In **Exact inversion-compatible blocks**, choose a minimum block
+length, an exact flank length on each side, and a minimum number of changed bases.
+The defaults are 20, 10 and 2 bases, respectively. The scan requires resolved A/C/G/T
+bases throughout each block and its unchanged flanks; gaps and ambiguity break
+support. It reports the largest supported differing core at each alignment center,
+including a supported inner core when a larger tract lacks flanking evidence.
+Shorter alternatives at the same center are not enumerated.
+
+Results include the query identifier, alignment interval, original ungapped
+reference and query intervals, block length, changed bases, and the extent of
+equivalent unchanged-end extensions. All intervals are zero-based and half-open.
+The table shows up to 100 blocks per page; TSV export includes every accepted
+block. Edited settings remain drafts until submitted, so displayed results and
+exports keep their original settings.
+
+The same analysis runs without a database from the terminal:
+
+```bash
+phage-explorer pangenome build --input supplied-alignment.fasta \
+  --reference reference-id --alignment provided --output aligned-experiment.json
+phage-explorer pangenome inversions --experiment aligned-experiment.json \
+  --minimum-length 20 --flank-length 10 --minimum-changed-bases 2 \
+  --output inversions.json
+phage-explorer pangenome verify --experiment inversions.json \
+  --output verified-inversions.json
+phage-explorer pangenome export --experiment inversions.json \
+  --format inversions-tsv --output inversions.tsv
+```
+
+The inversion JSON retains the complete original parent experiment, including its
+text formatting, plus the exact search settings. Browser import, terminal verify,
+and generic captured-experiment replay recompute both parent and child before
+accepting the result. Browser **Save snapshot locally** retains the inversion
+experiment together with its embedded parent. Rebuilding the graph clears the
+previous inversion result; a failed or cancelled scan preserves the last accepted
+experiment. Existing terminal output files are never overwritten.
+
+These are alignment-conditional sequence signatures. Supplied correspondence and
+matching flanks do not establish biological homology, a rearrangement mechanism,
+direction, date, unique breakpoints, or statistical significance. Flanks need not
+be unique; repeats or separate substitutions can produce the same signature.
+Computed collinear alignments are refused as inputs to this scan. Approximate
+inversions, gaps within a block and circular boundary crossings are outside its
+scope, and zero candidates do not exclude inversions. Input limits remain 24
+sequences and 250,000 alignment columns; flank length is limited to 256 bases and
+portable experiments to 10 MiB. More than 5,000 supported candidates fails the
+whole scan with guidance to restrict the input or raise thresholds.
+
 ### Run command plans in the browser
 
 The browser can create, edit and compute portable command plans. A
@@ -2235,6 +2287,7 @@ temporal parent. Unavailable diagnostics and boundary fits remain unavailable.
 |---|---|
 | Complete genome comparison | JSON |
 | Alignment pangenome | JSON |
+| Supplied-alignment inversion signatures | JSON and complete block-coordinate TSV |
 | Aligned-DNA neighbor-joining or explicitly rooted phylogeny | JSON |
 | Temporal diagnostics and strict-clock dating, direct or linked | JSON |
 | Ancestral reconstruction, JC69/reversible or linked | JSON |

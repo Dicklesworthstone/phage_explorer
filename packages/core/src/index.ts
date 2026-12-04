@@ -140,6 +140,7 @@ export * from './analysis/resistance-evolution';
 // Pan-Phage Graph Pangenome & Variant Cards
 export * from './analysis/pangenome-graph';
 export * from './analysis/alignment-pangenome';
+export * from './analysis/pangenome-inversions';
 
 export * from './analysis/pangenome-vcf';
 export * from './analysis/gc-skew';

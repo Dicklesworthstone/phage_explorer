@@ -5,21 +5,35 @@ import { buildAlignmentPangenome, createAlignmentPangenomeRecord, parsePangenome
 import type { AnalysisRecord } from '../../../core/src/analysis-result';
 import type { CdsConsequenceExperiment } from '../../../core/src/analysis/cds-consequences';
 import type { GenomeInput, LocalGenome, LocalGenomeView } from '../../../core/src/genome-import';
+import { createPangenomeInversionExperiment, replayPangenomeInversionExperiment,
+  type PangenomeInversionExperiment, type PangenomeInversionOptions } from '../../../core/src/analysis/pangenome-inversions';
 
 export type PangenomeRequest =
   | { kind: 'import'; content: string; filename: string }
   | { kind: 'local-genomes'; input: PangenomeInput }
   | { kind: 'analyze'; input: PangenomeInput; options: AlignmentGraphOptions }
   | { kind: 'annotate'; input: PangenomeInput; options: AlignmentGraphOptions; annotation: GenomeInput; selection?: PangenomeCdsSelection }
+  | { kind: 'inversions'; parentContent: string; options?: Partial<PangenomeInversionOptions> }
   | { kind: 'demo' };
 export interface PangenomeAccepted {
   input: PangenomeInput; options: AlignmentGraphOptions;
   graph: AlignmentPangenome | null; record: AnalysisRecord | null; verified: boolean;
+  /** Original parent experiment text when imported; never a parsing-only or child JSON view. */
+  recordContent?: string;
   cds?: CdsConsequenceExperiment;
+  inversions?: PangenomeInversionExperiment;
 }
 export type PangenomeMessage = { kind: 'progress'; phase: string } | { kind: 'result'; result: PangenomeAccepted } | { kind: 'error'; message: string };
 export interface PangenomeSnapshot { accepted: PangenomeAccepted | null; busy: boolean; phase: string; error: string | null; notice: string | null }
 export type PangenomeWorker = Pick<Worker, 'postMessage' | 'terminate' | 'onmessage' | 'onerror' | 'onmessageerror'>;
+
+/** Preserve UTF-8 source bytes, including BOM, for derived experiment lineage. */
+export async function pangenomeRequestFromFile(file: Pick<File, 'name' | 'size' | 'arrayBuffer'>): Promise<Extract<PangenomeRequest, { kind: 'import' }>> {
+  if (file.size > 10 * 1024 * 1024) throw new Error('Pangenome file exceeds 10 MiB.');
+  const bytes = await file.arrayBuffer();
+  if (bytes.byteLength > 10 * 1024 * 1024) throw new Error('Pangenome file exceeds 10 MiB.');
+  return { kind: 'import', content: new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes), filename: file.name };
+}
 
 /** Snapshot chosen private sequences without catalog lookups or accession-based merging.
  * Validation of full sequence payloads remains off-thread in executePangenomeRequest.
@@ -147,6 +161,11 @@ export function pangenomeLocalLocus(accepted: PangenomeAccepted, genomes: readon
 }
 
 export async function executePangenomeRequest(request: PangenomeRequest, report: (phase: string) => void = () => {}): Promise<PangenomeAccepted> {
+  if (request.kind === 'inversions') {
+    report('Verifying the supplied alignment and scanning exact inversion-compatible blocks');
+    const inversions = await createPangenomeInversionExperiment(request.parentContent, request.options);
+    return { ...inversions.parent, options: inversions.parent.graph.options, recordContent: inversions.parentContent, inversions, verified: false };
+  }
   if (request.kind === 'local-genomes') {
     report('Validating selected local genomes');
     const input = validatePangenomeInput(request.input);
@@ -177,9 +196,14 @@ export async function executePangenomeRequest(request: PangenomeRequest, report:
   const content = request.content.replace(/^\uFEFF/, '');
   report('Reading local sequence input');
   if (content.trimStart().startsWith('{') && JSON.parse(content).format === 'phage-explorer-analysis') {
+    if (JSON.parse(content).method?.id === 'pangenome-aligned-inversions') {
+      report('Recomputing the parent graph and exact inversion-compatible blocks');
+      const inversions = await replayPangenomeInversionExperiment(content);
+      return { ...inversions.parent, options: inversions.parent.graph.options, recordContent: inversions.parentContent, inversions, verified: true };
+    }
     report('Recomputing and verifying the saved sequence graph');
     const result = await replayAlignmentPangenome(content);
-    return { ...result, options: result.graph.options, verified: true };
+    return { ...result, options: result.graph.options, recordContent: request.content, verified: true };
   }
   const input = parsePangenomeInput(content, request.filename);
   return { input, options: resolveAlignmentGraphOptions(input), graph: null, record: null, verified: false };
@@ -263,7 +287,10 @@ export class PangenomeSession {
         if (current()) this.publish({ phase });
       });
       if (current()) this.publish({ accepted: result,
-        notice: result.verified ? `Verified pangenome replay: recomputed graph, paths, variants${result.cds ? ', coding transcripts and consequences' : ''} and complete result identity match.`
+        notice: result.inversions ? result.verified
+          ? 'Verified inversion-signature replay: the complete parent graph and exact block evidence match the saved experiment.'
+          : 'Exact inversion-compatible blocks computed from the verified supplied alignment. These signatures do not establish rearrangement events.'
+          : result.verified ? `Verified pangenome replay: recomputed graph, paths, variants${result.cds ? ', coding transcripts and consequences' : ''} and complete result identity match.`
           : result.cds ? 'Sequence graph and CDS consequences computed from the submitted genomes and exact-matched annotated reference.'
           : result.graph ? 'Sequence graph computed from the submitted inputs and settings.' : 'Input loaded locally. Choose the reference and alignment settings, then build the graph.' });
     } catch (cause) {

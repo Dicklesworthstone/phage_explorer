@@ -8,12 +8,14 @@ import { ALIGNMENT_GRAPH_LIMITS, buildAlignmentPangenome, createAlignmentPangeno
   createAnnotatedAlignmentPangenome, DEFAULT_AFFINE_PENALTIES, resolveAffinePenalties, type PangenomeCdsSelection,
   type AlignmentGraphOptions, type AlignmentPangenome } from '../packages/core/src/analysis/alignment-pangenome';
 import { exportPangenomeVcf, exportPangenomeReferenceFasta } from '../packages/core/src/analysis/pangenome-vcf';
-import { serializeAnalysisRecord, type AnalysisRecord } from '../packages/core/src/analysis-result';
+import { createPangenomeInversionExperiment, replayPangenomeInversionExperiment, exportPangenomeInversionsTsv,
+  resolvePangenomeInversionOptions, type PangenomeInversionOptions, type PangenomeInversionExperiment } from '../packages/core/src/analysis/pangenome-inversions';
+import { parseAnalysisRecord, serializeAnalysisRecord, type AnalysisRecord } from '../packages/core/src/analysis-result';
 import { GENOME_IMPORT_LIMITS, importLocalGenomes, type GenomeInput } from '../packages/core/src/genome-import';
 import { exportCdsConsequenceFasta, exportCdsConsequenceTable, parseCdsGeneIds,
   type CdsConsequenceExperiment } from '../packages/core/src/analysis/cds-consequences';
 
-export const PANGENOME_HELP = `Local pangenome graphs, coding consequences and verified exports
+export const PANGENOME_HELP = `Local pangenome graphs, inversion candidates and coding consequences
 
 bun scripts/pangenome.ts inspect --input genomes.fasta
 bun scripts/pangenome.ts inspect-annotations --annotation reference.gb
@@ -24,9 +26,22 @@ bun scripts/pangenome.ts build --input genomes.fasta --reference SEQUENCE_ID
   [--annotation-record ACCESSION_OR_CONTENT_ID] [--gene-ids 1,2,3]
 bun scripts/pangenome.ts annotate --experiment experiment.json --annotation reference.gb
   --output annotated.json [--annotation-record ACCESSION_OR_CONTENT_ID] [--gene-ids 1,2,3]
+bun scripts/pangenome.ts inversions --experiment aligned-experiment.json --output inversions.json
+  [--minimum-length 20] [--flank-length 10] [--minimum-changed-bases 2]
 bun scripts/pangenome.ts verify --experiment experiment.json [--output verified-copy.json]
 bun scripts/pangenome.ts export --experiment experiment.json --format FORMAT --output PATH
-  FORMAT: gfa|fasta|original-fasta|reference-fasta|vcf|dataset|consequences-tsv|cds-fasta|protein-fasta
+  FORMAT: json|gfa|fasta|original-fasta|reference-fasta|vcf|dataset|consequences-tsv|cds-fasta|protein-fasta|inversions-tsv
+
+Inversion candidates require a saved graph built with --alignment provided.
+They are exact reverse-complement signatures with unchanged flanks, conditional on
+that supplied alignment. Gaps, unresolved bases and insufficient changed bases are
+excluded. The largest supported core at each center is retained; shorter alternatives
+at that center are not enumerated. These signatures do not prove an inversion event
+or exact breakpoints.
+Minimum length: 2-250000 bases; flank length: 1-256; changed bases: 1-250000.
+The child experiment retains the exact original parent JSON and every setting;
+verify and export recompute the parent and candidates. Export the child as json
+or inversions-tsv. Other graph formats require the original parent experiment.
 
 VCF: alignment-derived haploid calls; missing coverage is not a reference call. No QUAL,
 read depth or filter PASS is invented. Export reference-fasta from the same experiment
@@ -62,23 +77,25 @@ are never overwritten. A failed disk write can leave a partial new file; use a n
 Summaries contain metadata and counts, not genome bases or variant alleles. No network or database.
 `;
 interface AnnotationSource { annotationPath: string; selection: PangenomeCdsSelection }
-export type PangenomeExportFormat = 'gfa' | 'fasta' | 'original-fasta' | 'reference-fasta' | 'vcf' | 'dataset' | 'consequences-tsv' | 'cds-fasta' | 'protein-fasta';
+export type PangenomeExportFormat = 'json' | 'gfa' | 'fasta' | 'original-fasta' | 'reference-fasta' | 'vcf' | 'dataset' | 'consequences-tsv' | 'cds-fasta' | 'protein-fasta' | 'inversions-tsv';
 export type PangenomeCommand = { type: 'help' }
   | { type: 'inspect'; inputPath: string }
   | { type: 'inspect-annotations'; annotationPath: string }
   | { type: 'build'; inputPath: string; outputPath: string; options: AlignmentGraphOptions; annotation?: AnnotationSource }
   | { type: 'annotate'; experimentPath: string; outputPath: string; annotation: AnnotationSource }
+  | { type: 'inversions'; experimentPath: string; outputPath: string; options: PangenomeInversionOptions }
   | { type: 'verify'; experimentPath: string; outputPath?: string }
   | { type: 'export'; experimentPath: string; outputPath: string; format: PangenomeExportFormat };
 
 export function parsePangenomeCommand(args: readonly string[]): PangenomeCommand {
   if (args.length === 1 && ['help', '--help', '-h'].includes(args[0])) return { type: 'help' };
   const [type, ...rest] = args;
-  if (!['inspect', 'inspect-annotations', 'build', 'annotate', 'verify', 'export'].includes(type)) throw new Error('Choose inspect, inspect-annotations, build, annotate, verify or export. Use --help for usage.');
+  if (!['inspect', 'inspect-annotations', 'build', 'annotate', 'inversions', 'verify', 'export'].includes(type)) throw new Error('Choose inspect, inspect-annotations, build, annotate, inversions, verify or export. Use --help for usage.');
   const annotationFlags = ['--annotation', '--annotation-record', '--gene-ids'];
   const allowed = type === 'inspect' ? ['--input'] : type === 'inspect-annotations' ? ['--annotation'] : type === 'build'
     ? ['--input', '--reference', '--alignment', '--output', '--terminal-gaps', '--normalization', '--mismatch', '--gap-open', '--gap-extend', ...annotationFlags]
     : type === 'annotate' ? ['--experiment', '--output', ...annotationFlags]
+      : type === 'inversions' ? ['--experiment', '--output', '--minimum-length', '--flank-length', '--minimum-changed-bases']
       : type === 'verify' ? ['--experiment', '--output'] : ['--experiment', '--format', '--output'];
   const values = new Map<string, string>();
   for (let i = 0; i < rest.length; i += 2) {
@@ -97,12 +114,24 @@ export function parsePangenomeCommand(args: readonly string[]): PangenomeCommand
   if (type === 'inspect') return { type, inputPath: required('--input') };
   if (type === 'inspect-annotations') return { type, annotationPath: required('--annotation') };
   if (type === 'annotate') return { type, experimentPath: required('--experiment'), outputPath: required('--output'), annotation: annotation() };
+  if (type === 'inversions') {
+    const options: Partial<PangenomeInversionOptions> = {};
+    for (const [flag, key] of [['--minimum-length', 'minimumLength'], ['--flank-length', 'flankLength'],
+      ['--minimum-changed-bases', 'minimumChangedBases']] as const) {
+      const value = values.get(flag);
+      if (value !== undefined) {
+        if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value))) throw new Error(`${flag} must be a bounded integer.`);
+        options[key] = Number(value);
+      }
+    }
+    return { type, experimentPath: required('--experiment'), outputPath: required('--output'), options: resolvePangenomeInversionOptions(options) };
+  }
   if (type === 'verify') return { type, experimentPath: required('--experiment'),
     ...(values.has('--output') ? { outputPath: values.get('--output')! } : {}) };
   if (type === 'export') {
     const format = required('--format');
-    if (!['gfa', 'fasta', 'original-fasta', 'reference-fasta', 'vcf', 'dataset', 'consequences-tsv', 'cds-fasta', 'protein-fasta'].includes(format)) {
-      throw new Error('--format must be gfa, fasta, original-fasta, reference-fasta, vcf, dataset, consequences-tsv, cds-fasta or protein-fasta.');
+    if (!['json', 'gfa', 'fasta', 'original-fasta', 'reference-fasta', 'vcf', 'dataset', 'consequences-tsv', 'cds-fasta', 'protein-fasta', 'inversions-tsv'].includes(format)) {
+      throw new Error('--format must be json, gfa, fasta, original-fasta, reference-fasta, vcf, dataset, consequences-tsv, cds-fasta, protein-fasta or inversions-tsv.');
     }
     return { type, experimentPath: required('--experiment'), outputPath: required('--output'), format: format as PangenomeExportFormat };
   }
@@ -134,7 +163,7 @@ export function parsePangenomeCommand(args: readonly string[]): PangenomeCommand
 }
 
 /** Bound the read even if the file grows; nonblocking open permits rejecting FIFO/device inputs. */
-async function readInput(path: string, maximum: number): Promise<string> {
+async function readInput(path: string, maximum: number, preserveBom = false): Promise<string> {
   const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK);
   try {
     const stat = await file.stat();
@@ -148,7 +177,7 @@ async function readInput(path: string, maximum: number): Promise<string> {
       offset += bytesRead;
     }
     if (offset > maximum) throw new Error(`Pangenome input exceeds the ${maximum}-byte limit.`);
-    return new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, offset));
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: preserveBom }).decode(bytes.subarray(0, offset));
   } finally { await file.close(); }
 }
 async function writeNew(path: string, content: string): Promise<void> {
@@ -173,6 +202,14 @@ function summarize(graph: AlignmentPangenome, record: AnalysisRecord, verified: 
       cdsResultId: cds.record.resultId, effects: Object.fromEntries(effects), interpretation: 'Whole-CDS sequence consequences; effect labels may overlap. No functional or phenotype inference.' } } : {}),
     interpretation: 'Exact sequence differences conditional on the alignment, not inferred biological rearrangements or donor assignments.' };
 }
+function summarizeInversions(experiment: PangenomeInversionExperiment, verified: boolean): Record<string, unknown> {
+  const { record, parent, result } = experiment;
+  return { method: record.method, resultId: record.resultId, cacheKey: record.cacheKey, verified,
+    parentResultId: parent.record.resultId, options: result.options, sequences: parent.input.sequences.length,
+    referenceId: result.referenceId, referenceLength: result.referenceLength, columns: result.alignmentColumns,
+    inversionCandidates: result.candidates.length, comparisons: result.comparisons, warnings: result.warnings,
+    interpretation: 'Exact reverse-complement signatures conditional on the supplied alignment; not confirmed inversion events, exact breakpoints or evolutionary history.' };
+}
 export async function executePangenomeCommand(command: Exclude<PangenomeCommand, { type: 'help' }>): Promise<Record<string, unknown>> {
   if (command.type === 'inspect-annotations') {
     const parsed = await importLocalGenomes(await readAnnotation(command.annotationPath));
@@ -183,9 +220,30 @@ export async function executePangenomeCommand(command: Exclude<PangenomeCommand,
         id: gene.id, name: gene.locusTag ?? gene.name, product: gene.product, location: gene.qualifiers?._location ?? null,
       })) })), interpretation: 'Mapped reference CDS IDs, not a claim all annotations support translation.' };
   }
+  if (command.type === 'inversions') {
+    const parentContent = await readInput(command.experimentPath, 10 * 1024 * 1024, true);
+    const experiment = await createPangenomeInversionExperiment(parentContent, command.options);
+    await writeNew(command.outputPath, serializeAnalysisRecord(experiment.record));
+    return summarizeInversions(experiment, false);
+  }
   if (command.type === 'verify' || command.type === 'export' || command.type === 'annotate') {
-    const saved = await readInput(command.experimentPath, 10 * 1024 * 1024);
-    const { input, graph, record, cds } = await replayAlignmentPangenome(saved);
+    const saved = await readInput(command.experimentPath, 10 * 1024 * 1024, true);
+    const submitted = await parseAnalysisRecord(saved.replace(/^\uFEFF/, ''));
+    if (submitted.method.id === 'pangenome-aligned-inversions') {
+      if (command.type === 'annotate') throw new Error('Annotate the original parent graph before deriving inversion candidates.');
+      if (command.type === 'export' && command.format !== 'json' && command.format !== 'inversions-tsv') {
+        throw new Error('Inversion experiments export json or inversions-tsv; other graph formats require the original parent experiment.');
+      }
+      const experiment = await replayPangenomeInversionExperiment(saved);
+      if (command.outputPath) await writeNew(command.outputPath,
+        command.type === 'export' && command.format === 'inversions-tsv'
+          ? exportPangenomeInversionsTsv(experiment) : serializeAnalysisRecord(experiment.record));
+      return { ...summarizeInversions(experiment, true), ...(command.type === 'export' ? { exportedFormat: command.format } : {}) };
+    }
+    if (command.type === 'export' && command.format === 'inversions-tsv') {
+      throw new Error('Run inversions on the saved supplied-alignment graph before exporting inversions-tsv.');
+    }
+    const { input, graph, record, cds } = await replayAlignmentPangenome(saved.replace(/^\uFEFF/, ''));
     if (command.type === 'annotate') {
       const fresh = await createAnnotatedAlignmentPangenome(input, graph.options,
         await readAnnotation(command.annotation.annotationPath), command.annotation.selection);
@@ -198,7 +256,8 @@ export async function executePangenomeCommand(command: Exclude<PangenomeCommand,
         if (!cds) throw new Error('This experiment has no coding consequences. Run annotate with a matching GenBank reference first.');
         content = command.format === 'consequences-tsv' ? exportCdsConsequenceTable(cds)
           : exportCdsConsequenceFasta(cds, command.format === 'cds-fasta' ? 'cds' : 'protein');
-      } else content = command.format === 'vcf' ? exportPangenomeVcf(graph, record.resultId)
+      } else content = command.format === 'json' ? serializeAnalysisRecord(record)
+        : command.format === 'vcf' ? exportPangenomeVcf(graph, record.resultId)
         : command.format === 'reference-fasta' ? exportPangenomeReferenceFasta(graph)
           : command.format === 'gfa' ? exportAlignmentGfa(graph)
         : command.format === 'fasta' ? exportPangenomeAlignment(graph)

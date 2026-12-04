@@ -2,7 +2,7 @@ import { describe, it } from 'bun:test';
 import assert from 'node:assert/strict';
 import { createAnalysisRecord, serializeAnalysisRecord } from '../../../core/src/analysis-result';
 import { importLocalGenomes } from '../../../core/src/genome-import';
-import { PangenomeSession, executePangenomeRequest, pangenomeLocalLocus, pangenomeVariantNode, pangenomeRequestFromLocalGenomes,
+import { PangenomeSession, executePangenomeRequest, pangenomeLocalLocus, pangenomeVariantNode, pangenomeRequestFromLocalGenomes, pangenomeRequestFromFile,
   type PangenomeWorker, type PangenomeRequest, type PangenomeMessage } from './PangenomeSession';
 
 const content = '>ref\nACGT--ACGT\n>q1\nACGTGGAC-T\n>q2\nATGT--ACGT';
@@ -43,6 +43,16 @@ async function analyzed() {
 }
 
 describe('private sequence graph workspace', () => {
+  it('preserves uploaded UTF-8 source formatting and rejects invalid encoding or oversized files before acceptance', async () => {
+    const content = '\uFEFF>ref\r\nACGT\r\n>query\r\nACGT\r\n';
+    const imported = await pangenomeRequestFromFile(new File([content], 'original.fa'));
+    assert.equal(imported.content, content); assert.equal(imported.filename, 'original.fa');
+    await assert.rejects(pangenomeRequestFromFile(new File([new Uint8Array([0xc3, 0x28])], 'invalid.fa')));
+    let reads = 0;
+    await assert.rejects(pangenomeRequestFromFile({ name: 'large.fa', size: 10 * 1024 * 1024 + 1,
+      arrayBuffer: async () => { reads++; return new ArrayBuffer(0); } }), /10 MiB/);
+    assert.equal(reads, 0);
+  });
   it('selects the actual alternate allele or deleted reference at half-open block boundaries', async () => {
     const f = await analyzed(), graph = f.session.getSnapshot().accepted!.graph!;
     for (const [id, sequence, source] of [['v1', 'T', 'q2'], ['v2', 'GG', 'q1'], ['v3', 'G', 'ref']]) {
@@ -236,6 +246,76 @@ describe('private sequence graph workspace', () => {
     assert.equal(restored.verified, true); assert.deepEqual(restored.graph, original.graph);
     assert.equal(restored.record!.resultId, original.record!.resultId); assert.match(target.session.getSnapshot().notice!, /Verified/);
     source.session.deactivate(); target.session.deactivate();
+  });
+  it('scans a supplied inversion, retains its exact parent and restores both results through the worker', async () => {
+    const f = fixture();
+    await f.session.run({ kind: 'import', filename: 'inversion.fa', content: '>ref\nGGTAAACGTCAGCGAC\n>query\nGGTACTGACGTTCGAC' });
+    const imported = f.session.getSnapshot().accepted!;
+    await f.session.run({ kind: 'analyze', input: imported.input, options: { ...imported.options, alignment: 'provided', referenceId: 'ref' } });
+    const parent = f.session.getSnapshot().accepted!;
+    const parentContent = '\uFEFF' + JSON.stringify(parent.record, null, 2).replaceAll('\n', '\r\n') + '\r\n';
+    await f.session.run({ kind: 'inversions', parentContent, options: { minimumLength: 8, flankLength: 4, minimumChangedBases: 2 } });
+    const accepted = f.session.getSnapshot().accepted!, experiment = accepted.inversions!;
+    assert.equal(f.session.getSnapshot().error, null);
+    assert.equal(experiment.parentContent, parentContent);
+    assert.equal(accepted.recordContent, parentContent);
+    assert.equal(experiment.record.inputs[0].data, parentContent);
+    assert.equal(experiment.record.method.id, 'pangenome-aligned-inversions');
+    assert.equal(accepted.record!.resultId, parent.record!.resultId);
+    assert.deepEqual(accepted.graph, parent.graph);
+    assert.deepEqual(experiment.result.candidates.map(candidate => [candidate.sequenceId, candidate.alignmentStart,
+      candidate.alignmentEnd, candidate.referenceStart, candidate.referenceEnd, candidate.queryStart, candidate.queryEnd, candidate.changedBases]),
+    [['query', 4, 12, 4, 12, 4, 12, 8]]);
+    assert.match(f.session.getSnapshot().notice!, /inversion-compatible/);
+    const saved = '\uFEFF' + serializeAnalysisRecord(experiment.record);
+    f.session.deactivate(); f.session.activate();
+    await f.session.run({ kind: 'import', filename: 'inversions.json', content: saved });
+    const restored = f.session.getSnapshot().accepted!;
+    assert.equal(restored.verified, true);
+    assert.equal(restored.inversions!.record.resultId, experiment.record.resultId);
+    assert.equal(restored.inversions!.parentContent, parentContent);
+    assert.equal(restored.recordContent, parentContent);
+    assert.deepEqual(restored.graph, parent.graph);
+    assert.match(f.session.getSnapshot().notice!, /Verified/);
+    await f.session.run({ kind: 'analyze', input: restored.input, options: restored.options });
+    assert.equal(f.session.getSnapshot().accepted!.inversions, undefined);
+    assert.equal(f.session.getSnapshot().accepted!.recordContent, undefined);
+    f.session.deactivate();
+  });
+  it('preserves the accepted graph when an inversion scan or a checksum-valid child fails verification', async () => {
+    const f = await analyzed(), parent = f.session.getSnapshot().accepted!;
+    await f.session.run({ kind: 'inversions', parentContent: serializeAnalysisRecord(parent.record!), options: { flankLength: 0 } });
+    assert.strictEqual(f.session.getSnapshot().accepted, parent);
+    assert.match(f.session.getSnapshot().error!, /flankLength/);
+    await f.session.run({ kind: 'inversions', parentContent: serializeAnalysisRecord(parent.record!), options: { minimumLength: 2, flankLength: 1 } });
+    const accepted = f.session.getSnapshot().accepted!, record = structuredClone(accepted.inversions!.record);
+    (record.fields.inversions.value as Record<string, unknown>).referenceLength = 999;
+    const forged = await createAnalysisRecord({ ...record, inputs: record.inputs.map(({ sha256: _sha, ...value }) => value) });
+    await f.session.run({ kind: 'import', filename: 'forged-inversions.json', content: serializeAnalysisRecord(forged) });
+    assert.strictEqual(f.session.getSnapshot().accepted, accepted);
+    assert.match(f.session.getSnapshot().error!, /Recomputed/);
+    const imported = await executePangenomeRequest({ kind: 'import', filename: 'unaligned.fa', content: '>ref\nACGTACGT\n>query\nACGTTCGT' });
+    const computed = await executePangenomeRequest({ kind: 'analyze', input: imported.input, options: { ...imported.options, alignment: 'global' } });
+    await f.session.run({ kind: 'inversions', parentContent: serializeAnalysisRecord(computed.record!) });
+    assert.strictEqual(f.session.getSnapshot().accepted, accepted);
+    assert.match(f.session.getSnapshot().error!, /provided coordinate alignment/);
+    f.session.deactivate();
+  });
+  it('cancels an inversion worker without allowing its late child result to replace a newer graph', async () => {
+    const source = await analyzed(), parent = source.session.getSnapshot().accepted!;
+    const inversion: PangenomeRequest = { kind: 'inversions', parentContent: serializeAnalysisRecord(parent.record!),
+      options: { minimumLength: 2, flankLength: 1 } };
+    const f = fixture(false), pending = f.session.run(inversion); await flush();
+    const oldWorker = f.workers[0], stale = oldWorker.onmessage!;
+    f.session.cancel(); await pending;
+    assert.equal(oldWorker.terminated, 1);
+    const replacement = f.session.run({ ...request, filename: 'replacement.fa' }); await flush();
+    await f.workers[1].complete(); await replacement;
+    const accepted = f.session.getSnapshot().accepted;
+    stale.call(oldWorker as unknown as Worker, { data: { kind: 'result', result: await executePangenomeRequest(inversion) } } as MessageEvent);
+    assert.strictEqual(f.session.getSnapshot().accepted, accepted);
+    assert.equal(accepted!.inversions, undefined);
+    source.session.deactivate(); f.session.deactivate();
   });
   it('does not install a valid-checksum forged graph even when it has compatible inputs and method', async () => {
     const f = await analyzed(), accepted = f.session.getSnapshot().accepted!;

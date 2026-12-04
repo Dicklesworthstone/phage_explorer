@@ -8,10 +8,12 @@ import { ComparisonDiffView } from './overlays/ComparisonOverlay';
 import { SequenceView } from './SequenceView';
 import { resetKeyboardManager } from '../keyboard/KeyboardManager';
 import { useWebPreferences } from '../store/createWebStore';
-import type { PhageFull } from '@phage-explorer/core';
+import { serializeAnalysisRecord, type PhageFull } from '@phage-explorer/core';
 import type { PhageRepository, ProteinDomain } from '../db';
 import { ProteinDomainOverlay } from './overlays/ProteinDomainOverlay';
 import { OverlayProvider, useOverlay } from './overlays/OverlayProvider';
+import { PangenomeInversionPanel } from './overlays/PangenomeGraphOverlay';
+import { executePangenomeRequest, type PangenomeRequest } from '../workers/PangenomeSession';
 
 type Props = Record<string, unknown>;
 const noop = () => {};
@@ -433,5 +435,141 @@ describe('mounted protein annotation source ownership (native host; no browser l
     expect(container.all().some(node => node.props['aria-label'] === 'Protein domain chord plot')).toBe(false);
     await showDomains(a);
     expect(domainPlot().textContent).toContain('Alpha C');
+  });
+});
+
+describe('mounted inversion controls (native host; no browser download or layout claim)', () => {
+  it('reports a real serialization failure without submitting or changing the accepted graph, and allows retry', async () => {
+    const loaded = await executePangenomeRequest({ kind: 'import', filename: 'source.fa', content: '>ref\nACGTACGT\n>query\nACGTTCGT' });
+    const parent = await executePangenomeRequest({ kind: 'analyze', input: loaded.input,
+      options: { ...loaded.options, alignment: 'provided' } });
+    // Exercise the real plain-JSON serializer guard on corrupted in-memory state,
+    // without replacing the serializer or allocating an oversized genome fixture.
+    const corrupt = { ...parent, record: { ...parent.record!, parameters: { ...parent.record!.parameters, nonFinite: NaN } } };
+    const submissions: PangenomeRequest[] = [];
+    const run = async (request: PangenomeRequest) => { submissions.push(request); };
+    await mount(<PangenomeInversionPanel accepted={corrupt} busy={false} run={run} />);
+    await settle(() => invoke(find(node => node.type === 'form'), 'onSubmit', { preventDefault: noop }));
+    expect(find(node => node.props.role === 'alert').textContent).toContain('finite numbers and plain JSON values');
+    expect(submissions).toHaveLength(0);
+    expect(corrupt.graph).toBe(parent.graph); expect(corrupt.record.resultId).toBe(parent.record!.resultId);
+    expect(Number.isNaN(corrupt.record.parameters.nonFinite)).toBe(true);
+    expect(find(node => node.type === 'button' && node.props.type === 'submit').props.disabled).toBe(false);
+    await settle(() => { renderer.updateContainerSync(<PangenomeInversionPanel accepted={parent} busy={false} run={run} />, root!, null); renderer.flushSyncWork(); });
+    expect(container.all().some(node => node.props.role === 'alert')).toBe(false);
+    await settle(() => invoke(find(node => node.type === 'form'), 'onSubmit', { preventDefault: noop }));
+    expect(submissions).toHaveLength(1);
+    if (submissions[0].kind !== 'inversions') throw new Error('Expected a retried inversion request.');
+    expect(submissions[0].parentContent).toBe(serializeAnalysisRecord(parent.record!));
+  });
+
+  it('handles a deferred scan rejection while retaining the accepted inversion table and permits a successful retry', async () => {
+    const loaded = await executePangenomeRequest({ kind: 'import', filename: 'source.fa',
+      content: '>ref\nGGTAAACGTCAGCGAC\n>query\nGGTACTGACGTTCGAC' });
+    const parent = await executePangenomeRequest({ kind: 'analyze', input: loaded.input,
+      options: { ...loaded.options, alignment: 'provided', referenceId: 'ref' } });
+    const accepted = await executePangenomeRequest({ kind: 'inversions', parentContent: serializeAnalysisRecord(parent.record!),
+      options: { minimumLength: 8, flankLength: 4, minimumChangedBases: 2 } });
+    const submissions: PangenomeRequest[] = [];
+    let rejectRun: (cause: unknown) => void = () => { throw new Error('No scan is pending.'); };
+    const run = async (request: PangenomeRequest) => {
+      submissions.push(request);
+      if (submissions.length === 1) await new Promise<void>((_resolve, reject) => { rejectRun = reject; });
+    };
+    await mount(<PangenomeInversionPanel accepted={accepted} busy={false} run={run} />);
+    const resultId = accepted.inversions!.record.resultId;
+    const table = labelled('Exact inversion-compatible block coordinates').textContent;
+    await settle(() => invoke(find(node => node.type === 'form'), 'onSubmit', { preventDefault: noop }));
+    await settle(() => rejectRun(new Error('Inversion worker transport disconnected.')));
+    expect(find(node => node.props.role === 'alert').textContent).toBe('Inversion worker transport disconnected.');
+    expect(find(node => node.props['data-testid'] === 'pangenome-inversions').props['data-result-id']).toBe(resultId);
+    expect(labelled('Exact inversion-compatible block coordinates').textContent).toBe(table);
+    expect(container.textContent).toContain('Submitted minimum length / flank / changed bases: 8 / 4 / 2');
+    await settle(() => invoke(find(node => node.type === 'form'), 'onSubmit', { preventDefault: noop }));
+    expect(submissions).toHaveLength(2);
+    expect(container.all().some(node => node.props.role === 'alert')).toBe(false);
+    expect(labelled('Exact inversion-compatible block coordinates').textContent).toBe(table);
+    expect(accepted.inversions!.record.resultId).toBe(resultId);
+    for (const request of submissions) {
+      if (request.kind !== 'inversions') throw new Error('Expected a submitted inversion request.');
+      expect(request.parentContent).toBe(accepted.inversions!.parentContent);
+    }
+  });
+
+  it('submits actual search settings and exports the accepted result despite subsequent draft edits', async () => {
+    const loaded = await executePangenomeRequest({ kind: 'import', filename: 'inversion.fa',
+      content: '>ref\nGGTAAACGTCAGCGAC\n>query\nGGTACTGACGTTCGAC' });
+    const computedParent = await executePangenomeRequest({ kind: 'analyze', input: loaded.input,
+      options: { ...loaded.options, alignment: 'provided', referenceId: 'ref' } });
+    const originalParent = '\uFEFF' + JSON.stringify(computedParent.record, null, 2).replaceAll('\n', '\r\n') + '\r\n';
+    const parent = await executePangenomeRequest({ kind: 'import', filename: 'parent.json', content: originalParent });
+    const submissions: PangenomeRequest[] = [];
+    const run = async (request: PangenomeRequest) => { submissions.push(structuredClone(request)); };
+    await mount(<PangenomeInversionPanel accepted={parent} busy={false} run={run} />);
+    const input = (label: string) => find(node => node.type === 'label' && node.textContent.startsWith(label))
+      .all().find(node => node.type === 'input')!;
+    const edit = (label: string, value: string) => settle(() => invoke(input(label), 'onChange', { target: { value } }));
+    await edit('Minimum block length', '8'); await edit('Exact flank length', '4');
+    await settle(() => invoke(find(node => node.type === 'form'), 'onSubmit', { preventDefault: noop }));
+    expect(submissions).toHaveLength(1);
+    expect(submissions[0].kind).toBe('inversions');
+    if (submissions[0].kind !== 'inversions') throw new Error('Expected the actual inversion request.');
+    expect(submissions[0].options).toEqual({ minimumLength: 8, flankLength: 4, minimumChangedBases: 2 });
+    expect(submissions[0].parentContent).toBe(originalParent);
+    const accepted = await executePangenomeRequest(submissions[0]);
+    await settle(() => { renderer.updateContainerSync(<PangenomeInversionPanel accepted={accepted} busy={false} run={run} />, root!, null); renderer.flushSyncWork(); });
+    expect(container.textContent).toContain('1 inversion-compatible block');
+    const table = labelled('Exact inversion-compatible block coordinates');
+    expect(table.textContent).toContain('query'); expect(table.textContent).toContain('[4, 12)');
+    expect(container.textContent).toContain('shorter alternatives at that center are not listed');
+    await settle(() => invoke(find(node => node.type === 'form'), 'onSubmit', { preventDefault: noop }));
+    expect(submissions).toHaveLength(2);
+    const rescanned = await executePangenomeRequest(submissions[1]);
+    expect(rescanned.inversions!.parentContent).toBe(originalParent);
+    expect(rescanned.inversions!.record.resultId).toBe(accepted.inversions!.record.resultId);
+    await edit('Minimum block length', '999');
+    expect(container.textContent).toContain('Edited settings are not applied');
+    const blobs: Blob[] = [], filenames: string[] = [];
+    const createUrl = URL.createObjectURL, revokeUrl = URL.revokeObjectURL, createElement = document.createElement;
+    URL.createObjectURL = blob => {
+      if (!(blob instanceof Blob)) throw new Error('Expected an exported experiment Blob.');
+      blobs.push(blob); return 'blob:native-fixture';
+    };
+    URL.revokeObjectURL = noop;
+    Object.assign(document, { body: { appendChild: noop }, createElement: (tag: string) => {
+      if (tag !== 'a') return createElement(tag);
+      return { href: '', download: '', click() { filenames.push(this.download); }, remove: noop };
+    } });
+    try {
+      await settle(() => invoke(find(node => node.type === 'button' && node.textContent === 'Export inversion experiment JSON'), 'onClick'));
+      await settle(() => invoke(find(node => node.type === 'button' && node.textContent === 'Export inversion blocks TSV'), 'onClick'));
+      expect(filenames).toEqual(['pangenome-inversion-signatures.json', 'pangenome-inversion-signatures.tsv']);
+      const exported = JSON.parse(await blobs[0].text());
+      expect(exported.resultId).toBe(accepted.inversions!.record.resultId);
+      expect(exported.parameters.minimumLength).toBe(8);
+      expect(await blobs[1].text()).toContain('inv1\tquery\t4\t12\t4\t12\t4\t12\t8\t8');
+    } finally {
+      URL.createObjectURL = createUrl; URL.revokeObjectURL = revokeUrl; document.createElement = createElement;
+    }
+    await edit('Minimum block length', '2.5');
+    expect(container.textContent).toContain('require whole numbers');
+    expect(find(node => node.type === 'button' && node.props.type === 'submit').props.disabled).toBe(true);
+    await settle(() => invoke(find(node => node.type === 'form'), 'onSubmit', { preventDefault: noop }));
+    expect(submissions).toHaveLength(2);
+  });
+
+  it('requires a supplied coordinate alignment and prevents submission while a worker is busy', async () => {
+    const loaded = await executePangenomeRequest({ kind: 'import', filename: 'unaligned.fa', content: '>ref\nACGTACGT\n>query\nACGTTCGT' });
+    const computed = await executePangenomeRequest({ kind: 'analyze', input: loaded.input, options: { ...loaded.options, alignment: 'global' } });
+    let calls = 0;
+    const run = async (_request: PangenomeRequest) => { calls++; };
+    await mount(<PangenomeInversionPanel accepted={computed} busy={false} run={run} />);
+    expect(container.textContent).toContain('Supply an external coordinate alignment');
+    expect(container.all().some(node => node.type === 'form')).toBe(false);
+    const supplied = await executePangenomeRequest({ kind: 'analyze', input: loaded.input, options: { ...loaded.options, alignment: 'provided' } });
+    await settle(() => { renderer.updateContainerSync(<PangenomeInversionPanel accepted={supplied} busy run={run} />, root!, null); renderer.flushSyncWork(); });
+    expect(find(node => node.type === 'fieldset').props.disabled).toBe(true);
+    await settle(() => invoke(find(node => node.type === 'form'), 'onSubmit', { preventDefault: noop }));
+    expect(calls).toBe(0);
   });
 });

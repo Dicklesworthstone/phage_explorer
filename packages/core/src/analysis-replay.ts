@@ -195,6 +195,11 @@ export async function replayAnalysisRecord(
   } else if (saved.method.id === 'alignment-pangenome') {
     const { replayAlignmentPangenome } = await import('./analysis/alignment-pangenome');
     fresh = (await replayAlignmentPangenome(content)).record;
+  } else if (saved.method.id === 'pangenome-aligned-inversions') {
+    const { replayPangenomeInversionExperiment, exportPangenomeInversionsTsv } = await import('./analysis/pangenome-inversions');
+    const experiment = await replayPangenomeInversionExperiment(content);
+    fresh = experiment.record;
+    table = () => exportPangenomeInversionsTsv(experiment);
   } else if (saved.method.id === 'aligned-dna-neighbor-joining') {
     const { replayAlignedPhylogenyExperiment } = await import('./analysis/aligned-phylogeny');
     fresh = (await replayAlignedPhylogenyExperiment(content)).record;

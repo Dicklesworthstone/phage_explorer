@@ -2,6 +2,7 @@
 import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { exportPangenomeVcf, exportPangenomeReferenceFasta, constructPangenomeGraph, exportPangenomeOriginalFasta, mapPangenomeNodeToOriginal, exportAlignmentGfa, exportPangenomeAlignment, serializePangenomeInput, serializeAnalysisRecord,
   DEFAULT_AFFINE_PENALTIES, resolveAffinePenalties, type AffinePenalties,
+  exportPangenomeInversionsTsv, resolvePangenomeInversionOptions,
   type AlignmentGraphOptions, type AlignmentPangenome, type AlignmentVariant } from '@phage-explorer/core';
 import { useHotkey } from '../../hooks';
 import { usePhageStore } from '@phage-explorer/state';
@@ -11,8 +12,8 @@ import { Overlay } from './Overlay';
 import { useOverlay } from './OverlayProvider';
 import { AnalysisRecordDetails } from './primitives/OverlayProvenance';
 import { downloadString } from '../../utils/export';
-import { PangenomeSession, pangenomeLocalLocus, pangenomeVariantNode, pangenomeRequestFromLocalGenomes,
-  type PangenomeLocus, type PangenomeRequest } from '../../workers/PangenomeSession';
+import { PangenomeSession, pangenomeLocalLocus, pangenomeVariantNode, pangenomeRequestFromLocalGenomes, pangenomeRequestFromFile,
+  type PangenomeLocus, type PangenomeRequest, type PangenomeAccepted } from '../../workers/PangenomeSession';
 import { useLocalGenomes } from '../../db/local-genomes';
 import { browserViewSource, type BrowserNavigationSession } from '../../hooks/BrowserNavigationSession';
 import { PangenomeCdsPanel } from './PangenomeCdsPanel';
@@ -63,6 +64,113 @@ function SequenceGraph({ graph, pathId, page, inspect }: {
     <figcaption>Highlighted links follow the selected input sequence. Dashed nodes contain ambiguity. Only links with both ends on this page are drawn;
       exports contain the complete graph. A path skipping a node is not automatically a biological deletion.</figcaption>
   </figure>;
+}
+
+export function PangenomeInversionPanel({ accepted, busy, run }: {
+  accepted: PangenomeAccepted; busy: boolean; run: (request: PangenomeRequest) => Promise<void>;
+}): React.ReactElement | null {
+  const experiment = accepted.inversions;
+  const [minimumLength, setMinimumLength] = useState('20');
+  const [flankLength, setFlankLength] = useState('10');
+  const [minimumChangedBases, setMinimumChangedBases] = useState('2');
+  const [page, setPage] = useState(0);
+  const [exportError, setExportError] = useState<string | null>(null);
+  const [scanError, setScanError] = useState<string | null>(null);
+  const scanOwner = useRef<symbol | null>(null);
+  useEffect(() => {
+    setScanError(null);
+    return () => { scanOwner.current = null; };
+  }, [accepted]);
+  useEffect(() => {
+    const options = experiment?.result.options ?? resolvePangenomeInversionOptions();
+    setMinimumLength(String(options.minimumLength)); setFlankLength(String(options.flankLength));
+    setMinimumChangedBases(String(options.minimumChangedBases)); setPage(0); setExportError(null);
+  }, [accepted.record?.resultId, experiment?.record.resultId]);
+  if (!accepted.graph || !accepted.record) return null;
+  let options: ReturnType<typeof resolvePangenomeInversionOptions> | null = null;
+  let optionError: string | null = null;
+  try {
+    if (![minimumLength, flankLength, minimumChangedBases].every(value => /^\d+$/.test(value))) {
+      throw new Error('Inversion scan settings require whole numbers.');
+    }
+    options = resolvePangenomeInversionOptions({ minimumLength: Number(minimumLength),
+      flankLength: Number(flankLength), minimumChangedBases: Number(minimumChangedBases) });
+  } catch (cause) { optionError = cause instanceof Error ? cause.message : String(cause); }
+  const supplied = accepted.graph.options.alignment === 'provided';
+  const candidates = experiment?.result.candidates ?? [];
+  const pages = Math.max(1, Math.ceil(candidates.length / 100)), currentPage = Math.min(page, pages - 1);
+  const changed = !!experiment && !!options && (['minimumLength', 'flankLength', 'minimumChangedBases'] as const)
+    .some(key => options![key] !== experiment.result.options[key]);
+  const scan = async () => {
+    if (busy || !options || !accepted.record) return;
+    const owner = Symbol(); scanOwner.current = owner; setScanError(null);
+    try {
+      await run({ kind: 'inversions',
+        parentContent: experiment?.parentContent ?? accepted.recordContent ?? serializeAnalysisRecord(accepted.record), options });
+    } catch (cause) {
+      if (scanOwner.current === owner) setScanError(cause instanceof Error ? cause.message : String(cause));
+    }
+  };
+  const save = (format: 'json' | 'tsv') => {
+    if (!experiment) return;
+    try {
+      const content = format === 'json' ? serializeAnalysisRecord(experiment.record) : exportPangenomeInversionsTsv(experiment);
+      downloadString(content, 'pangenome-inversion-signatures.' + format,
+        format === 'json' ? 'application/json' : 'text/tab-separated-values');
+      setExportError(null);
+    } catch (cause) { setExportError(cause instanceof Error ? cause.message : String(cause)); }
+  };
+  return <section aria-label="Exact inversion-compatible blocks" style={{ border: '1px solid var(--color-border)', padding: '.75rem' }}>
+    <h3>Exact inversion-compatible blocks</h3>
+    <p>Scan a supplied coordinate alignment for query blocks equal to the reverse complement of the reference block,
+      with changed bases and exact unchanged flanks. Gaps and ambiguous bases break the evidence.
+      The scan reports the largest supported core at each center; shorter alternatives at that center are not listed.
+      Sequence signatures alone do not establish a rearrangement event, its direction, or its time.</p>
+    {!supplied ? <p>Supply an external coordinate alignment and build with “Use provided alignment” to enable this scan.
+      The automatic collinear aligners do not establish correspondence through an internal inversion.</p> :
+      <form onSubmit={event => { event.preventDefault(); void scan(); }}>
+        <fieldset disabled={busy} style={{ display: 'flex', flexWrap: 'wrap', gap: '.75rem' }}>
+          <legend>Scan the accepted supplied alignment</legend>
+          <label>Minimum block length <input type="number" min={2} step={1} value={minimumLength}
+            onChange={event => setMinimumLength(event.target.value)} /></label>
+          <label>Exact flank length <input type="number" min={1} max={256} step={1} value={flankLength}
+            onChange={event => setFlankLength(event.target.value)} /></label>
+          <label>Minimum changed bases <input type="number" min={1} step={1} value={minimumChangedBases}
+            onChange={event => setMinimumChangedBases(event.target.value)} /></label>
+          <button type="submit" disabled={!!optionError}>Scan inversion-compatible blocks</button>
+        </fieldset>
+        {optionError && <p role="alert">{optionError}</p>}
+      </form>}
+    {scanError && <p role="alert">{scanError}</p>}
+    {experiment && <div data-testid="pangenome-inversions" data-result-id={experiment.record.resultId}>
+      <p>{candidates.length} inversion-compatible {candidates.length === 1 ? 'block' : 'blocks'} in the accepted alignment.
+        Submitted minimum length / flank / changed bases: {experiment.result.options.minimumLength} / {experiment.result.options.flankLength} / {experiment.result.options.minimumChangedBases}.
+        {changed && ' Edited settings are not applied; the displayed result and exports retain the submitted settings.'}</p>
+      <p>Reference: {experiment.result.referenceId}. All intervals below are 0-based, half-open. Equivalent unchanged-end
+        extensions are retained as maximal tract intervals; they do not identify unique biological breakpoints.</p>
+      {experiment.result.warnings.map((warning, index) => <p key={index}>{warning}</p>)}
+      {candidates.length === 0 ? <p>No exact supported block met these settings. This does not exclude inversions outside
+        the supplied correspondence, through ambiguous sequence or gaps, or with additional changes.</p> : <>
+        <div style={{ overflowX: 'auto' }}><table aria-label="Exact inversion-compatible block coordinates">
+          <thead><tr><th>Query</th><th>Alignment columns</th><th>Reference interval</th><th>Query interval</th><th>Bases</th><th>Changed bases</th><th>Maximal alignment tract</th></tr></thead>
+          <tbody>{candidates.slice(currentPage * 100, (currentPage + 1) * 100).map(candidate => <tr key={candidate.id}>
+            <td>{candidate.sequenceId}</td><td>[{candidate.alignmentStart}, {candidate.alignmentEnd})</td>
+            <td>[{candidate.referenceStart}, {candidate.referenceEnd})</td><td>[{candidate.queryStart}, {candidate.queryEnd})</td>
+            <td>{candidate.length}</td><td>{candidate.changedBases}</td><td>[{candidate.maximalTractStart}, {candidate.maximalTractEnd})</td>
+          </tr>)}</tbody>
+        </table></div>
+        {pages > 1 && <div><button type="button" disabled={busy || currentPage === 0} onClick={() => setPage(currentPage - 1)}>Previous inversion blocks</button>
+          <span> Page {currentPage + 1} of {pages} </span>
+          <button type="button" disabled={busy || currentPage + 1 === pages} onClick={() => setPage(currentPage + 1)}>Next inversion blocks</button></div>}
+      </>}
+      <button type="button" disabled={busy} onClick={() => save('json')}>Export inversion experiment JSON</button>
+      <button type="button" disabled={busy} onClick={() => save('tsv')}>Export inversion blocks TSV</button>
+      <p>The JSON retains the complete parent experiment for numerical replay. The TSV includes every accepted block,
+        independent of this table's page. Import an inversion experiment JSON above to verify and restore it.</p>
+      <AnalysisRecordDetails record={experiment.record} />
+    </div>}
+    {exportError && <p role="alert">{exportError}</p>}
+  </section>;
 }
 
 export function PangenomeGraphOverlay({ navigationSession }: { navigationSession: BrowserNavigationSession }): React.ReactElement | null {
@@ -125,9 +233,7 @@ export function PangenomeGraphOverlay({ navigationSession }: { navigationSession
   const variantPages = Math.max(1, Math.ceil(variants.length / 100)), currentVariantPage = Math.min(variantPage, variantPages - 1);
   const loadFile = (file: File | undefined) => {
     if (!file) return;
-    const request: Promise<PangenomeRequest> = file.size > 10 * 1024 * 1024 ? Promise.reject(new Error('Pangenome file exceeds 10 MiB.'))
-      : file.text().then(content => ({ kind: 'import', content, filename: file.name }));
-    void session.run(request);
+    void session.run(pangenomeRequestFromFile(file));
   };
   const save = (kind: 'input' | 'record' | 'gfa' | 'alignment' | 'original' | 'vcf' | 'reference') => {
     if (!accepted) return;
@@ -187,7 +293,7 @@ export function PangenomeGraphOverlay({ navigationSession }: { navigationSession
       <p>Build graphs from your own sequences, not annotation templates. Inputs remain in browser memory and are not uploaded by this tool.
         This workspace is independent of the catalog selection. Save a completed experiment locally or export JSON before reloading.</p>
       <SavedResearchPanel kind="pangenome" suggestedName={accepted?.input.name ?? 'Pangenome experiment'} disabled={computeBusy || navigationBusy}
-        capture={record ? () => serializeAnalysisRecord(record) : null} restore={restoreLocal} onActivityChange={setLibraryBusy} />
+        capture={record ? () => serializeAnalysisRecord(accepted?.inversions?.record ?? record) : null} restore={restoreLocal} onActivityChange={setLibraryBusy} />
       {!accepted && <p>Comparative sequence evidence has not been supplied. Import sequences below to construct a real graph.</p>}
       {localGenomes.length > 0 && <fieldset disabled={busy} style={{ display: 'grid', gap: '.5rem' }}>
         <legend>Compare genomes already imported into the explorer</legend>
@@ -307,6 +413,7 @@ export function PangenomeGraphOverlay({ navigationSession }: { navigationSession
           Sample headers map safe query identifiers back to the original names. Overlapping padded indels form combined loci;
           if a resolved reference anchor or fully observed alternate cannot be represented, export fails without a partial file.</p>
         <PangenomeCdsPanel accepted={accepted} options={draft} localGenomes={localGenomes} busy={busy || !!penaltyError} run={session.run} />
+        <PangenomeInversionPanel accepted={accepted} busy={busy} run={session.run} />
       </>}
       {phage && <section aria-label="Annotation illustration" style={{ border: `1px solid ${colors.borderLight}`, padding: '.75rem' }}>
         <h3>Separate educational illustration</h3>
