@@ -1,9 +1,20 @@
-import { test, expect, type Locator } from '@playwright/test';
+import { test, expect, type Locator, type Page, type TestInfo } from '@playwright/test';
 import { resolve } from 'node:path';
 import { createServer, loadConfigFromFile, mergeConfig, type InlineConfig, type UserConfig } from 'vite';
 
 declare global {
   interface Window {
+    domainIdentityFixture: {
+      select: (source: string, phageId?: number) => void;
+      hold: (source: string, operation: string) => void;
+      release: (source: string, operation: string) => void;
+      fail: (source: string, operation: string, enabled: boolean) => void;
+      pending: Record<string, number>;
+      released: Record<string, number>;
+      reads: Record<string, number>;
+      close: () => void;
+      reopen: () => void;
+    };
     logoIdentityFixture: {
       select: (name: string) => void;
       holdRead: (name: string) => void;
@@ -431,4 +442,238 @@ test('gene-start logo preserves exact annotated motifs and rejects obsolete sour
     await page.close();
     await server.close();
   }
+});
+
+/** Actual annotation UI over controlled asynchronous repositories. These rows
+ * establish source ownership and exact similarity arithmetic, not HMM accuracy.
+ */
+async function withDomainFixture(page: Page, info: TestInfo, run: (overlay: Locator) => Promise<void>) {
+  const root = process.cwd();
+  const fixtureId = resolve(root, 'src/domain-identity-fixture.tsx');
+  if (!fixtureConfig) {
+    const loaded = await loadConfigFromFile({ command: 'serve', mode: 'development' }, resolve(root, 'vite.config.ts'));
+    if (!loaded) throw new Error('Could not load annotation fixture configuration');
+    fixtureConfig = loaded.config;
+  }
+  const server = await createServer(mergeConfig(fixtureConfig, {
+    root, configFile: false, cacheDir: info.outputPath('vite-cache'),
+    server: { host: '127.0.0.1', port: 0, open: false },
+    plugins: [{
+      name: 'domain-identity-fixture',
+      resolveId(source) { if (source === '/src/domain-identity-fixture.tsx' || source === fixtureId) return fixtureId; },
+      load(source) {
+        if (source !== fixtureId) return;
+        return `
+          import React, { useEffect, useState } from 'react';
+          import { createRoot } from 'react-dom/client';
+          import { flushSync } from 'react-dom';
+          import { ProteinDomainOverlay } from './components/overlays/ProteinDomainOverlay';
+          import { OverlayProvider, useOverlay } from './components/overlays/OverlayProvider';
+          import { ToastProvider } from './components/ui/Toast';
+          import { ScrollProvider } from './providers';
+          import './styles/index.css';
+          const gates = new Map(), failures = new Set();
+          const fixture = window.domainIdentityFixture = {
+            select() {}, close() {}, reopen() {}, pending: {}, released: {}, reads: {},
+            hold(source, operation) {
+              let release;
+              const promise = new Promise(resolve => { release = resolve; });
+              gates.set(source + ':' + operation, { promise, release });
+            },
+            release(source, operation) {
+              const key = source + ':' + operation, gate = gates.get(key);
+              gates.delete(key); gate?.release();
+            },
+            fail(source, operation, enabled) {
+              const key = source + ':' + operation;
+              if (enabled) failures.add(key); else failures.delete(key);
+            },
+          };
+          async function before(source, operation) {
+            const key = source + ':' + operation;
+            fixture.reads[key] = (fixture.reads[key] ?? 0) + 1;
+            const gate = gates.get(key);
+            if (gate) {
+              fixture.pending[key] = (fixture.pending[key] ?? 0) + 1;
+              await gate.promise;
+              fixture.released[key] = (fixture.released[key] ?? 0) + 1;
+            }
+            if (failures.has(key)) throw new Error('fixture: ' + operation + ' unavailable');
+          }
+          function entry(source, prefix, metadata, copies = 1) {
+            const phages = [1, 2, 3].map(id => ({
+              id, name: prefix + ' ' + ['A', 'B', 'C'][id - 1], accession: prefix + id,
+              slug: source + id, genomeLength: 300, gcContent: 50, family: null, host: null,
+              morphology: null, lifecycle: null, description: null, baltimoreGroup: 'I', genomeType: 'dsDNA',
+              pdbIds: [], hasModel: false, codonUsage: null,
+              genes: [{ id: 7, name: prefix + ' ' + ['A', 'B', 'C'][id - 1] + ' CDS',
+                locusTag: prefix + '-CDS', startPos: 0, endPos: 299, strand: '+', product: 'annotated protein', type: 'CDS' }],
+            }));
+            return { phages, repository: {
+              listPhages: async () => { await before(source, 'catalog'); return phages; },
+              getAnnotationMeta: async () => { await before(source, 'metadata'); return metadata; },
+              getProteinDomains: async id => {
+                await before(source, 'domains');
+                return Array.from({ length: id === 1 ? copies : 1 }, (_, index) => ({
+                  id: id * 10 + index, phageId: id, geneId: 7, locusTag: prefix + '-CDS',
+                  domainId: id === 3 ? prefix + '-unique' : prefix + '-shared',
+                  domainName: id === 3 ? prefix + ' unique domain' : prefix + ' shared domain',
+                  domainType: source === 'b' ? 'CDD' : 'Pfam', start: 1, end: 20,
+                  eValue: 1e-8, score: 42, description: prefix + ' exact fixture annotation',
+                }));
+              },
+            } };
+          }
+          const entries = {
+            a: entry('a', 'Alpha', { release: '99.1-fixture', eValue: 1e-10 }),
+            b: entry('b', 'Beta', null, 2),
+            late: entry('late', 'Retired', { release: '99.9-retired', eValue: 1e-30 }),
+          };
+          function Fixture() {
+            const [selection, setSelection] = useState({ source: 'a', id: 1 });
+            const { open, close } = useOverlay();
+            useEffect(() => {
+              fixture.select = (source, id = 1) => flushSync(() => setSelection({ source, id }));
+              fixture.close = () => flushSync(() => close('proteinDomains'));
+              fixture.reopen = () => flushSync(() => open('proteinDomains'));
+              open('proteinDomains');
+            }, []);
+            const entry = entries[selection.source] ?? entries.b;
+            return <ProteinDomainOverlay repository={selection.source === 'missing' ? null : entry.repository}
+              currentPhage={entry.phages.find(phage => phage.id === selection.id)} />;
+          }
+          createRoot(document.getElementById('root')).render(
+            <ScrollProvider><ToastProvider><OverlayProvider><Fixture /></OverlayProvider></ToastProvider></ScrollProvider>
+          );
+        `;
+      },
+      configureServer(vite) {
+        vite.middlewares.use('/domain-identity-fixture', (_request, response, next) => {
+          void vite.transformIndexHtml('/domain-identity-fixture', '<div id="root"></div><script type="module" src="/src/domain-identity-fixture.tsx"></script>')
+            .then(html => { response.setHeader('Content-Type', 'text/html'); response.end(html); }).catch(next);
+        });
+      },
+    }],
+  } satisfies InlineConfig));
+  const errors: string[] = [];
+  page.on('pageerror', error => errors.push(error.message));
+  try {
+    await server.listen();
+    await page.goto(`${server.resolvedUrls!.local[0]}domain-identity-fixture`);
+    const overlay = page.getByTestId('overlay-proteinDomains');
+    await expect(overlay).toBeVisible();
+    await run(overlay);
+    expect(errors).toEqual([]);
+  } finally {
+    await page.close();
+    await server.close();
+  }
+}
+
+test('protein domains bind annotations, provenance and chord comparisons to the current repository', async ({ page }, info) => {
+  await withDomainFixture(page, info, async overlay => {
+    await expect(overlay).toContainText('1 domain in 1 gene');
+    await overlay.getByRole('button', { name: /Alpha A CDS/ }).click();
+    await expect(overlay).toContainText('Alpha shared domain');
+    await overlay.getByTestId('how-do-i-know-this-trigger').click();
+    await expect(overlay.getByTestId('how-do-i-know-this-dialog')).toContainText('Release 99.1-fixture');
+    await overlay.getByTestId('how-do-i-know-this-trigger').click();
+    await overlay.getByRole('button', { name: 'Chord plot (cross-phage)', exact: true }).click();
+    const plot = overlay.locator('svg[aria-label="Protein domain chord plot"]');
+    await expect(plot).toContainText('Alpha C');
+    await plot.locator('path').click();
+    const pair = overlay.getByTestId('protein-domain-pair-summary');
+    await expect(pair).toHaveText('Alpha A ↔ Alpha B • score 1.000 • shared 1 domains');
+    await page.evaluate(() => window.domainIdentityFixture.select('a', 3));
+    await expect(pair).toHaveText('Alpha A ↔ Alpha B • score 1.000 • shared 1 domains');
+    await overlay.getByLabel('Domain type:', { exact: true }).selectOption('Pfam');
+
+    const changed = await page.evaluate(() => {
+      const fixture = window.domainIdentityFixture;
+      fixture.hold('b', 'domains'); fixture.hold('b', 'metadata'); fixture.select('b');
+      return document.querySelector('[data-testid="overlay-proteinDomains"]')?.textContent;
+    });
+    expect(changed).not.toContain('Alpha'); expect(changed).not.toContain('99.1-fixture');
+    await expect(plot).toHaveCount(0);
+    await expect.poll(() => page.evaluate(() => window.domainIdentityFixture.pending['b:domains'] ?? 0)).toBeGreaterThan(0);
+    await page.evaluate(() => window.domainIdentityFixture.release('b', 'domains'));
+    await expect(plot).toContainText('Beta C');
+    await expect(overlay.getByLabel('Domain type:', { exact: true })).toHaveValue('all');
+    await plot.locator('path').click();
+    await expect(pair).toHaveText('Beta A ↔ Beta B • score 0.500 • shared 1 domains');
+    await overlay.getByTestId('how-do-i-know-this-trigger').click();
+    const provenance = overlay.getByTestId('how-do-i-know-this-dialog');
+    await expect(provenance).toContainText('Release unavailable');
+    await expect(provenance).toContainText('Annotation-wide threshold unavailable');
+    await expect(provenance).not.toContainText('38.2');
+    await expect(provenance).not.toContainText('1e-5');
+    await page.evaluate(() => window.domainIdentityFixture.release('b', 'metadata'));
+    await expect.poll(() => page.evaluate(() => window.domainIdentityFixture.released['b:metadata'] ?? 0)).toBeGreaterThan(0);
+    await expect(provenance).toContainText('Release unavailable');
+    await overlay.getByTestId('how-do-i-know-this-trigger').click();
+
+    await page.evaluate(() => {
+      const fixture = window.domainIdentityFixture;
+      fixture.hold('late', 'domains'); fixture.hold('late', 'metadata'); fixture.select('late');
+    });
+    await expect.poll(() => page.evaluate(() => window.domainIdentityFixture.pending['late:domains'] ?? 0)).toBeGreaterThan(0);
+    await page.evaluate(() => window.domainIdentityFixture.select('b'));
+    await expect(plot).toContainText('Beta C');
+    await page.evaluate(() => {
+      window.domainIdentityFixture.release('late', 'domains'); window.domainIdentityFixture.release('late', 'metadata');
+    });
+    await expect.poll(() => page.evaluate(() => window.domainIdentityFixture.released['late:domains'] ?? 0)).toBeGreaterThan(0);
+    await expect(overlay).not.toContainText('Retired'); await expect(overlay).not.toContainText('99.9-retired');
+    await overlay.getByRole('button', { name: 'Per-gene view', exact: true }).click();
+    await expect(overlay).toContainText('2 domains in 1 gene');
+    await expect(overlay.getByText('Beta shared domain', { exact: true })).toHaveCount(0);
+    await overlay.getByRole('button', { name: /Beta A CDS/ }).click();
+    await expect(overlay.getByText('Beta shared domain', { exact: true })).toHaveCount(2);
+  });
+});
+
+test('protein domains recover from failed reads, missing repositories and cancelled catalog loads', async ({ page }, info) => {
+  await withDomainFixture(page, info, async overlay => {
+    await expect(overlay).toContainText('1 domain in 1 gene');
+    await page.evaluate(() => {
+      const fixture = window.domainIdentityFixture;
+      fixture.fail('b', 'domains', true); fixture.fail('b', 'metadata', true); fixture.select('b');
+    });
+    await expect(overlay).toContainText('Could not load protein domain annotations');
+    await expect(overlay).toContainText('fixture: domains unavailable');
+    await expect(overlay).toContainText('Annotation provenance could not be loaded');
+    await expect(overlay).not.toContainText('No protein domain annotations available');
+    await page.evaluate(() => {
+      window.domainIdentityFixture.fail('b', 'domains', false); window.domainIdentityFixture.fail('b', 'metadata', false);
+    });
+    await overlay.getByRole('button', { name: 'Retry', exact: true }).click();
+    await expect(overlay).toContainText('2 domains in 1 gene');
+    await expect(overlay).not.toContainText('fixture:');
+    await page.evaluate(() => window.domainIdentityFixture.fail('b', 'catalog', true));
+    await overlay.getByRole('button', { name: 'Chord plot (cross-phage)', exact: true }).click();
+    await expect(overlay).toContainText('Failed to load chord plot data');
+    await expect(overlay).toContainText('fixture: catalog unavailable');
+    const plot = overlay.locator('svg[aria-label="Protein domain chord plot"]');
+    await expect(plot).toHaveCount(0);
+    await page.evaluate(() => window.domainIdentityFixture.fail('b', 'catalog', false));
+    await overlay.getByRole('button', { name: 'Retry', exact: true }).click();
+    await expect(plot).toContainText('Beta C');
+    await page.evaluate(() => {
+      window.domainIdentityFixture.hold('late', 'catalog'); window.domainIdentityFixture.select('late');
+    });
+    await expect.poll(() => page.evaluate(() => window.domainIdentityFixture.pending['late:catalog'] ?? 0)).toBe(1);
+    const readsBeforeClose = await page.evaluate(() => window.domainIdentityFixture.reads['late:domains']);
+    await page.evaluate(() => { window.domainIdentityFixture.close(); window.domainIdentityFixture.release('late', 'catalog'); });
+    await expect(overlay).toBeHidden();
+    await expect.poll(() => page.evaluate(() => window.domainIdentityFixture.released['late:catalog'] ?? 0)).toBe(1);
+    expect(await page.evaluate(() => window.domainIdentityFixture.reads['late:domains'])).toBe(readsBeforeClose);
+    await page.evaluate(() => { window.domainIdentityFixture.select('b'); window.domainIdentityFixture.reopen(); });
+    await expect(plot).toContainText('Beta C');
+    await expect(overlay).not.toContainText('Retired');
+    await page.evaluate(() => window.domainIdentityFixture.select('missing'));
+    await expect(overlay).toContainText('Genome repository unavailable.');
+    await expect(plot).toHaveCount(0);
+    await page.evaluate(() => window.domainIdentityFixture.select('a'));
+    await expect(plot).toContainText('Alpha C');
+  });
 });

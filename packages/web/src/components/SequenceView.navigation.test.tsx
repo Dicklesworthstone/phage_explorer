@@ -1,4 +1,4 @@
-import React, { act, createContext } from 'react';
+import React, { act, createContext, useEffect } from 'react';
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import createReconciler from 'react-reconciler';
 import { ConcurrentRoot, DefaultEventPriority, NoEventPriority } from 'react-reconciler/constants';
@@ -8,6 +8,10 @@ import { ComparisonDiffView } from './overlays/ComparisonOverlay';
 import { SequenceView } from './SequenceView';
 import { resetKeyboardManager } from '../keyboard/KeyboardManager';
 import { useWebPreferences } from '../store/createWebStore';
+import type { PhageFull } from '@phage-explorer/core';
+import type { PhageRepository, ProteinDomain } from '../db';
+import { ProteinDomainOverlay } from './overlays/ProteinDomainOverlay';
+import { OverlayProvider, useOverlay } from './overlays/OverlayProvider';
 
 type Props = Record<string, unknown>;
 const noop = () => {};
@@ -27,6 +31,8 @@ class HostNode extends EventTarget {
   classList = { add: noop, remove: noop };
   draws = 0;
   constructor(public type: string, public props: Props = {}, public text = '') { super(); }
+  // Focus geometry belongs to the browser journeys, not this native host.
+  closest() { return null; }
   getBoundingClientRect() { return { x: 0, y: 0, left: 0, top: 0, right: 640, bottom: 320, width: 640, height: 320 }; }
   getContext(type: string) {
     if (type !== '2d') return null;
@@ -284,5 +290,148 @@ describe('sequence text reader', () => {
     await settle(() => invoke(submit, 'onSubmit', { preventDefault: noop }));
     expect(read()).toEqual(['C']);
     expect(container.textContent).toContain('No complete codon overlaps');
+  });
+});
+
+function domainSource(prefix: string, copies = 1) {
+  const phages: PhageFull[] = [1, 2, 3].map(id => ({
+    id, name: prefix + ' ' + ['A', 'B', 'C'][id - 1], accession: prefix + id,
+    slug: prefix + id, genomeLength: 300, gcContent: 50, family: null, host: null,
+    morphology: null, lifecycle: null, description: null, baltimoreGroup: 'I', genomeType: 'dsDNA',
+    pdbIds: [], hasModel: false, codonUsage: null,
+    genes: [{ id: 7, name: prefix + ' ' + ['A', 'B', 'C'][id - 1] + ' CDS',
+      locusTag: prefix + '-CDS', startPos: 0, endPos: 299, strand: '+', product: 'protein', type: 'CDS' }],
+  }));
+  const reads = { domains: 0, catalog: 0 };
+  const repository = {
+    listPhages: async () => { reads.catalog++; return phages; },
+    getAnnotationMeta: async (): Promise<Record<string, unknown> | null> => ({ release: prefix + '-release', eValue: 1e-10 }),
+    getProteinDomains: async (id: number): Promise<ProteinDomain[]> => {
+      reads.domains++;
+      return Array.from({ length: id === 1 ? copies : 1 }, (_, index) => ({
+        id: id * 10 + index, phageId: id, geneId: 7, locusTag: prefix + '-CDS',
+        domainId: id === 3 ? prefix + '-unique' : prefix + '-shared',
+        domainName: id === 3 ? prefix + ' unique domain' : prefix + ' shared domain',
+        domainType: 'Pfam', start: 1, end: 20, score: 42, eValue: 1e-8, description: prefix + ' evidence',
+      }));
+    },
+  };
+  return { phages, repository, reads };
+}
+function domainGate() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  return { promise, resolve };
+}
+function DomainView({ repository, phage, open }: { repository: PhageRepository | null; phage: PhageFull; open: boolean }) {
+  const overlays = useOverlay();
+  useEffect(() => {
+    if (open) overlays.open('proteinDomains'); else overlays.close('proteinDomains');
+  }, [open, overlays.open, overlays.close]);
+  return <ProteinDomainOverlay repository={repository} currentPhage={phage} />;
+}
+async function showDomains(source: ReturnType<typeof domainSource>, id = 1, open = true, missing = false) {
+  const tree = <OverlayProvider><DomainView repository={missing ? null : source.repository as PhageRepository}
+    phage={source.phages[id - 1]} open={open} /></OverlayProvider>;
+  if (!root) await mount(tree);
+  else await settle(() => { renderer.updateContainerSync(tree, root!, null); renderer.flushSyncWork(); });
+  await settle();
+}
+const domainButton = (label: string) => find(node => node.type === 'button' && node.textContent === label);
+const domainPlot = () => labelled('Protein domain chord plot');
+const domainPair = () => find(node => node.props['data-testid'] === 'protein-domain-pair-summary').textContent;
+const domainText = () => container.textContent;
+const domainClick = (label: string) => settle(() => invoke(domainButton(label), 'onClick'));
+
+describe('mounted protein annotation source ownership (native host; no browser layout claim)', () => {
+  it('replaces same-ID annotations and provenance, retains selected pair identities, and rejects retired replies', async () => {
+    const a = domainSource('Alpha'), b = domainSource('Beta', 2), late = domainSource('Retired');
+    await showDomains(a);
+    expect(domainText()).toContain('1 domain in 1 gene');
+    await settle(() => invoke(find(node => node.type === 'button' && node.textContent.startsWith('Alpha A CDS')), 'onClick'));
+    expect(domainText()).toContain('Alpha shared domain');
+    await domainClick('Chord plot (cross-phage)');
+    expect(domainPlot().textContent).toContain('Alpha C');
+    await settle(() => invoke(domainPlot().all().find(node => node.type === 'path')!, 'onClick'));
+    expect(domainPair()).toBe('Alpha A ↔ Alpha B • score 1.000 • shared 1 domains');
+    await showDomains(a, 3);
+    expect(domainPair()).toBe('Alpha A ↔ Alpha B • score 1.000 • shared 1 domains');
+
+    const domains = domainGate(), metadata = domainGate();
+    const bRead = b.repository.getProteinDomains;
+    b.repository.getProteinDomains = async id => { await domains.promise; return bRead(id); };
+    b.repository.getAnnotationMeta = async () => { await metadata.promise; return null; };
+    await showDomains(b);
+    expect(domainText()).not.toContain('Alpha');
+    expect(container.all().some(node => node.props['aria-label'] === 'Protein domain chord plot')).toBe(false);
+    await settle(domains.resolve);
+    expect(domainPlot().textContent).toContain('Beta C');
+    await settle(() => invoke(domainPlot().all().find(node => node.type === 'path')!, 'onClick'));
+    expect(domainPair()).toBe('Beta A ↔ Beta B • score 0.500 • shared 1 domains');
+    await settle(() => invoke(find(node => node.props['data-testid'] === 'how-do-i-know-this-trigger'), 'onClick'));
+    expect(domainText()).toContain('Release unavailable');
+    expect(domainText()).toContain('Annotation-wide threshold unavailable');
+    expect(domainText()).not.toContain('38.2');
+    expect(domainText()).not.toContain('1e-5');
+    await settle(metadata.resolve);
+    expect(domainText()).toContain('Release unavailable');
+
+    const lateDomains = domainGate(), lateMetadata = domainGate();
+    const lateRead = late.repository.getProteinDomains;
+    late.repository.getProteinDomains = async id => { await lateDomains.promise; return lateRead(id); };
+    late.repository.getAnnotationMeta = async () => { await lateMetadata.promise; return { release: 'retired-release', eValue: 1e-30 }; };
+    await showDomains(late);
+    await showDomains(b);
+    await settle(() => { lateDomains.resolve(); lateMetadata.resolve(); });
+    expect(domainPlot().textContent).toContain('Beta C');
+    expect(domainText()).not.toContain('Retired'); expect(domainText()).not.toContain('retired-release');
+    await domainClick('Per-gene view');
+    expect(domainText()).toContain('2 domains in 1 gene');
+    expect(domainText()).not.toContain('Beta shared domain');
+    await settle(() => invoke(find(node => node.type === 'button' && node.textContent.startsWith('Beta A CDS')), 'onClick'));
+    expect(domainText()).toContain('Beta shared domain');
+  });
+
+  it('exposes read errors, retries without remounting and cancels close/replaced catalog reads', async () => {
+    const a = domainSource('Alpha'), b = domainSource('Beta', 2), late = domainSource('Retired');
+    await showDomains(a);
+    const bRead = b.repository.getProteinDomains;
+    b.repository.getProteinDomains = async () => { throw new Error('fixture: domains unavailable'); };
+    b.repository.getAnnotationMeta = async () => { throw new Error('fixture: metadata unavailable'); };
+    await showDomains(b);
+    expect(domainText()).toContain('Could not load protein domain annotations');
+    expect(domainText()).toContain('fixture: domains unavailable');
+    expect(domainText()).toContain('Annotation provenance could not be loaded');
+    expect(domainText()).not.toContain('No protein domain annotations available');
+    b.repository.getProteinDomains = bRead;
+    b.repository.getAnnotationMeta = async () => null;
+    await domainClick('Retry');
+    expect(domainText()).toContain('2 domains in 1 gene');
+    expect(domainText()).not.toContain('fixture:');
+
+    const bList = b.repository.listPhages;
+    b.repository.listPhages = async () => { throw new Error('fixture: catalog unavailable'); };
+    await domainClick('Chord plot (cross-phage)');
+    expect(domainText()).toContain('Failed to load chord plot data');
+    expect(domainText()).toContain('fixture: catalog unavailable');
+    b.repository.listPhages = bList;
+    await domainClick('Retry');
+    expect(domainPlot().textContent).toContain('Beta C');
+    const catalog = domainGate();
+    late.repository.listPhages = async () => { await catalog.promise; return late.phages; };
+    await showDomains(late);
+    const beforeClose = late.reads.domains;
+    await showDomains(late, 1, false);
+    await settle(catalog.resolve);
+    expect(late.reads.domains).toBe(beforeClose);
+    expect(container.all().some(node => node.props['data-testid'] === 'overlay-proteinDomains')).toBe(false);
+    await showDomains(b);
+    expect(domainPlot().textContent).toContain('Beta C');
+    expect(domainText()).not.toContain('Retired');
+    await showDomains(b, 1, true, true);
+    expect(domainText()).toContain('Genome repository unavailable.');
+    expect(container.all().some(node => node.props['aria-label'] === 'Protein domain chord plot')).toBe(false);
+    await showDomains(a);
+    expect(domainPlot().textContent).toContain('Alpha C');
   });
 });

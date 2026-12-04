@@ -27,7 +27,7 @@ import {
   HowDoIKnowThis,
 } from './primitives';
 import { HeatmapCanvas } from '../primitives/HeatmapCanvas';
-import type { ColorScale, HeatmapHover } from '../primitives/types';
+import type { ColorScale } from '../primitives/types';
 import { GenomeTrack } from './primitives/GenomeTrack';
 import type { GenomeTrackSegment } from './primitives/types';
 
@@ -219,6 +219,29 @@ interface ProteinDomainOverlayProps {
   currentPhage: PhageFull | null;
 }
 
+interface DomainCatalogInput {
+  repository: PhageRepository | null;
+  active: boolean;
+  retry: number;
+}
+
+interface DomainCatalogSnapshot {
+  input: DomainCatalogInput;
+  phages: PhageSummary[];
+  domainsByPhageId: Record<number, ProteinDomain[]>;
+  error: string | null;
+}
+
+interface DomainPairSelection {
+  snapshot: DomainCatalogSnapshot;
+  aId: number;
+  bId: number;
+}
+
+const NO_DOMAINS: ProteinDomain[] = [];
+const NO_PHAGES: PhageSummary[] = [];
+const NO_DOMAIN_CATALOG: Record<number, ProteinDomain[]> = {};
+
 export function ProteinDomainOverlay({
   repository,
   currentPhage,
@@ -230,6 +253,11 @@ export function ProteinDomainOverlay({
   const overlayHelp = getOverlayContext('proteinDomains');
 
   const [viewMode, setViewMode] = useState<ProteinDomainViewMode>('phage');
+  const active = isOpen('proteinDomains');
+  const [retry, setRetry] = useState(0);
+  const metadataInput = useMemo(() => ({ repository, active, retry }), [repository, active, retry]);
+  const domainInput = useMemo(() => ({ repository, phage: currentPhage, active, retry }), [repository, currentPhage, active, retry]);
+  const chordInput = useMemo<DomainCatalogInput>(() => ({ repository, active: active && viewMode === 'chord', retry }), [repository, active, viewMode, retry]);
 
   /**
    * Which tool and which database release produced these rows.
@@ -240,39 +268,66 @@ export function ProteinDomainOverlay({
    * InterPro's integrated signatures are different things, and a user citing a
    * domain call needs to know which they have.
    */
-  const [pfamRelease, setPfamRelease] = useState<string | null>(null);
-  const [pfamEValue, setPfamEValue] = useState<number | null>(null);
+  const [metadataSnapshot, setMetadataSnapshot] = useState<{
+    input: typeof metadataInput;
+    release: string | null;
+    eValue: number | null;
+    error: string | null;
+  } | null>(null);
+  const metadata = metadataSnapshot?.input === metadataInput ? metadataSnapshot : null;
+  const pfamRelease = metadata?.release ?? null;
+  const pfamEValue = metadata?.eValue ?? null;
 
   useEffect(() => {
+    const source = metadataInput.repository;
+    if (!metadataInput.active || !source) return;
     let cancelled = false;
     void (async () => {
-      const meta = await repository?.getAnnotationMeta?.('pfam_domains');
-      if (cancelled || !meta) return;
-      if (typeof meta.release === 'string' && meta.release !== 'unknown') {
-        setPfamRelease(meta.release);
+      try {
+        const meta = await source.getAnnotationMeta?.('pfam_domains');
+        if (cancelled) return;
+        setMetadataSnapshot({ input: metadataInput,
+          release: typeof meta?.release === 'string' && meta.release.trim() && meta.release !== 'unknown' ? meta.release : null,
+          eValue: typeof meta?.eValue === 'number' && Number.isFinite(meta.eValue) && meta.eValue >= 0 ? meta.eValue : null,
+          error: null,
+        });
+      } catch (cause) {
+        if (!cancelled) setMetadataSnapshot({ input: metadataInput, release: null, eValue: null,
+          error: cause instanceof Error ? cause.message : 'Could not load annotation provenance.' });
       }
-      if (typeof meta.eValue === 'number') setPfamEValue(meta.eValue);
     })();
     return () => {
       cancelled = true;
     };
-  }, [repository]);
-  const [domains, setDomains] = useState<ProteinDomain[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [selectedGene, setSelectedGene] = useState<GeneInfo | null>(null);
+  }, [metadataInput]);
+  const [domainSnapshot, setDomainSnapshot] = useState<{
+    input: typeof domainInput; domains: ProteinDomain[]; error: string | null;
+  } | null>(null);
+  const currentDomains = domainSnapshot?.input === domainInput ? domainSnapshot : null;
+  const domains = currentDomains?.domains ?? NO_DOMAINS;
+  const loading = active && Boolean(repository?.getProteinDomains && currentPhage && !currentDomains);
+  const domainError = !repository ? 'Genome repository unavailable.'
+    : !repository.getProteinDomains ? 'This repository does not provide protein domain annotations.'
+    : currentDomains?.error ?? null;
+  const [geneSelection, setGeneSelection] = useState<{ input: typeof domainInput; id: number } | null>(null);
+  const selectedGeneId = geneSelection?.input === domainInput ? geneSelection.id : null;
   const [filterType, setFilterType] = useState<string>('all');
 
   // Cross-phage chord plot state
-  const [allPhages, setAllPhages] = useState<PhageSummary[]>([]);
-  const [allDomainsByPhageId, setAllDomainsByPhageId] = useState<Record<number, ProteinDomain[]>>({});
-  const [loadingChord, setLoadingChord] = useState(false);
-  const [chordError, setChordError] = useState<string | null>(null);
+  const [chordSnapshot, setChordSnapshot] = useState<DomainCatalogSnapshot | null>(null);
+  const currentChord = chordSnapshot?.input === chordInput ? chordSnapshot : null;
+  const allPhages = currentChord?.phages ?? NO_PHAGES;
+  const allDomainsByPhageId = currentChord?.domainsByPhageId ?? NO_DOMAIN_CATALOG;
+  const loadingChord = chordInput.active && Boolean(repository?.getProteinDomains && !currentChord);
+  const chordError = !repository ? 'Genome repository unavailable.'
+    : !repository.getProteinDomains ? 'This repository does not provide protein domain annotations.'
+    : currentChord?.error ?? null;
   const [chordDomainType, setChordDomainType] = useState<string>('all');
   const [metric, setMetric] = useState<DomainChordMetric>('weightedJaccard');
   const [minLinkStrength, setMinLinkStrength] = useState(0.15);
   const [maxLinks, setMaxLinks] = useState(32);
-  const [hoverPair, setHoverPair] = useState<HeatmapHover | null>(null);
-  const [selectedPair, setSelectedPair] = useState<{ i: number; j: number } | null>(null);
+  const [hoverPair, setHoverPair] = useState<DomainPairSelection | null>(null);
+  const [selectedPairIds, setSelectedPairIds] = useState<DomainPairSelection | null>(null);
 
   // Hotkey (Alt+D for Domains)
   useHotkey(
@@ -283,78 +338,53 @@ export function ProteinDomainOverlay({
 
   // Fetch domains when overlay opens
   useEffect(() => {
-    if (!isOpen('proteinDomains')) return;
-    if (!repository?.getProteinDomains || !currentPhage) {
-      setDomains([]);
-      setLoading(false);
-      return;
-    }
+    const { repository: source, phage, active: open } = domainInput;
+    if (!open || !source?.getProteinDomains || !phage) return;
 
     let cancelled = false;
-    setLoading(true);
-    repository
-      .getProteinDomains(currentPhage.id)
-      .then((nextDomains) => {
-        if (!cancelled) setDomains(nextDomains);
-      })
-      .catch(() => {
-        if (!cancelled) setDomains([]);
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
+    void (async () => {
+      try {
+        const nextDomains = await source.getProteinDomains!(phage.id);
+        if (!cancelled) setDomainSnapshot({ input: domainInput, domains: nextDomains, error: null });
+      } catch (cause) {
+        if (!cancelled) setDomainSnapshot({ input: domainInput, domains: [],
+          error: cause instanceof Error ? cause.message : 'Could not load protein domain annotations.' });
+      }
+    })();
 
     return () => {
       cancelled = true;
     };
-  }, [isOpen, repository, currentPhage]);
+  }, [domainInput]);
 
-  // Fetch all domains across phages when chord view is opened
+  // Publish the catalog and all annotations together. A half-loaded catalog or
+  // an earlier repository must never become the input to the similarity matrix.
   useEffect(() => {
-    if (!isOpen('proteinDomains')) return;
-    if (viewMode !== 'chord') return;
-    if (!repository?.listPhages || !repository?.getProteinDomains) {
-      setChordError('Chord plot requires domain annotations (protein_domains table) in the database.');
-      setAllPhages([]);
-      setAllDomainsByPhageId({});
-      return;
-    }
-    if (allPhages.length > 0 && Object.keys(allDomainsByPhageId).length > 0) return;
+    const source = chordInput.repository;
+    if (!chordInput.active || !source?.getProteinDomains) return;
 
     let cancelled = false;
-    setLoadingChord(true);
-    setChordError(null);
-
-    repository
-      .listPhages()
-      .then((phages) => {
-        if (cancelled) return [];
-        setAllPhages(phages);
-        return Promise.all(
-          phages.map(async (p) => ({ id: p.id, domains: await repository.getProteinDomains!(p.id) }))
-        );
-      })
-      .then((items) => {
+    void (async () => {
+      try {
+        const phages = await source.listPhages();
         if (cancelled) return;
-        const record: Record<number, ProteinDomain[]> = {};
-        for (const item of items) record[item.id] = item.domains;
-        setAllDomainsByPhageId(record);
-      })
-      .catch(() => {
+        const items = await Promise.all(phages.map(async phage => ({
+          id: phage.id, domains: await source.getProteinDomains!(phage.id),
+        })));
         if (cancelled) return;
-        setChordError('Failed to load domain annotations across phages.');
-        setAllPhages([]);
-        setAllDomainsByPhageId({});
-      })
-      .finally(() => {
-        if (cancelled) return;
-        setLoadingChord(false);
-      });
+        const domainsByPhageId: Record<number, ProteinDomain[]> = {};
+        for (const item of items) domainsByPhageId[item.id] = item.domains;
+        setChordSnapshot({ input: chordInput, phages, domainsByPhageId, error: null });
+      } catch (cause) {
+        if (!cancelled) setChordSnapshot({ input: chordInput, phages: [], domainsByPhageId: {},
+          error: cause instanceof Error ? cause.message : 'Could not load domain annotations across phages.' });
+      }
+    })();
 
     return () => {
       cancelled = true;
     };
-  }, [allDomainsByPhageId, allPhages.length, isOpen, repository, viewMode]);
+  }, [chordInput]);
 
   const chordPhages = useMemo(() => {
     if (allPhages.length === 0) return [];
@@ -380,6 +410,7 @@ export function ProteinDomainOverlay({
     }
     return ['all', ...Array.from(types).sort()] as string[];
   }, [allDomainsByPhageId]);
+  const effectiveChordDomainType = chordDomainTypes.includes(chordDomainType) ? chordDomainType : 'all';
 
   const chordCounts = useMemo(() => {
     const meta = new Map<string, DomainMeta>();
@@ -389,7 +420,7 @@ export function ProteinDomainOverlay({
       const counts = new Map<string, number>();
       for (const d of domainsList) {
         const type = d.domainType ?? 'Unknown';
-        if (chordDomainType !== 'all' && type !== chordDomainType) continue;
+        if (effectiveChordDomainType !== 'all' && type !== effectiveChordDomainType) continue;
         const key = domainKey(d);
         counts.set(key, (counts.get(key) ?? 0) + 1);
         if (!meta.has(key)) {
@@ -404,7 +435,7 @@ export function ProteinDomainOverlay({
       countsById.set(phage.id, counts);
     }
     return { countsById, meta };
-  }, [allDomainsByPhageId, chordDomainType, chordPhages]);
+  }, [allDomainsByPhageId, effectiveChordDomainType, chordPhages]);
 
   const chordMatrix = useMemo(() => {
     const n = chordPhages.length;
@@ -481,12 +512,24 @@ export function ProteinDomainOverlay({
     return chordPhages.map((_, idx) => phageColor(idx, chordPhages.length));
   }, [chordPhages]);
 
+  // The selected phage is sorted first. Store actual IDs so a reorder cannot
+  // silently turn a selected pair into a different biological comparison.
+  const pairIndices = useCallback((selection: DomainPairSelection | null) => {
+    if (!selection || selection.snapshot !== currentChord) return null;
+    const i = chordPhages.findIndex(phage => phage.id === selection.aId);
+    const j = chordPhages.findIndex(phage => phage.id === selection.bId);
+    return i >= 0 && j >= 0 ? normalizePair(i, j) : null;
+  }, [chordPhages, currentChord]);
+  const selectedPair = pairIndices(selectedPairIds);
+  const pairSelection = (pair: { i: number; j: number } | null): DomainPairSelection | null => {
+    if (!currentChord || !pair) return null;
+    const a = chordPhages[pair.i], b = chordPhages[pair.j];
+    return a && b ? { snapshot: currentChord, aId: a.id, bId: b.id } : null;
+  };
   const activePair = useMemo(() => {
     if (!chordMatrix) return null;
-    if (selectedPair) return selectedPair;
-    if (hoverPair) return normalizePair(hoverPair.row, hoverPair.col);
-    return null;
-  }, [chordMatrix, hoverPair, selectedPair]);
+    return pairIndices(selectedPairIds) ?? pairIndices(hoverPair);
+  }, [chordMatrix, hoverPair, selectedPairIds, pairIndices]);
 
   const activePairDetails = useMemo(() => {
     if (!chordMatrix || !activePair) return null;
@@ -531,12 +574,13 @@ export function ProteinDomainOverlay({
     const types = new Set(domains.map((d) => d.domainType).filter(Boolean));
     return ['all', ...Array.from(types)] as string[];
   }, [domains]);
+  const effectiveFilterType = domainTypes.includes(filterType) ? filterType : 'all';
 
   // Filter domains by type
   const filteredDomains = useMemo(() => {
-    if (filterType === 'all') return domains;
-    return domains.filter((d) => d.domainType === filterType);
-  }, [domains, filterType]);
+    if (effectiveFilterType === 'all') return domains;
+    return domains.filter((d) => d.domainType === effectiveFilterType);
+  }, [domains, effectiveFilterType]);
 
   // Group domains by gene
   const geneDomains = useMemo((): GeneDomains[] => {
@@ -582,10 +626,10 @@ export function ProteinDomainOverlay({
 
   // Handle gene click for detail view
   const handleGeneClick = useCallback((gene: GeneInfo) => {
-    setSelectedGene((prev) => (prev?.id === gene.id ? null : gene));
-  }, []);
+    setGeneSelection(prev => prev?.input === domainInput && prev.id === gene.id ? null : { input: domainInput, id: gene.id });
+  }, [domainInput]);
 
-  if (!isOpen('proteinDomains')) return null;
+  if (!active) return null;
 
   return (
     <Overlay
@@ -617,42 +661,41 @@ export function ProteinDomainOverlay({
                 />
               )}
             </div>
-            {currentPhage && (
+            {currentPhage && currentDomains && !domainError && (
               <HowDoIKnowThis
-                title="Pfam Protein Domain Annotations"
-                computation="Profile hidden Markov model (HMM) sequence search scanning translated phage CDS features against the Pfam-A profile database using PyHMMER profile hmmscan."
+                title="Protein Domain Annotations"
+                computation="Displays previously computed domain hits from the current dataset. No sequence search runs in this view; domain types, accessions and per-hit values come from the stored annotation records."
                 inputs={[
                   { label: 'Phage', value: `${currentPhage.name} (${currentPhage.genomeLength?.toLocaleString() ?? 'N/A'} bp)` },
-                  { label: 'Genes Scanned', value: `${currentPhage.genes?.length ?? 0} CDS features` },
-                  { label: 'Domain Hits', value: `${domains.length} significant hits` },
+                  { label: 'Annotated CDS', value: `${currentPhage.genes?.filter(gene => gene.type === 'CDS').length ?? 0} features; scan coverage is not recorded here` },
+                  { label: 'Domain Hits', value: `${domains.length} stored hits` },
                 ]}
                 implementation={{
                   engine: 'Pipeline Database',
-                  details: 'Offline PyHMMER profile HMM scanner against Pfam-A',
+                  details: 'Stored domain annotations; generation method and scan coverage are not inferred from hit counts.',
                 }}
                 annotationRelease={{
-                  database: 'Pfam-A',
-                  version: pfamRelease ? `Release ${pfamRelease}` : 'Release 38.2',
-                  details: `E-value threshold ≤ ${pfamEValue !== null ? pfamEValue.toExponential(0) : '1e-5'}`,
+                  database: 'Pfam-A metadata (Pfam hits only)',
+                  version: pfamRelease ? `Release ${pfamRelease}` : 'Release unavailable',
+                  details: pfamEValue !== null ? `E-value threshold ≤ ${pfamEValue.toExponential(0)}` : 'Annotation-wide threshold unavailable; inspect individual hit E-values.',
                 }}
-                citation={`Protein domains for ${currentPhage.name} were identified by scanning annotated coding sequences against Pfam-A ${pfamRelease ? 'Release ' + pfamRelease : 'Release 38.2'} using PyHMMER profile hidden Markov models with an E-value threshold of ${pfamEValue !== null ? pfamEValue.toExponential(0) : '1e-5'} in Phage Explorer.`}
+                citation={`Protein domain annotations for ${currentPhage.name} were read from the current Phage Explorer dataset. Pfam-A release: ${pfamRelease ?? 'unavailable'}. Annotation-wide E-value threshold: ${pfamEValue !== null ? pfamEValue.toExponential(0) : 'unavailable'}. Per-hit E-values are retained; annotation absence does not establish biological absence.`}
               />
             )}
           </div>
           <div>
-            {/* Credited "InterProScan", which was never involved. The rows come
-                from `generate-pfam-domains.py`, which downloads Pfam-A from EBI
-                and scans with pyhmmer.hmmer.hmmscan. This matters more than a
-                typical attribution slip: domain calls are the kind of result a
-                user cites, and Pfam-A gathering thresholds and InterPro's
-                integrated signatures are different things. */}
-            Conserved protein domains from <strong>Pfam-A</strong>
-            {pfamRelease ? ` release ${pfamRelease}` : ''}, scanned with{' '}
-            <strong>PyHMMER</strong> (hmmscan)
-            {pfamEValue !== null ? ` at E &le; ${pfamEValue.toExponential(0)}` : ''}. Per-hit
-            E-values are shown with each domain. Domains provide functional predictions and
-            evolutionary insights for phage proteins.
+            Stored protein domain annotations from the current dataset retain their domain
+            types and per-hit E-values. The Phage Explorer <strong>Pfam-A</strong> pipeline uses{' '}
+            <strong>PyHMMER</strong> (hmmscan); other annotation sources may use different methods.
+            {pfamRelease ? ` Recorded Pfam release: ${pfamRelease}.` : ''}
+            {pfamEValue !== null ? ` Recorded Pfam threshold: E ≤ ${pfamEValue.toExponential(0)}.` : ''}
+            {' '}Domain matches support functional interpretation; missing hits do not establish
+            biological absence.
           </div>
+          {metadata?.error && <div role="alert" style={{ marginTop: '0.5rem' }}>
+            Annotation provenance could not be loaded: {metadata.error}{' '}
+            <button type="button" onClick={() => setRetry(value => value + 1)}>Retry annotation provenance</button>
+          </div>}
           <div style={{ marginTop: '0.75rem', display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
             <button
               onClick={() => setViewMode('phage')}
@@ -690,6 +733,9 @@ export function ProteinDomainOverlay({
             <OverlayLoadingState message="Loading protein domains...">
               <AnalysisPanelSkeleton />
             </OverlayLoadingState>
+          ) : domainError && currentPhage ? (
+            <OverlayErrorState message="Could not load protein domain annotations" details={domainError}
+              onRetry={repository?.getProteinDomains ? () => setRetry(value => value + 1) : undefined} />
           ) : domains.length === 0 ? (
             <OverlayEmptyState
               message={!currentPhage ? 'No phage selected' : 'No protein domain annotations available'}
@@ -722,7 +768,7 @@ export function ProteinDomainOverlay({
                   </label>
                   <select
                     id="domain-type-filter"
-                    value={filterType}
+                    value={effectiveFilterType}
                     onChange={(e) => setFilterType(e.target.value)}
                     style={{
                       padding: '0.25rem',
@@ -780,7 +826,7 @@ export function ProteinDomainOverlay({
                         width: '100%',
                         padding: '0.5rem',
                         backgroundColor:
-                          selectedGene?.id === gene.id ? colors.backgroundAlt : 'transparent',
+                          selectedGeneId === gene.id ? colors.backgroundAlt : 'transparent',
                         border: 'none',
                         cursor: 'pointer',
                         textAlign: 'left',
@@ -799,7 +845,7 @@ export function ProteinDomainOverlay({
                     </button>
 
                     {/* Domain details when expanded */}
-                    {selectedGene?.id === gene.id && (
+                    {selectedGeneId === gene.id && (
                       <div
                         style={{
                           padding: '0.5rem',
@@ -875,6 +921,7 @@ export function ProteinDomainOverlay({
           <OverlayErrorState
             message="Failed to load chord plot data"
             details={chordError}
+            onRetry={repository?.getProteinDomains ? () => setRetry(value => value + 1) : undefined}
           />
         ) : !chordMatrix || chordPhages.length === 0 ? (
           <OverlayEmptyState
@@ -904,10 +951,10 @@ export function ProteinDomainOverlay({
                 </label>
                 <select
                   id="chord-domain-type"
-                  value={chordDomainType}
+                  value={effectiveChordDomainType}
                   onChange={(e) => {
                     setChordDomainType(e.target.value);
-                    setSelectedPair(null);
+                    setSelectedPairIds(null);
                     setHoverPair(null);
                   }}
                   style={{
@@ -1002,7 +1049,7 @@ export function ProteinDomainOverlay({
                 colors={chordColors}
                 links={chordLinks}
                 selected={selectedPair}
-                onSelect={(pair) => setSelectedPair(pair)}
+                onSelect={(pair) => setSelectedPairIds(pairSelection(pair))}
                 background={colors.background}
                 border={colors.borderLight}
                 text={colors.text}
@@ -1023,11 +1070,11 @@ export function ProteinDomainOverlay({
                     max: 1,
                   }}
                   colorScale={similarityColorScale}
-                  onHover={setHoverPair}
-                  onClick={(info) => setSelectedPair(normalizePair(info.row, info.col))}
+                  onHover={info => setHoverPair(pairSelection(info ? normalizePair(info.row, info.col) : null))}
+                  onClick={info => setSelectedPairIds(pairSelection(normalizePair(info.row, info.col)))}
                   ariaLabel="Protein domain similarity matrix"
                 />
-                <div style={{ marginTop: '0.5rem', fontSize: '0.75rem', color: colors.textMuted }}>
+                <div data-testid="protein-domain-pair-summary" style={{ marginTop: '0.5rem', fontSize: '0.75rem', color: colors.textMuted }}>
                   {activePairDetails ? (
                     <>
                       <span style={{ color: colors.text }}>{activePairDetails.aPhage.name}</span> ↔{' '}
