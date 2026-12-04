@@ -54,6 +54,69 @@ function deferred<T>() {
 }
 
 describe('composable captured experiments', () => {
+  it('carries region coordinates, dated-tree skyline and growth uncertainty through complete browser/native archives', async () => {
+    const { createRegionComparisonExperiment } = await import('../../comparison/src/region-comparison-experiment');
+    const { createDatedTreeRecord, fitDatedTree } = await import('../../core/src/analysis/strict-clock');
+    const { createSkylineExperiment } = await import('../../core/src/analysis/coalescent-skyline');
+    const { DEFAULT_GROWTH_CONDITIONS, resolveGrowthOptions } = await import('../../core/src/analysis/growth-inference');
+    const { profileGrowthDataset } = await import('../../core/src/analysis/growth-profile');
+    const region = await createRegionComparisonExperiment({ name: 'left.fa', text: '>LEFT\nCCCTTACGTAAA\n' },
+      { name: 'right.fa', text: '>RIGHT\nGGGTTAGCGTTT\n' }, {
+        regionA: { start: 3, end: 9, strand: '-' }, regionB: { start: 3, end: 10, strand: '-' },
+      });
+    const chronology = {
+      format: 'phage-explorer-temporal-signal' as const, version: 1 as const, name: 'Analytical serial quartet',
+      source: { kind: 'demo' as const, description: 'Hand-derived synthetic chronology, not biological evidence', reference: null, license: 'CC0' },
+      tree: { newick: '((A:.02,B:.04)X:.08,(C:.03,D:.05)Y:.11)R;', units: 'substitutions/site' as const,
+        inferredWithoutDates: true as const, method: 'Exact rate 0.01 fixture', rooting: 'Known fixture root',
+        alignmentProvenance: 'Explicit synthetic branches' },
+      samples: ['A', 'B', 'C', 'D'].map((id, index) => ({ id, accession: null, collectionDate: 2000 + index * 2,
+        dateSource: 'Exact synthetic year', permutationGroup: null })),
+    };
+    const parent = await createDatedTreeRecord(chronology, fitDatedTree(chronology));
+    const skyline = await createSkylineExperiment(serializeAnalysisRecord(parent));
+    const growth = await profileGrowthDataset({
+      format: 'phage-explorer-growth', version: 1, name: 'No susceptible cells control',
+      source: { kind: 'demo', description: 'Exact constant-PFU control, not measured data', reference: null },
+      conditions: { ...DEFAULT_GROWTH_CONDITIONS, initialBacteria: 0, initialPhage: 1000 },
+      observations: [0, 5, 10, 20, 40, 80].map(timeMin => ({ timeMin, type: 'PFU', value: 1000, sigma: .03 })),
+    }, resolveGrowthOptions({ freeParameters: ['burstSize'], starts: 1, seed: 0 }), 'burstSize');
+    const records = [region.record, skyline.record, growth.record, growth.profileRecord];
+    const originals = records.map(record => '\uFEFF\n' + JSON.stringify(record, null, 1) + '\r\n');
+    const plan = serializeCommandPlan({ format: 'phage-explorer-command-plan', version: 1,
+      name: 'Integrated region, chronology and uncertainty', context: { bundle: null },
+      commands: originals.map(recordJson => ({ actionId, parameters: { recordJson } })) });
+    const browser = await executeResearchRequest({ type: 'plan-record', content: plan });
+    if (browser.type !== 'plan-recorded') throw new Error('Expected browser-host recording');
+    const native = await runTerminalResearchWorker({ type: 'record', content: plan, captureResults: true }, signal());
+    if (native.type !== 'recorded') throw new Error('Expected native recording');
+    assert.equal(native.tapeJson, browser.result.tapeJson);
+    assert.equal(native.allResultsJson, browser.result.allResultsJson);
+    const replay = await replayResearchTape(native.tapeJson, { repetitions: 2, captureResults: true });
+    const archive = await parseWorkflowResults(replay.allResultsJson!);
+    assert.deepEqual(archive.records, records);
+    assert.deepEqual(parseCommandTape(archive.tapeJson).commands.map(command => command.parameters),
+      originals.map(recordJson => ({ recordJson })));
+    assert.deepEqual(workflowResultIndex(archive.tapeJson, 2).map(row => row.analysis!.resultId),
+      [...records, ...records].map(record => record.resultId));
+    assert.equal(replay.report.completed, 8); assert.equal(replay.report.lastAnalysisExecution, 8);
+    assert.equal(replay.lastAnalysis!.method.id, 'mechanistic-growth-profile');
+    assert.equal(replay.lastAnalysis!.parameters.baselineResultId, growth.record.resultId);
+    assert.equal(region.result.stats.distance, 1);
+    assert.deepEqual(region.result.runs.map(run => [run.sourceStartA, run.sourceEndA]), [[6, 9], [6, 6], [3, 6]]);
+    assert.deepEqual(skyline.result.groups.map(group => group.populationScaleYears), [5, 7, 8]);
+    assert.equal(growth.result.sensitivityRank, 0); assert.equal(growth.profile.interval95, null);
+    const checked = await runTerminalResearchWorker({ type: 'replay-results', content: replay.allResultsJson! }, signal());
+    if (checked.type !== 'results-replayed') throw new Error('Expected complete native verification');
+    assert.equal(checked.archiveJson, replay.allResultsJson);
+    const forged = structuredClone(region.record);
+    (forged.fields.comparison.value as { stats: { distance: number } }).stats.distance = 0;
+    const badPlan = JSON.parse(plan) as CommandPlan;
+    badPlan.commands[0].parameters = { recordJson: serializeAnalysisRecord(await createAnalysisRecord(forged)) };
+    await assert.rejects(runTerminalResearchWorker({ type: 'record', content: serializeCommandPlan(badPlan), captureResults: true }, signal()),
+      /Step 1.*Recomputed region/);
+  }, 30000);
+
   it('records unrelated self-contained methods and replays their complete evidence in browser and native hosts without imported genomes', async () => {
     const f = await fixtures();
     const reviewed = await executeResearchRequest({ type: 'plan-review', content: f.content });

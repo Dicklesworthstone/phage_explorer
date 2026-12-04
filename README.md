@@ -2134,6 +2134,16 @@ selecting or importing a genome. Each step carries the full original
 combine a protein-guided codon comparison with annotated-CDS codon bias, retaining
 each experiment's own sequences, annotations, parameters and evidence.
 
+Captured steps also support selected-region genome comparisons, conditional
+coalescent skylines, and mechanistic growth fits and likelihood profiles. Region
+replay reparses both full original sources and preserves interval strands and
+source-coordinate maps. Skyline replay recomputes its complete dating parent;
+growth-profile replay recomputes both the baseline fit and the requested profile,
+retaining censoring, declared initial infected cohorts and unavailable uncertainty.
+Region and skyline records offer TSV through `workflow replay-experiment`;
+mechanistic growth fits and profiles retain complete JSON. These methods can share
+one browser/native tape and complete results archive without a selected genome.
+
 In **Saved research workflows**, use **Open standalone experiment JSON** to open
 a producer's exported result. For a recording, choose **Start workflow recording**,
 then **Run and record captured experiment**. Open and record further experiments

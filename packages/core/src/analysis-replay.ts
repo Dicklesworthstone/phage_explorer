@@ -113,6 +113,14 @@ export async function replayAnalysisRecord(
   } else if (saved.method.id === 'extracellular-pfu-growth') {
     const { replayGrowthCurveRecord, exportGrowthCurveTsv } = await import('./analysis/one-step-growth');
     fresh = await replayGrowthCurveRecord(content); table = exportGrowthCurveTsv;
+  } else if (saved.method.id === 'mechanistic-growth-fit') {
+    const { replayGrowthRecord } = await import('./analysis/growth-inference');
+    fresh = (await replayGrowthRecord(content)).record;
+  } else if (saved.method.id === 'mechanistic-growth-profile') {
+    const { replayGrowthProfile } = await import('./analysis/growth-profile');
+    // The fitter also returns its baseline as .record. Preserve the requested
+    // profile and its complete uncertainty/identifiability evidence instead.
+    fresh = (await replayGrowthProfile(content)).profileRecord;
   } else if (saved.method.id === 'plaque-count-growth') {
     const { replayPlaqueGrowthRecord, exportPlaqueGrowthTsv } = await import('./analysis/plaque-growth');
     fresh = await replayPlaqueGrowthRecord(content); table = exportPlaqueGrowthTsv;
@@ -179,6 +187,11 @@ export async function replayAnalysisRecord(
   } else if (saved.method.id === 'genome-comparison') {
     const { replayGenomeComparisonExperiment } = await import('../../comparison/src/comparison-experiment');
     fresh = (await replayGenomeComparisonExperiment(content)).record;
+  } else if (saved.method.id === 'genome-region-comparison') {
+    const { replayRegionComparisonExperiment, exportRegionComparisonTsv } = await import('../../comparison/src/region-comparison-experiment');
+    const experiment = await replayRegionComparisonExperiment(content);
+    fresh = experiment.record;
+    table = () => exportRegionComparisonTsv(experiment);
   } else if (saved.method.id === 'alignment-pangenome') {
     const { replayAlignmentPangenome } = await import('./analysis/alignment-pangenome');
     fresh = (await replayAlignmentPangenome(content)).record;
@@ -202,6 +215,10 @@ export async function replayAnalysisRecord(
     // The linked replay also returns its temporal parent as .record.
     // Verify/export the requested clock result, retaining its complete lineage.
     fresh = (await replayRootedDatingExperiment(content)).datingRecord;
+  } else if (saved.method.id === 'conditional-coalescent-skyline') {
+    const { replaySkylineExperiment, exportSkylineTsv } = await import('./analysis/coalescent-skyline');
+    fresh = (await replaySkylineExperiment(content)).record;
+    table = exportSkylineTsv;
   } else if (saved.method.id === 'ancestral-jc69' || saved.method.id === 'ancestral-reversible-dna') {
     const { replayAncestralRecord } = await import('./analysis/ancestral-reconstruction');
     fresh = (await replayAncestralRecord(content)).record;

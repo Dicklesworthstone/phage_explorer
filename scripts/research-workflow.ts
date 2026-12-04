@@ -410,12 +410,14 @@ replay-experiment accepts self/pairwise dot-plot, restriction-digest, portable
 GC-skew v2, linear/circular exact-repeat-pairs, RNA maximum-pairing intervals,
 attachment integration, declared prophage excision, mosaic reference-similarity, annotation-order synteny, aligned-DNA site compatibility, sourced spacer-comparison, reference protein-structure,
 supplied protein-alignment diversity, aligned-codon dN/dS, abundance CLR/NMF,
-complete genome comparisons, alignment pangenomes (including captured CDS),
+complete genome and selected-region comparisons, alignment pangenomes (including captured CDS),
 aligned-DNA and pangenome-backed neighbor-joining phylogenies, explicit outgroup
-rooting, direct/linked temporal diagnostics and strict-clock dating, direct
+rooting, direct/linked temporal diagnostics and strict-clock dating, conditional
+dated-tree skylines, direct
 JC69/reversible and linked ancestral reconstruction, reference-codon adaptation
 (count tables and source-backed corpora), Non-B DNA motifs,
-plaque-count-growth, corrected-PFU growth, measured inactivation and measured
+plaque-count-growth, corrected-PFU growth, mechanistic growth fits and likelihood
+profiles, measured inactivation and measured
 epistasis-assay JSON. Measured epistasis TSV retains the supplied assay units,
 scale, replicate design, source declarations and unavailable contrasts. Method-2
 assays export both pairwise and third-order contrasts with an explicit order
@@ -436,6 +438,13 @@ Aligned-site compatibility TSV contains every compared pair and original alignme
 coordinates; use the alignment-compatibility command's sites export for excluded columns.
 Synteny TSV exports every annotation-order block; JSON retains all input rows,
 matrix cells, blocks, spans and limitations for the browser synteny workspace.
+Region-comparison TSV retains original source identities, explicit interval strands,
+every alignment run and mapped source coordinates. Skyline TSV retains every
+conditional lineage-exposure group and its verified dating parent. Mechanistic
+growth fits and likelihood profiles export complete JSON, including quantified
+or censored observations, fixed initial infected cohorts, nonidentifiability and
+unavailable uncertainty. Profile replay retains the profile itself and its
+recomputed baseline identity; it never substitutes the simpler baseline fit.
 These records may be produced by the terminal or
 exported by the browser. Pairwise replay preserves both ordered row/Y and column/X
 inputs, sampled coordinates and independent coverage. It recomputes embedded inputs/settings with the same core

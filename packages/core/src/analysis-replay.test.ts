@@ -9,6 +9,10 @@ import { createRootedDatingExperiment, createRootedTemporalExperiment, type Root
 import { analyzeTemporalSignal, createTemporalRecord, type TemporalDataset, type TemporalRegression } from './analysis/temporal-signal';
 import { createDatedTreeRecord, fitDatedTree, type DatedTreeResult, type DatingOptions } from './analysis/strict-clock';
 import { createAncestralRecord, reconstructAncestors, type AncestralDataset, type AncestralResult } from './analysis/ancestral-reconstruction';
+import { createRegionComparisonExperiment, type RegionComparisonResult } from '../../comparison/src/region-comparison-experiment';
+import { createSkylineExperiment, type SkylineResult } from './analysis/coalescent-skyline';
+import { DEFAULT_GROWTH_CONDITIONS, resolveGrowthOptions, type GrowthDataset, type GrowthFitResult } from './analysis/growth-inference';
+import { profileGrowthDataset, type GrowthProfileResult } from './analysis/growth-profile';
 
 // These imports stay relative to production modules. No comparison barrel,
 // external package or existing test file is needed to exercise this boundary.
@@ -102,6 +106,120 @@ async function verify(record: AnalysisRecord): Promise<AnalysisRecord> {
   assert.equal(replay.exportText, serializeAnalysisRecord(record));
   return replay.record;
 }
+
+describe('complete region, skyline and mechanistic growth replay', () => {
+  it('reimports both complete sources and preserves reverse-strand edit coordinates in JSON and TSV', async () => {
+    const left = { name: 'left.fa', text: '\uFEFF>LEFT private source\r\nCCCTTACGTAAA\r\n' };
+    const right = { name: 'right.fa', text: '>RIGHT\nGGGTTAGCGTTT\n' };
+    const original = await createRegionComparisonExperiment(left, right, {
+      regionA: { start: 3, end: 9, strand: '-' }, regionB: { start: 3, end: 10, strand: '-' },
+    });
+    const submitted = '\uFEFF\n' + serializeAnalysisRecord(original.record) + '\r\n';
+    const replay = await replayAnalysisRecord(submitted, 'tsv');
+    assert.deepEqual(replay.record, original.record);
+    assert.deepEqual(replay.record.inputs.map(input => input.data), [left, right]);
+    assert.deepEqual(replay.formats, ['json', 'tsv']);
+    assert.equal(replay.inputSha256, createHash('sha256').update(submitted).digest('hex'));
+    const result = replay.record.fields.comparison.value as unknown as RegionComparisonResult;
+    // Reverse-complemented selected intervals are ACGTAA and ACGCTAA: one
+    // insertion at source-A interbase 6, spanning source-B positions [6,7).
+    assert.equal(result.alignedA, 'ACG-TAA'); assert.equal(result.alignedB, 'ACGCTAA');
+    assert.equal(result.stats.distance, 1);
+    assert.deepEqual(result.runs.map(run => [run.sourceStartA, run.sourceEndA, run.sourceStartB, run.sourceEndB]),
+      [[6, 9, 7, 10], [6, 6, 6, 7], [3, 6, 3, 6]]);
+    assert.ok(replay.exportText!.includes('insertion\t3\t3\t3\t4\t6\t6\t-\t6\t7\t-\t1\n'));
+    assert.ok(replay.exportText!.includes(original.record.resultId));
+    const forged = structuredClone(original.record);
+    (forged.fields.comparison.value as unknown as RegionComparisonResult).runs[1].sourceStartA = 5;
+    const content = serializeAnalysisRecord(await rehash(forged));
+    await parseAnalysisRecord(content);
+    await assert.rejects(replayAnalysisRecord(content), /Recomputed region/);
+  });
+
+  it('replays skyline chronology before exporting conditional lineage exposure and retains its exact parent', async () => {
+    const data = datedFixture();
+    const parent = await createDatedTreeRecord(data, fitDatedTree(data));
+    const original = await createSkylineExperiment(serializeAnalysisRecord(parent));
+    const replay = await replayAnalysisRecord(serializeAnalysisRecord(original.record), 'tsv');
+    assert.deepEqual(replay.record, original.record);
+    assert.deepEqual(replay.formats, ['json', 'tsv']);
+    assert.deepEqual(replay.record.inputs[0].data, analysisJson(parent));
+    const result = replay.record.fields.skyline.value as unknown as SkylineResult;
+    // Serial quartet chronology gives lineage-pair exposures 5, 7 and 8
+    // years, each with one coalescence; the fitted quantity is Ne*g, not Ne.
+    assert.deepEqual(result.groups.map(group => group.populationScaleYears), [5, 7, 8]);
+    assert.equal(result.units, 'years'); assert.equal(result.scale, 'Ne-times-generation-time');
+    assert.equal(result.uncertainty, 'not-estimated'); assert.equal(result.coalescentModelValidated, false);
+    const rows = replay.exportText!.trim().split('\n').map(row => row.split('\t'));
+    assert.equal(rows.length, 4);
+    assert.equal(rows[0][7], 'Ne_times_generation_time_years');
+    assert.deepEqual(rows.slice(1).map(row => Number(row[7])), [5, 7, 8]);
+    assert.ok(rows.slice(1).every(row => row[10] === parent.resultId && row[11] === original.record.resultId));
+    const forged = structuredClone(original.record);
+    (forged.fields.skyline.value as unknown as SkylineResult).groups[0].populationScaleYears = 500;
+    const content = serializeAnalysisRecord(await rehash(forged));
+    await parseAnalysisRecord(content);
+    await assert.rejects(replayAnalysisRecord(content), /Recomputed dated-tree skyline/);
+  });
+
+  for (const initialCohort of [false, true]) for (const censored of [false, true]) {
+    it(`recomputes ${initialCohort ? 'infected-cohort' : 'uninfected'} growth and its ${censored ? 'censored' : 'quantified'} likelihood profile as distinct complete records`, async () => {
+      const dataset: GrowthDataset = {
+        format: 'phage-explorer-growth', version: 1, name: 'Independent analytical growth control',
+        source: { kind: 'demo', description: 'Closed-form stage-one cohort control; not experimental observations', reference: null },
+        conditions: { ...DEFAULT_GROWTH_CONDITIONS, initialBacteria: 0, initialPhage: 1000,
+          ...(initialCohort ? { initialInfected: 100 } : {}), stages: 1 },
+        // With no susceptible cells, I(t)=100 exp(-t/20) and P(t)=1000+
+        // 3500(1-exp(-t/20)). Without a cohort, P(t)=1000 independently
+        // of every infection parameter, so an identifiable fit is impossible.
+        observations: [0, 5, 10, 20, 40, 80].map(timeMin => ({ timeMin, type: 'PFU',
+          value: censored && timeMin === 0 ? 1001 : 1000 + (initialCohort ? 3500 * (1 - Math.exp(-timeMin / 20)) : 0),
+          sigma: .03, ...(censored && timeMin === 0 ? { censoring: 'left' as const } : {}) })),
+      };
+      const fit = await profileGrowthDataset(dataset, resolveGrowthOptions({
+        initial: { adsorptionRate: 2e-9, latentPeriod: 20, burstSize: 30 },
+        freeParameters: ['burstSize'], starts: 1, seed: 0,
+      }), 'burstSize');
+      const version = String(1 + Number(censored) + 2 * Number(initialCohort));
+      assert.equal(fit.record.method.version, version); assert.equal(fit.profileRecord.method.version, version);
+      const replayedFit = await verify(fit.record);
+      const replayedProfile = await verify(fit.profileRecord);
+      assert.notEqual(replayedFit.resultId, replayedProfile.resultId);
+      assert.equal(replayedProfile.method.id, 'mechanistic-growth-profile');
+      assert.equal(replayedProfile.parameters.baselineResultId, replayedFit.resultId);
+      assert.deepEqual(replayedFit.inputs[0].data, dataset);
+      const result = replayedFit.fields.fit.value as unknown as GrowthFitResult;
+      const profile = replayedProfile.fields.profile.value as unknown as GrowthProfileResult;
+      assert.equal(profile.baselineResultId, replayedFit.resultId);
+      if (initialCohort) {
+        close(result.parameters.burstSize, 35, 1e-4);
+        assert.equal(result.sensitivityRank, 1);
+        assert.ok(profile.interval95 && profile.interval95[0] < 35 && profile.interval95[1] > 35);
+      } else {
+        assert.equal(result.sensitivityRank, 0);
+        assert.equal(result.estimates.burstSize.interval95, null);
+        assert.equal(profile.interval95, null);
+        assert.equal(profile.lower.status, 'range-limit'); assert.equal(profile.upper.status, 'range-limit');
+      }
+      if (censored) {
+        assert.equal(result.censoring!.censoredObservations, 1);
+        assert.equal(result.estimates.burstSize.interval95, null);
+        assert.equal(result.residuals[0].standardizedResidual, null);
+      }
+      const changedFit = structuredClone(replayedFit);
+      (changedFit.fields.fit.value as unknown as GrowthFitResult).parameters.burstSize += 1;
+      const forgedFit = serializeAnalysisRecord(await rehash(changedFit));
+      await parseAnalysisRecord(forgedFit);
+      await assert.rejects(replayAnalysisRecord(forgedFit), /Fresh growth fit differs/);
+      const changedProfile = structuredClone(replayedProfile);
+      (changedProfile.fields.profile.value as unknown as GrowthProfileResult).baselineObjective += 1;
+      const forgedProfile = serializeAnalysisRecord(await rehash(changedProfile));
+      await parseAnalysisRecord(forgedProfile);
+      await assert.rejects(replayAnalysisRecord(forgedProfile), /Fresh growth profile differs/);
+      await assert.rejects(replayAnalysisRecord(serializeAnalysisRecord(fit.profileRecord), 'tsv'), /TSV export is not defined/);
+    }, 30000);
+  }
+});
 
 describe('standalone phylogenetic experiment replay', () => {
   it('recomputes the complete captured alignment, root, dates, clock and ancestral handoff', async () => {
