@@ -66,6 +66,15 @@ export function AnalysisMenuOverlay({ onClose }: MenuOverlayProps): React.ReactE
           minLevel: 'novice',
         },
         {
+          id: 'analysis-composition-islands',
+          label: 'Composition-island Evidence',
+          description: 'Complete GC regions, reference similarities, feature overlaps and exports',
+          icon: '🧬',
+          shortcut: 'F5',
+          action: () => openOverlay('hgt'),
+          minLevel: 'novice',
+        },
+        {
           id: 'analysis-diff',
           label: 'Toggle Diff vs Reference',
           description: 'Enable/disable diff mode against reference phage',

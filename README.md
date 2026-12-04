@@ -164,7 +164,7 @@ The full web experience is live at **https://phage-explorer.org**. It includes:
 
 - **3D Structure Viewer** — Real PDB/mmCIF structures fetched live from RCSB and rendered with Three.js; 23 of 24 phages have catalog PDB IDs, the rest show an empty state
 - **Interactive Sequence Grid** — Color-coded DNA/amino acid display with smooth scrolling
-- **30+ Analysis Overlays** — GC skew, dot plots, Hilbert curves, HGT detection, synteny, and more
+- **30+ Analysis Overlays** — GC skew, dot plots, Hilbert curves, composition-island evidence, synteny, and more
 - **WASM-Accelerated** — Rust-compiled sequence operations (translation, k-mer counting, MinHash) for fast in-browser analysis
 - **Mobile-Friendly** — Touch gestures, bottom sheets, haptic feedback
 
@@ -1191,7 +1191,7 @@ fallback. Measured speedups are in the table under this one.
 | Hilbert curve raster, CGR counts | Hilbert atlas, chaos game fractal | `renderHilbert`, `computeCGR` |
 | Codon usage counting | Codon bias, tRNA adaptation | Inline codon loop |
 | Palindrome and tandem-repeat detection | Repeats overlay (≤120 kb) | JS scanner |
-| MinHash signatures and Jaccard | HGT donor inference | Exact k=15 set Jaccard |
+| MinHash signatures and Jaccard | Similarity sketches and benchmark tools | JS MinHash implementations |
 | Levenshtein distance | Edit-distance comparison | JS dynamic programming |
 | Spatial-hash bond detection, functional groups | 3D structure loading (≥2000 atoms) | JS neighbour search |
 
@@ -1250,7 +1250,10 @@ Genomic sequence operations can dominate CPU time on large phage genomes. The `w
 
 1. Codon counting across every CDS, feeding codon bias and tRNA adaptation
 2. K-mer extraction and counting for dot plots, Hilbert curves, and phylogenetic signatures
-3. MinHash signature comparison for HGT donor inference against the reference panel
+3. MinHash signatures for sequence-similarity previews and shared sketch caches
+
+Composition-island evidence uses exact canonical DNA k-mer sets with fixed
+settings in both interfaces. Its results do not depend on WASM availability.
 
 Translation itself runs in TypeScript (`packages/core/src/codons.ts`); the Rust
 translation entry points are not called.
@@ -1671,7 +1674,7 @@ above is what a build produces today.
 |----------|----------|
 | **Sequence** | GC Skew, Complexity, Bendability, Promoter, Repeats, K-mer Anomaly |
 | **Visualization** | CGR Fractal, Hilbert Curve, Dot Plot, Phase Portrait, Logo Plot |
-| **Genomic** | HGT Detection, CRISPR Systems, Non-B DNA, Prophage Excision |
+| **Genomic** | Composition-island Evidence, CRISPR Systems, Non-B DNA, Prophage Excision |
 | **Protein** | Codon Bias, RNA Structure, Fold Viewer (ESM2 with k-mer fallback), Pfam Domains |
 | **Ecology** | Host Tropism (precomputed trigram), Defense Arms Race, Cocktail Compatibility, AMG Pathways (conservative KEGG mappings) |
 | **Simulation** | All 7 interactive simulations |
@@ -1778,6 +1781,65 @@ Output files are created with exclusive access and mode `0600`; existing paths
 are preserved. The method supports 1–5,000,000 DNA bases, arms of 4–256 bases,
 gaps up to 100,000 bases and at most 20,000 retained pairs. Exhausting the fixed
 comparison budget fails the run rather than accepting a partial computation.
+
+### Reproducible composition-island evidence
+
+Open **Composition-island evidence** from the browser command palette (`Alt+H`),
+or press **F5** in the terminal. The terminal also exposes it in the Analysis
+menu and command palette. This workbench replaces the earlier HGT passport with
+measured sequence-composition candidates and explicit reference comparisons.
+
+The browser can capture the current genome and repository panel, import captured
+input JSON, or replay a complete experiment. The terminal captures the complete
+accepted genome and its current reference panel. Both retain query annotations,
+the exact supplied reference slices, source ranges and excluded-reference
+reasons. Repository panels omit the selected query and apply bounded reference
+budgets; the source-coverage view shows which bases and references were actually
+included. Input JSON can supply complete private references within those budgets.
+
+The calculation samples complete linear windows with an end-anchored final
+window, counts resolved A/C/G/T, and computes descriptive GC z scores across
+eligible windows. Identical GC windows have zero variance and produce no
+candidates. Thresholded windows are merged, then each candidate's GC is counted
+from its actual union of bases. Feature overlaps use the real half-open annotation
+segments, including joins; touching boundaries and gaps do not become overlaps.
+Circular end-to-start windows are not searched.
+
+Reference evidence uses exact strand-independent canonical DNA k-mers with the
+same k in both interfaces. Each comparison reports shared and distinct word
+counts, Jaccard overlap, and query/reference containment with explicit
+denominators. Equal best scores remain unresolved. Zero overlap, missing usable
+words and below-threshold evidence remain distinguishable; none supplies a
+donor assignment. The display limit controls only the initially shown rows:
+every usable reference comparison remains in the accepted record and export.
+
+In the terminal, **P** edits the seven displayed parameters, **R** reruns,
+**Tab** selects regions/windows/references/features/coverage, and arrows or
+page keys inspect all rows. **J** exports the experiment, **T** the complete
+numerical TSV and **I** the captured input JSON. **Esc** cancels active work or
+returns to the genome. Files must use new paths and are created with mode `0600`.
+Browser settings and export controls provide the same numerical evidence.
+Cancellation or rejected replacements preserve accepted evidence; source changes
+retire stale work and exports.
+
+Complete JSON retains the source sequences, annotations, settings, attribution,
+all numerical fields and content identities. TSV includes baseline GC counts,
+window mean/standard deviation, every window and candidate region, all reference
+comparisons, actual feature segments, annotation hints, source attribution and
+ranges, exclusions and work counts. Replay recomputes every recorded field,
+including through captured research workflows or the native dispatcher:
+
+```bash
+phage-explorer workflow replay-experiment --input composition-islands.json \
+  --format tsv --output verified-composition-islands.tsv
+```
+
+Composition deviation and sequence similarity do not establish horizontal
+transfer, a donor, transfer direction, mechanism or age. Window z scores are
+descriptive scores, not p-values; candidate edges are window unions, not inferred
+biological breakpoints. Limits are 30 references, 5,000,000 total supplied bases,
+5,000 windows and 50,000,000 scan/comparison operations. Budget exhaustion fails
+explicitly without accepting a partial result.
 
 ### Reproducible periodicity analysis
 

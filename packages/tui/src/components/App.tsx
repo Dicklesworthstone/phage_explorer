@@ -60,7 +60,7 @@ import { ModuleOverlay } from './ModuleOverlay';
 import { FoldQuickview } from './FoldQuickview';
 import { HGTOverlay } from './HGTOverlay';
 import { BiasDecompositionOverlay } from './BiasDecompositionOverlay';
-import { analyzeHGTProvenance, analyzeTailFiberTropism } from '@phage-explorer/comparison';
+import { analyzeTailFiberTropism } from '@phage-explorer/comparison';
 import type { FoldEmbedding, StructuralConstraintReport, MosaicDataset, MosaicSequenceInput, PhageSummary, PhageFull, SelectedCdsSource } from '@phage-explorer/core';
 import { analyzeStructuralConstraints, MOSAIC_LIMITS } from '@phage-explorer/core';
 import { reconstructCdsReference } from '../../../core/src/analysis/cds-consequences';
@@ -182,7 +182,6 @@ export interface TerminalOverlayCacheEntry {
   repository: PhageRepository;
   sequence: string;
   phageJson: string;
-  refVersion: number;
   data: Record<string, unknown>;
 }
 export function matchesTerminalOverlaySource(
@@ -269,10 +268,8 @@ export function App({ repository, foldEmbeddings = [], navigation: suppliedNavig
     repository: PhageRepository; phages: PhageSummary[]; index: number;
     phage: PhageFull; sequence: string; phageJson: string;
   } | null>(null);
-  const referenceSketchesRef = React.useRef<Record<string, string>>({});
   const mosaicReferencesRef = React.useRef<{ repository: PhageRepository; phages: PhageSummary[]; records: MosaicSequenceInput[];
     excluded: MosaicDataset['excludedReferences'] } | null>(null);
-  const referenceVersionRef = React.useRef(0);
   const [referenceVersion, setReferenceVersion] = useState(0);
 
   // Store state
@@ -492,37 +489,30 @@ export function App({ repository, foldEmbeddings = [], navigation: suppliedNavig
     return () => { cancelled = true; };
   }, [repository, setPhages, setError]);
 
-  // Preload reference sketches (lightweight sampled genomes) for donor inference in HGT tracer
+  // Capture bounded reference slices with explicit source ranges for the owned
+  // mosaic and composition-island workers.
   useEffect(() => {
     if (phages.length === 0) return;
-    if (mosaicReferencesRef.current?.repository === repository && mosaicReferencesRef.current.phages === phages
-      && Object.keys(referenceSketchesRef.current).length > 0) return;
+    if (mosaicReferencesRef.current?.repository === repository && mosaicReferencesRef.current.phages === phages) return;
     let cancelled = false;
     const load = async () => {
       try {
-        const sampleSequence = (seq: string): string => {
-          // Take a contiguous slice to preserve k-mers for HGT analysis.
-          // Cap at 200k to cover most phages (T4 is ~169k) while limiting memory.
-          return seq.substring(0, 200_000);
-        };
-
         const entries = await Promise.all(
-          phages.slice(0, 50).map(async (p): Promise<{ label: string; sketch: string; input: MosaicSequenceInput }
+          phages.slice(0, 50).map(async (p): Promise<{ input: MosaicSequenceInput }
             | { excluded: MosaicDataset['excludedReferences'][number] }> => {
             const label = `${p.name ?? `phage-${p.id}`} (${p.host ?? 'unknown host'}) #${p.id}`;
             try {
               const len = await repository.getFullGenomeLength(p.id);
-              const seq = await repository.getSequenceWindow(p.id, 0, Math.min(len, 200_000));
+              const seq = await repository.getSequenceWindow(p.id, 0, Math.min(len, 150_000));
               if (!Number.isSafeInteger(len) || len < seq.length || !seq.length || /[^ACGTRYSWKMBDHVN]/i.test(seq)) {
                 throw new Error('Reference sequence or length is unavailable.');
               }
-              const sketch = sampleSequence(seq);
               const input: MosaicSequenceInput = { id: `phage-${p.id}`, label, accession: p.accession || null,
-                sequence: sketch.slice(0, 150_000), source: p.localGenome ? 'local' : 'catalog',
+                sequence: seq, source: p.localGenome ? 'local' : 'catalog',
                 sourceDescription: 'Contiguous terminal repository snapshot; source range is recorded explicitly.',
                 sourceReference: p.localGenome ? null : p.accession || null, sourceLicense: null,
                 sourceStart: 0, sourceLength: len };
-              return { label, sketch, input };
+              return { input };
             } catch {
               // One missing shard must not prevent useful references from being
               // analyzed. Its omission remains part of the exact saved evidence.
@@ -531,18 +521,12 @@ export function App({ repository, foldEmbeddings = [], navigation: suppliedNavig
             }
           })
         );
-        const sketches: Record<string, string> = {};
-        for (const entry of entries) {
-          if ('input' in entry) sketches[entry.label] = entry.sketch;
-        }
         if (!cancelled && currentRepositoryRef.current === repository
           && usePhageStore.getState().phages === phages) {
-          referenceSketchesRef.current = sketches;
           mosaicReferencesRef.current = { repository, phages, records: entries.flatMap(entry => 'input' in entry ? [entry.input] : []),
             excluded: [...entries.flatMap(entry => 'excluded' in entry ? [entry.excluded] : []), ...phages.slice(50).map(p => ({ id: `phage-${p.id}`,
               label: `${p.name ?? `phage-${p.id}`} (${p.host ?? 'unknown host'}) #${p.id}`,
               accession: p.accession || null, reason: 'Not loaded: terminal reference preload is limited to 50 genomes.' }))] };
-          referenceVersionRef.current += 1;
           setReferenceVersion(v => v + 1);
         }
       } catch (err) {
@@ -601,15 +585,9 @@ export function App({ repository, foldEmbeddings = [], navigation: suppliedNavig
             sourceStart: 0, sourceLength: length,
           } });
           
-          // Capture one reference context for every incremental job. A newer
-          // panel is applied after this run finishes, never mixed into its cache.
-          const panel = mosaicReferencesRef.current;
-          const hasReferences = panel?.repository === repository && panel.phages === phages;
-          const analysisReferences = hasReferences ? referenceSketchesRef.current : {};
-          const analysisReferenceVersion = hasReferences ? referenceVersionRef.current : 0;
           const cache = overlayCacheRef.current.get(phage.id);
           
-         if (matchesTerminalOverlaySource(cache, repository, seq, phageJson) && cache.refVersion === analysisReferenceVersion) {
+         if (matchesTerminalOverlaySource(cache, repository, seq, phageJson)) {
              // Refresh LRU order (delete and re-set)
              overlayCacheRef.current.delete(phage.id);
              overlayCacheRef.current.set(phage.id, cache);
@@ -629,7 +607,6 @@ export function App({ repository, foldEmbeddings = [], navigation: suppliedNavig
              { id: 'promoter', label: 'Promoters', fn: () => computePromoterMarks(seq) },
              { id: 'repeats', label: 'Repeats', fn: () => computeRepeatMarks(seq) },
              { id: 'kmerAnomaly', label: 'K-mer Anomaly', fn: () => computeKmerAnomaly(seq) },
-             { id: 'hgt', label: 'HGT Analysis', fn: () => analyzeHGTProvenance(seq, phage.genes ?? [], analysisReferences) },
              {
                id: STRUCTURE_ID,
                label: 'Structural constraints',
@@ -676,7 +653,7 @@ export function App({ repository, foldEmbeddings = [], navigation: suppliedNavig
                }
              }
              overlayCacheRef.current.set(phage.id, { repository, sequence: seq, phageJson,
-               refVersion: analysisReferenceVersion, data: partialData });
+               data: partialData });
              setAnalysisProgress('');
           }
         } else {
@@ -699,48 +676,6 @@ export function App({ repository, foldEmbeddings = [], navigation: suppliedNavig
     loadPhage();
     return () => { cancelled = true; };
   }, [repository, phages, currentPhageIndex, navigation, navigationState.loadRevision, setCurrentPhage, setLoadingPhage, setError, setOverlayData])
-
-  // Recompute donor-contextual overlays once reference sketches have loaded
-  // (or if the current phage was analyzed before sketches were available).
-  useEffect(() => {
-    if (!currentPhage || !sequence || analysisProgress) return;
-    const source = acceptedSourceRef.current;
-    const panel = mosaicReferencesRef.current;
-    const state = usePhageStore.getState();
-    if (!source || currentRepositoryRef.current !== repository || source.repository !== repository
-      || source.phages !== phages || source.index !== currentPhageIndex
-      || source.phage !== currentPhage || source.sequence !== sequence
-      || state.phages !== phages || state.currentPhageIndex !== currentPhageIndex
-      || state.currentPhage !== currentPhage || panel?.repository !== repository || panel.phages !== phages) return;
-    const cached = overlayCacheRef.current.get(currentPhage.id);
-    if (!matchesTerminalOverlaySource(cached, repository, sequence, source.phageJson)
-      || cached.refVersion === referenceVersionRef.current) return;
-
-    const hgtResult = analyzeHGTProvenance(sequence, currentPhage.genes ?? [], referenceSketchesRef.current);
-    const predictions =
-      currentPhage.tropismPredictions?.map(p => ({
-        geneId: p.geneId ?? null,
-        locusTag: p.locusTag ?? null,
-        receptor: p.receptor,
-        confidence: p.confidence,
-        evidence: p.evidence,
-        startPos: currentPhage.genes.find(g => g.id === p.geneId)?.startPos,
-        endPos: currentPhage.genes.find(g => g.id === p.geneId)?.endPos,
-        strand: currentPhage.genes.find(g => g.id === p.geneId)?.strand ?? null,
-        product: currentPhage.genes.find(g => g.id === p.geneId)?.product ?? null,
-      })) ?? [];
-    const tropismResult = analyzeTailFiberTropism(currentPhage, sequence, predictions);
-
-    setOverlayData({
-      hgt: hgtResult,
-      tropism: tropismResult,
-    });
-
-    // Keep the LRU cache consistent so returning to this phage does not
-    // show the pre-sketch result.
-    cached.data = { ...cached.data, hgt: hgtResult, tropism: tropismResult };
-    cached.refVersion = referenceVersionRef.current;
-  }, [repository, currentPhage, currentPhageIndex, phages, sequence, referenceVersion, analysisProgress, setOverlayData]);
 
   // Load diff reference sequence when needed
   useEffect(() => {
@@ -1197,6 +1132,10 @@ export function App({ repository, foldEmbeddings = [], navigation: suppliedNavig
     return <RepeatOverlay source={selectedCdsSource} isCurrentSource={isCurrentCdsSource}
       onClose={() => closeOverlay('repeats')} />;
   }
+  if (activeOverlay === 'hgt') {
+    return <HGTOverlay source={selectedCdsSource} referenceDataset={mosaicDataset} isCurrentSource={isCurrentCdsSource}
+      onClose={() => closeOverlay('hgt')} />;
+  }
 
   // Loading display
   if (phages.length === 0) {
@@ -1411,16 +1350,6 @@ export function App({ repository, foldEmbeddings = [], navigation: suppliedNavig
           marginTop={Math.max(0, Math.floor((terminalRows - 18) / 2))}
         >
           <ModuleOverlay />
-        </Box>
-      )}
-
-      {activeOverlay === 'hgt' && (
-        <Box
-          position="absolute"
-          marginLeft={Math.max(0, Math.floor((terminalCols - 92) / 2))}
-          marginTop={Math.max(0, Math.floor((terminalRows - 24) / 2))}
-        >
-          <HGTOverlay />
         </Box>
       )}
 

@@ -17,6 +17,8 @@ import { parseRNAInterval, parseRNAStructureRecord, exportRNAStructureTsv } from
 import { resolveRNAStructureOptions, RNA_STRUCTURE_LIMITS, type RNAStructureOptions, type RNAStructureAnalysis } from '../packages/core/src/analysis/rna-structure';
 import { MOSAIC_METHOD, parseMosaicDataset, resolveMosaicRadarConfig, exportMosaicTsv,
   type MosaicDataset, type MosaicRadarConfig, type MosaicRadarResult } from '../packages/core/src/analysis/recombination-radar';
+import { COMPOSITION_ISLAND_METHOD, parseCompositionIslandInput, resolveHGTOptions,
+  compositionIslandResultFromRecord } from '../packages/comparison/src/hgt-tracer';
 import { parseProteinReferenceBundle } from '../packages/core/src/protein-reference';
 import { PROTEIN_STRUCTURE_METHOD, PROTEIN_STRUCTURE_LIMITS, resolveProteinStructureOptions,
   proteinStructureResultFromRecord, exportProteinStructureTsv, type ProteinStructureOptions } from '../packages/core/src/analysis/tail-fiber-structure';
@@ -29,7 +31,7 @@ import { ATTACHMENT_LIMITS, resolveAttachmentOptions, exportAttachmentProductsFa
 import { validateTerminalResearchRequest, validateTerminalAnalysis, isTerminalGenomeSummary, terminalAnalysisRequestSha256, terminalAnalysisParametersMatch, terminalSequenceSummary,
   terminalResultsInspection, terminalResultExtraction, terminalMosaicInspection, terminalMosaicRequestSha256, prepareTerminalPeriodicity,
   prepareTerminalAnnotatedCodonBias,
-  parseTerminalExactRepeatSource, terminalExactRepeatRequestSha256, terminalExactRepeatRecordMatches,
+  parseTerminalExactRepeatSource, terminalExactRepeatRequestSha256, terminalExactRepeatRecordMatches, terminalHGTRequestSha256,
   terminalProteinReferenceInspection, terminalProteinStructureRequestSha256, prepareTerminalRNA, terminalRNARequestSha256,
   parseTerminalAttachmentInput, terminalAttachmentRequestSha256, terminalAttachmentRecordMatches, terminalAttachmentSummary,
   type TerminalAnalysis, type TerminalResearchRequest, type TerminalResearchResult,
@@ -848,6 +850,7 @@ export async function runTerminalResearchWorker(request: TerminalResearchRequest
   validateTerminalResearchRequest(request);
   const submitted = structuredClone(request);
   const repeatSource = submitted.type === 'analyze-exact-repeat-source' ? parseTerminalExactRepeatSource(submitted.content) : null;
+  const compositionInput = submitted.type === 'analyze-hgt' ? parseCompositionIslandInput(submitted.content) : null;
   const plan = submitted.type === 'record' ? parseCommandPlan(submitted.content) : null;
   const saved = submitted.type === 'replay-experiment' ? await parseAnalysisRecord(submitted.content.replace(/^\uFEFF/, '')) : null;
   const rnaPrepared = submitted.type === 'inspect-rna' || submitted.type === 'analyze-rna' ? await prepareTerminalRNA(submitted, signal) : null;
@@ -933,6 +936,26 @@ export async function runTerminalResearchWorker(request: TerminalResearchRequest
               throw new Error('Exact repeat output differs from the captured sequence, settings or bounded result structure.');
             }
             finish(value);
+          }).catch(cause => finish(undefined, cause));
+        }
+        else if (value?.type === 'hgt-analyzed' && submitted.type === 'analyze-hgt' && compositionInput
+          && value.inputFileSha256 === tapeSha256 && value.requestSha256 === terminalHGTRequestSha256(submitted)
+          && typeof value.recordJson === 'string' && new TextEncoder().encode(value.recordJson).length <= COMMAND_LIMITS.bytes) {
+          validating = true;
+          void parseAnalysisRecord(value.recordJson).then(record => {
+            abort(signal);
+            const sources = [compositionInput.dataset.query, ...compositionInput.dataset.references];
+            const source = sources.some(item => item.source === 'demo') ? 'demo' : sources.some(item => item.source === 'local') ? 'local'
+              : sources.every(item => item.source === 'catalog') ? 'catalog' : 'external';
+            if (!commandValuesEqual(record.method, COMPOSITION_ISLAND_METHOD) || record.seed !== null
+              || !commandValuesEqual(record.parameters, resolveHGTOptions(submitted.options))
+              || record.inputs.length !== 1 || record.inputs[0].id !== 'composition-input'
+              || record.inputs[0].source !== source || record.inputs[0].accession !== compositionInput.dataset.query.accession
+              || !commandValuesEqual(record.inputs[0].data, compositionInput)) {
+              throw new Error('Composition-island output differs from the captured query, references, annotations or settings.');
+            }
+            compositionIslandResultFromRecord(record);
+            abort(signal); finish(value);
           }).catch(cause => finish(undefined, cause));
         }
         else if (value?.type === 'attachment-analyzed' && (submitted.type === 'analyze-attachment' || submitted.type === 'analyze-excision')

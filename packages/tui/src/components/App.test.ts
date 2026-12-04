@@ -32,7 +32,7 @@ describe('terminal analysis cache source identity', () => {
     genes: [{ id: 1, name: 'first', startPos: 0, endPos: 12, strand: '+', qualifiers: { codon_start: 1 } }],
     tropismPredictions: [{ geneId: 1, receptor: 'LamB', confidence: 0.5, evidence: ['source'] }] };
   const sequence = 'A'.repeat(12000);
-  const entry = (): TerminalOverlayCacheEntry => ({ repository, sequence, phageJson: JSON.stringify(phage), refVersion: 3, data: {} });
+  const entry = (): TerminalOverlayCacheEntry => ({ repository, sequence, phageJson: JSON.stringify(phage), data: {} });
 
   it('retains an unchanged cache hit while rejecting same-length changes between sampled bases', () => {
     const cached = entry();
@@ -64,6 +64,51 @@ describe('terminal analysis cache source identity', () => {
 });
 
 describe('native terminal cache publication', () => {
+
+  it('opens owned composition evidence with the real selected query and excludes it from the reference panel', async () => {
+    const prior = usePhageStore.getState();
+    const imported = await importLocalGenomes({ name: 'composition-cohort.fa', text:
+      '>a_query\n' + 'A'.repeat(8000) + 'G'.repeat(2000) + 'A'.repeat(8000) + '\n>z_reference\n' + 'C'.repeat(2000) + '\n' });
+    const repository = createLocalGenomeRepository(null, imported.genomes);
+    let last = '', inputReady = false;
+    const stdout = Object.assign(new Writable({ write(chunk, _encoding, done) {
+      last = stripVTControlCharacters(chunk.toString()); done();
+    } }), { columns: 100, rows: 30 });
+    const stdin = Object.assign(new PassThrough(), { isTTY: true, setRawMode() { inputReady = true; }, ref() {}, unref() {} });
+    usePhageStore.setState({ phages: [], currentPhage: null, currentPhageIndex: 0, overlays: [], overlayData: {},
+      error: null, isLoadingPhage: false, show3DModel: false, model3DFullscreen: false, diffEnabled: false,
+      experienceLevel: 'novice', viewMode: 'dna', readingFrame: 0, scrollPosition: 0, quitConfirmPending: false });
+    const ui = render(React.createElement(App, { repository }), {
+      stdout: stdout as unknown as NodeJS.WriteStream, stdin: stdin as unknown as NodeJS.ReadStream,
+      stderr: stdout as unknown as NodeJS.WriteStream, debug: true, patchConsole: false, exitOnCtrlC: false,
+    });
+    const wait = async (ready: () => boolean) => {
+      const deadline = Date.now() + 3000;
+      while (!ready()) {
+        if (Date.now() > deadline) throw new Error('Composition app did not reach the expected source state.\n' + last);
+        await new Promise(done => setTimeout(done, 10));
+      }
+      expect(usePhageStore.getState().error).toBeNull();
+    };
+    try {
+      await wait(() => inputReady && !!usePhageStore.getState().overlayData.tropism);
+      expect(usePhageStore.getState().currentPhage?.name).toBe('a_query');
+      expect(usePhageStore.getState().overlayData.hgt).toBeUndefined();
+      stdin.write('\u001b[15~');
+      await wait(() => last.includes('COMPOSITION ISLANDS') && last.includes('1 candidate regions') && last.includes('1/1 usable references'));
+      expect(last).toContain('[8000,10000)');
+      expect(last).toContain('z_reference');
+      expect(last).not.toContain('2/2 usable references');
+      const referenceIndex = usePhageStore.getState().phages.findIndex(phage => phage.name === 'z_reference');
+      expect(referenceIndex).toBeGreaterThanOrEqual(0);
+      usePhageStore.getState().setCurrentPhageIndex(referenceIndex);
+      await wait(() => last.includes('COMPOSITION ISLANDS') && last.includes('0 candidate regions') && last.includes('Genome GC 100.000000%'));
+      expect(usePhageStore.getState().currentPhage?.name).toBe('z_reference');
+      expect(last).not.toContain('[8000,10000)');
+      stdin.write('\u001b');
+      await wait(() => !usePhageStore.getState().overlays.includes('hgt'));
+    } finally { ui.unmount(); await repository.close(); usePhageStore.setState(prior); }
+  }, 10000);
 
   it('lets Escape close structural analysis even when no protein result is available', async () => {
     const prior = usePhageStore.getState();
@@ -273,7 +318,7 @@ describe('terminal GC count evidence', () => {
 });
 
 describe('imported terminal genome views', () => {
-  it('rejects unknown/odd-center palindrome marks and preserves real cached lengths', () => {
+  it('keeps genuine cached palindrome marks separate from full source-owned repeat evidence', () => {
     expect(computeRepeatMarks('NNNNNNNN').positions).toEqual([]);
     expect(computeRepeatMarks('GAANTTC').positions).toEqual([]);
     expect(findTerminalPalindromes('gaattc')).toEqual([{ pos: 1, len: 6 }]);
@@ -283,10 +328,10 @@ describe('imported terminal genome views', () => {
     const saved = usePhageStore.getState();
     try {
       usePhageStore.setState({ overlayData: { repeats: marks } });
-      const rendered = stripVTControlCharacters(renderToString(React.createElement(RepeatOverlay, { sequence: 'GAATTC' }), { columns: 100 }));
-      expect(rendered).toContain('1  len=6');
-      expect(rendered).not.toContain('len=0');
-      expect(rendered).toContain('1-based starts');
+      const rendered = stripVTControlCharacters(renderToString(React.createElement(RepeatOverlay,
+        { source: null, isCurrentSource: () => false, onClose: () => {} }), { columns: 100 }));
+      expect(rendered).toContain('Waiting for the complete accepted genome');
+      expect(rendered).not.toContain('len=6');
     } finally { usePhageStore.setState(saved); }
   });
 

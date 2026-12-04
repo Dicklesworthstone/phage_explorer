@@ -5,7 +5,6 @@
  * using multiple statistical and bioinformatics metrics.
  */
 
-import type { GeneInfo } from '@phage-explorer/core';
 import type { SequenceDiffResult, SequenceDiffStats } from './sequence-diff';
 
 // K-mer analysis results
@@ -296,35 +295,67 @@ export interface GenomicIsland {
   start: number;
   end: number;
   gc: number;
-  zScore: number;
-  genes: GeneInfo[];
-  hallmarks: string[];
-  donors: DonorCandidate[];
-  amelioration: 'recent' | 'intermediate' | 'ancient' | 'unknown';
-}
-
-export interface DonorCandidate {
-  taxon: string;
-  similarity: number;
-  confidence: 'low' | 'medium' | 'high';
-  /** Evidence type: 'kmer' = exact Jaccard, 'minhash' = approximate MinHash Jaccard */
-  evidence: 'kmer' | 'minhash';
-}
-
-export interface PassportStamp {
-  island: GenomicIsland;
-  donor: DonorCandidate | null;
-  donorDistribution: DonorCandidate[];
-  amelioration: GenomicIsland['amelioration'];
-  transferMechanism: 'lysogeny' | 'transduction' | 'conjugation' | 'unknown';
+  gcBases: number;
+  resolvedBases: number;
   gcDelta: number;
-  hallmarks: string[];
+  maxAbsZ: number;
+  /** Indices of the actual above-threshold windows whose union forms this region. */
+  supportingWindows: number[];
+  features: HGTFeatureOverlap[];
+  /** Annotation text only; these are not confirmed mobile-element functions. */
+  annotationHints: string[];
+  validKmerCount: number;
+  distinctKmers: number;
+  referenceStatus: 'matched' | 'ambiguous' | 'below-threshold' | 'no-evidence';
+  closestReference: string | null;
+  tiedReferences: string[];
+  referenceMatches: HGTReferenceMatch[];
+}
+
+export interface HGTReferenceMatch {
+  label: string;
+  sharedKmers: number;
+  queryDistinctKmers: number;
+  referenceDistinctKmers: number;
+  jaccard: number;
+  queryContainment: number;
+  referenceContainment: number;
+}
+
+export interface HGTFeatureOverlap {
+  geneId: number;
+  name: string;
+  product: string | null;
+  type: string | null;
+  /** Intersections with actual annotated parts, never a joined feature's gaps. */
+  segments: Array<{ start: number; end: number }>;
+}
+
+export interface HGTWindow {
+  start: number;
+  end: number;
+  gcBases: number;
+  resolvedBases: number;
+  gc: number | null;
+  zScore: number | null;
+  aboveThreshold: boolean;
 }
 
 export interface HGTAnalysis {
-  genomeGC: number;
+  genomeGC: number | null;
+  genomeGCBases: number;
+  resolvedBases: number;
+  windows: HGTWindow[];
   islands: GenomicIsland[];
-  stamps: PassportStamp[];
+  referencePanel: { supplied: number; usable: number; excluded: Array<{ label: string; reason: string }> };
+  diagnostics: {
+    validWindows: number;
+    meanWindowGC: number | null;
+    windowGCStandardDeviation: number | null;
+    excludedFeatures: Array<{ geneId: number; reason: string }>;
+    comparisonOperations: number;
+    warnings: string[];
+  };
 }
 
 // Resolved insertion/deletion runs in the selected exact global alignment.

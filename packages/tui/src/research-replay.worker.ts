@@ -21,6 +21,8 @@ import { EXACT_REPEAT_METHOD, CIRCULAR_EXACT_REPEAT_METHOD, EXACT_REPEAT_LIMITS,
   validateExactRepeatSourceTopology, type ExactRepeatOptions, type ExactRepeatScan } from '../../core/src/analysis/exact-repeat-pairs';
 import { parseMosaicDataset, resolveMosaicRadarConfig,
   type MosaicDataset, type MosaicRadarConfig } from '../../core/src/analysis/recombination-radar';
+import { COMPOSITION_ISLAND_LIMITS, parseCompositionIslandInput, resolveHGTOptions,
+  type HGTOptions } from '../../comparison/src/hgt-tracer';
 import { parseProteinReferenceBundle, type ProteinReferenceBundle } from '../../core/src/protein-reference';
 import { PROTEIN_STRUCTURE_LIMITS, resolveProteinStructureOptions,
   type ProteinStructureOptions, type ResolvedProteinStructureOptions } from '../../core/src/analysis/tail-fiber-structure';
@@ -502,6 +504,9 @@ export function parseTerminalExactRepeatSource(content: string): TerminalExactRe
 export function terminalExactRepeatRequestSha256(request: { content: string; options: ExactRepeatOptions }): string {
   return hashText(JSON.stringify([request.content, resolveExactRepeatOptions(request.options)]));
 }
+export function terminalHGTRequestSha256(request: { content: string; options: HGTOptions }): string {
+  return hashText(JSON.stringify(analysisJson([request.content, resolveHGTOptions(request.options)])));
+}
 /** Validate bounded transport data without repeating the pair search in the UI. */
 export function terminalExactRepeatRecordMatches(record: AnalysisRecord, source: TerminalExactRepeatSource,
   settings: ExactRepeatOptions): boolean {
@@ -548,6 +553,7 @@ export function terminalExactRepeatRecordMatches(record: AnalysisRecord, source:
   });
 }
 export type TerminalResearchRequest = { type: 'fit-growth'; content: string } |
+  { type: 'analyze-hgt'; content: string; options: HGTOptions } |
   { type: 'analyze-exact-repeat-source'; content: string; options: ExactRepeatOptions } |
   { type: 'analyze-attachment'; content: string; options: AttachmentOptions } |
   { type: 'analyze-excision'; content: string; options: AttachmentOptions } |
@@ -570,6 +576,7 @@ export type TerminalResearchRequest = { type: 'fit-growth'; content: string } |
   { type: 'replay'; content: string; repetitions: number; exportAnalysis: boolean; captureResults?: boolean } |
   { type: 'replay-experiment'; content: string; outputFormat: 'none' | 'json' | 'tsv' | 'fasta' };
 export type TerminalResearchResult = { type: 'growth-fitted'; inputFileSha256: string; recordJson: string } |
+  { type: 'hgt-analyzed'; inputFileSha256: string; requestSha256: string; recordJson: string } |
   { type: 'exact-repeats-analyzed'; inputFileSha256: string; requestSha256: string; recordJson: string } |
   { type: 'attachment-analyzed'; inputFileSha256: string; requestSha256: string; recordJson: string } |
   { type: 'rna-inspected'; report: TerminalRNAInspection } |
@@ -598,7 +605,7 @@ export function validateTerminalResearchRequest(value: unknown): asserts value i
   const allowed = request.type === 'inspect' || request.type === 'inspect-genomes' || request.type === 'inspect-mosaic' || request.type === 'inspect-protein-reference' || request.type === 'record' || request.type === 'replay-results' || request.type === 'inspect-results' || request.type === 'fit-growth' || request.type === 'fit-pfu-growth' || request.type === 'fit-stability' ? ['type', 'content']
     : request.type === 'inspect-rna' ? ['type', 'content', 'contentId', 'geneId']
     : request.type === 'analyze-rna' ? ['type', 'content', 'contentId', 'geneId', 'start', 'end', 'strand', 'options']
-    : request.type === 'analyze-exact-repeat-source' || request.type === 'analyze-mosaic' || request.type === 'analyze-protein-structure' || request.type === 'analyze-attachment' || request.type === 'analyze-excision' ? ['type', 'content', 'options']
+    : request.type === 'analyze-hgt' || request.type === 'analyze-exact-repeat-source' || request.type === 'analyze-mosaic' || request.type === 'analyze-protein-structure' || request.type === 'analyze-attachment' || request.type === 'analyze-excision' ? ['type', 'content', 'options']
     : request.type === 'extract-result' ? ['type', 'content', 'execution'] : request.type === 'analyze-experiment'
     ? ['type', 'content', 'contentId', 'analysis', 'outputFormat'] : request.type === 'replay-experiment'
     ? ['type', 'content', 'outputFormat'] : ['type', 'content', 'repetitions', 'exportAnalysis'];
@@ -609,9 +616,10 @@ export function validateTerminalResearchRequest(value: unknown): asserts value i
     }
   }
   const limit = ['analyze-attachment', 'analyze-excision'].includes(String(request.type)) ? ATTACHMENT_LIMITS.inputBytes
+    : request.type === 'analyze-hgt' ? COMPOSITION_ISLAND_LIMITS.inputBytes
     : ['inspect-protein-reference', 'analyze-protein-structure'].includes(String(request.type)) ? PROTEIN_STRUCTURE_LIMITS.referenceBytes
     : ['replay-results', 'inspect-results', 'extract-result'].includes(String(request.type)) ? WORKFLOW_RESULTS_LIMITS.bytes : COMMAND_LIMITS.bytes;
-  if (!['inspect', 'record', 'replay', 'replay-results', 'inspect-results', 'extract-result', 'replay-experiment', 'inspect-genomes', 'analyze-experiment', 'analyze-exact-repeat-source', 'inspect-mosaic', 'analyze-mosaic', 'inspect-protein-reference', 'analyze-protein-structure', 'fit-growth', 'fit-pfu-growth', 'fit-stability', 'inspect-rna', 'analyze-rna', 'analyze-attachment', 'analyze-excision'].includes(String(request.type)) || Object.keys(request).sort().join('|') !== allowed.sort().join('|') ||
+  if (!['inspect', 'record', 'replay', 'replay-results', 'inspect-results', 'extract-result', 'replay-experiment', 'inspect-genomes', 'analyze-experiment', 'analyze-hgt', 'analyze-exact-repeat-source', 'inspect-mosaic', 'analyze-mosaic', 'inspect-protein-reference', 'analyze-protein-structure', 'fit-growth', 'fit-pfu-growth', 'fit-stability', 'inspect-rna', 'analyze-rna', 'analyze-attachment', 'analyze-excision'].includes(String(request.type)) || Object.keys(request).sort().join('|') !== allowed.sort().join('|') ||
     typeof request.content !== 'string' || request.content.length > limit || new TextEncoder().encode(request.content).length > limit) {
     throw new Error(`Expected a supported terminal operation and UTF-8 input of at most ${limit / 1024 / 1024} MiB.`);
   }
@@ -620,6 +628,7 @@ export function validateTerminalResearchRequest(value: unknown): asserts value i
     const options = resolveExactRepeatOptions(request.options as ExactRepeatOptions);
     validateExactRepeatSourceTopology(source.topology, options);
   }
+  if (request.type === 'analyze-hgt') resolveHGTOptions(request.options as HGTOptions);
   if (request.type === 'fit-growth' && new TextEncoder().encode(request.content as string).length > 1_000_000) throw new Error('Plaque input exceeds 1,000,000 UTF-8 bytes.');
   if (request.type === 'fit-pfu-growth' && new TextEncoder().encode(request.content as string).length > 1_000_000) throw new Error('Corrected-PFU input exceeds 1,000,000 UTF-8 bytes.');
   if (request.type === 'fit-stability' && new TextEncoder().encode(request.content as string).length > 1_000_000) throw new Error('Inactivation input exceeds 1,000,000 UTF-8 bytes.');
@@ -686,6 +695,13 @@ export async function executeTerminalResearchRequest(request: TerminalResearchRe
   progress: (value: ReplayProgress) => void = () => {}): Promise<TerminalResearchResult> {
   validateTerminalResearchRequest(request);
   request = structuredClone(request);
+  if (request.type === 'analyze-hgt') {
+    const input = parseCompositionIslandInput(request.content);
+    const { createCompositionIslandExperiment } = await import('../../comparison/src/hgt-tracer');
+    const experiment = await createCompositionIslandExperiment(input, request.options);
+    return { type: 'hgt-analyzed', inputFileSha256: hashText(request.content),
+      requestSha256: terminalHGTRequestSha256(request), recordJson: serializeAnalysisRecord(experiment.record) };
+  }
   if (request.type === 'analyze-exact-repeat-source') {
     const source = parseTerminalExactRepeatSource(request.content);
     const { createExactRepeatRecord } = await import('../../core/src/analysis/exact-repeat-pairs');

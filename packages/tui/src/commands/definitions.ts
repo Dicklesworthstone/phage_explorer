@@ -235,6 +235,17 @@ export function initializeCommands(navigation?: { back: () => void; forward: () 
   });
 
   registerCommand({
+    id: 'hgt',
+    label: 'Composition-island evidence',
+    description: 'GC candidate regions, exact reference overlap and complete JSON / TSV exports',
+    keywords: ['hgt', 'composition', 'island', 'reference', 'export'],
+    category: 'Overlay',
+    shortcut: 'F5',
+    minLevel: 'novice',
+    action: () => usePhageStore.getState().openOverlay('hgt'),
+  });
+
+  registerCommand({
     id: 'modules',
     label: 'Module coherence',
     description: 'Capsid/tail/lysis module view',

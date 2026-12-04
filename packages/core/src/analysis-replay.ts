@@ -151,6 +151,11 @@ export async function replayAnalysisRecord(
     const { replayMosaicExperiment, exportMosaicTsv } = await import('./analysis/recombination-radar');
     fresh = (await replayMosaicExperiment(content)).record;
     table = exportMosaicTsv;
+  } else if (saved.method.id === 'composition-island-evidence') {
+    const { replayCompositionIslandExperiment, exportCompositionIslandsTsv } = await import('../../comparison/src/hgt-tracer');
+    const experiment = await replayCompositionIslandExperiment(content);
+    fresh = experiment.record;
+    table = () => exportCompositionIslandsTsv(experiment);
   } else if (saved.method.id === 'annotation-order-synteny') {
     const { replaySyntenyExperiment, exportSyntenyTsv } = await import('../../comparison/src/synteny-experiment');
     const experiment = await replaySyntenyExperiment(content);

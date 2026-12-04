@@ -88,10 +88,12 @@ function compareLabels(a: string, b: string): number {
 }
 
 /** Rolling two-bit encodings avoid allocating a string for every k-mer. */
-function canonicalKmers(sequence: string, k: number, start = 0, end = sequence.length): {
+export function canonicalDnaKmers(sequence: string, k: number, start = 0, end = sequence.length): {
   kmers: Set<number>;
   count: number;
 } {
+  if (!Number.isSafeInteger(k) || k < 1 || k > 16 || !Number.isSafeInteger(start) || !Number.isSafeInteger(end)
+    || start < 0 || end < start || end > sequence.length) throw new Error('Canonical DNA k-mers require k=1–16 and an exact in-bounds half-open interval.');
   const kmers = new Set<number>();
   const mask = k === 16 ? 0xffffffff : (1 << (2 * k)) - 1;
   const reverseShift = 2 * (k - 1);
@@ -160,7 +162,7 @@ export function computeMosaicRadar(
   }).sort((a, b) => compareLabels(a.label, b.label)).slice(0, maxRefs);
   const selected = panel.map(reference => ({
     label: reference.label,
-    kmers: canonicalKmers(reference.sequence, k).kmers,
+    kmers: canonicalDnaKmers(reference.sequence, k).kmers,
   }));
   const refSets = selected.filter(reference => reference.kmers.size > 0);
   const referencePanel = {
@@ -178,7 +180,7 @@ export function computeMosaicRadar(
     let start = 0;
     while (start < sequence.length) {
       const end = start + Math.min(window, sequence.length - start);
-      const query = canonicalKmers(sequence, k, start, end);
+      const query = canonicalDnaKmers(sequence, k, start, end);
       const scored = query.kmers.size === 0 ? [] : refSets
         .map(reference => ({ label: reference.label, score: jaccard(query.kmers, reference.kmers) }))
         .sort((a, b) => b.score - a.score || compareLabels(a.label, b.label));

@@ -17,8 +17,9 @@ import {
  * Set-Jaccard fallback -- including HGT donor inference, which is the workload
  * the Rust kernel was written for.
  *
- * These tests assert the path can actually be brought up, and that turning it
- * on does not change the answers.
+ * These tests retain initialization coverage for other MinHash consumers.
+ * Composition-island evidence uses a fixed exact canonical method, so bringing
+ * up the optional sketch backend must not change any of its answers.
  */
 
 /**
@@ -99,40 +100,32 @@ describe('MinHash WASM initialization', () => {
   });
 });
 
-describe('donor inference agrees across the WASM and JS paths', () => {
-  it('names the same top donor with WASM active as the JS path did', async () => {
-    // Captured before init, i.e. via the exact Set-Jaccard fallback.
+describe('composition-island evidence is independent of optional MinHash state', () => {
+  it('retains the complete exact evidence after WASM initialization', async () => {
     const jsAnalysis = analyzeHGTProvenance(QUERY, [], PANEL, { window: 1000, step: 500 });
-    const jsAttributed = jsAnalysis.stamps.filter(s => s.donorDistribution.length > 0);
+    const jsAttributed = jsAnalysis.islands.filter(s => s.referenceMatches.length > 0);
     expect(jsAttributed.length).toBeGreaterThan(0);
-    const jsTopDonor = jsAttributed[0].donorDistribution[0].taxon;
 
     await initMinHashWasm();
     expect(isMinHashWasmAvailable()).toBe(true);
 
     const wasmAnalysis = analyzeHGTProvenance(QUERY, [], PANEL, { window: 1000, step: 500 });
-    const wasmAttributed = wasmAnalysis.stamps.filter(s => s.donorDistribution.length > 0);
-    expect(wasmAttributed.length).toBeGreaterThan(0);
-    const wasmTopDonor = wasmAttributed[0].donorDistribution[0].taxon;
-
-    // Same island count and the same donor called. MinHash is an estimator, so
-    // similarity scores may differ slightly; the attribution must not.
-    expect(wasmAnalysis.stamps.length).toBe(jsAnalysis.stamps.length);
-    expect(wasmTopDonor).toBe(jsTopDonor);
-    expect(wasmTopDonor).toContain('Donor phage');
+    expect(wasmAnalysis).toEqual(jsAnalysis);
+    expect(wasmAnalysis.islands[0].closestReference).toContain('Donor phage');
   });
 
   it('prefers the compositionally matching reference over the unrelated one', async () => {
     await initMinHashWasm();
     const analysis = analyzeHGTProvenance(QUERY, [], PANEL, { window: 1000, step: 500 });
-    const attributed = analysis.stamps.filter(s => s.donorDistribution.length > 0);
+    const attributed = analysis.islands.filter(s => s.referenceMatches.length > 0);
     expect(attributed.length).toBeGreaterThan(0);
 
     // Guards the guard: with two references in the panel, picking the right one
     // is a real discrimination, not an artifact of there being only one option.
-    const top = attributed[0].donorDistribution[0];
-    expect(top.taxon).toContain('Donor phage');
-    expect(top.taxon).not.toContain('Unrelated');
+    const top = attributed[0].referenceMatches[0];
+    expect(top.label).toContain('Donor phage');
+    expect(top.label).not.toContain('Unrelated');
+    expect(top.sharedKmers).toBeGreaterThan(0);
   });
 
   it('binds reference signatures to changed bases rather than a reused label', async () => {
@@ -147,29 +140,30 @@ describe('donor inference agrees across the WASM and JS paths', () => {
     const options = { window: 80, step: 80, zThreshold: 1 };
     const label = 'Stable reference label';
     const matching = analyzeHGTProvenance(query, [], { [label]: 'G'.repeat(80) }, options);
-    expect(matching.stamps.map(stamp => [stamp.island.start, stamp.island.end])).toEqual([[80, 160]]);
-    expect(matching.stamps[0].donorDistribution).toEqual([
-      { taxon: label, similarity: 1, confidence: 'high', evidence: 'minhash' },
-    ]);
+    expect(matching.islands.map(region => [region.start, region.end])).toEqual([[80, 160]]);
+    expect(matching.islands[0].closestReference).toBe(label);
+    expect(matching.islands[0].referenceMatches[0].jaccard).toBe(1);
 
     // Same label and same length, but no shared canonical k-mers.
     const replaced = analyzeHGTProvenance(query, [], { [label]: 'A'.repeat(80) }, options);
-    expect(replaced.stamps.map(stamp => [stamp.island.start, stamp.island.end])).toEqual([[80, 160]]);
-    expect(replaced.stamps[0].donorDistribution).toEqual([
-      { taxon: label, similarity: 0, confidence: 'low', evidence: 'minhash' },
-    ]);
+    expect(replaced.islands.map(region => [region.start, region.end])).toEqual([[80, 160]]);
+    expect(replaced.islands[0].referenceMatches[0].sharedKmers).toBe(0);
+    expect(replaced.islands[0].referenceMatches[0].jaccard).toBe(0);
+    expect(replaced.islands[0].closestReference).toBeNull();
+    expect(replaced.islands[0].referenceStatus).toBe('below-threshold');
     const renamed = analyzeHGTProvenance(query, [], { 'Renamed reference': 'A'.repeat(80) }, options);
-    expect(renamed.stamps[0].donor?.similarity).toBe(0);
+    expect(renamed.islands[0].closestReference).toBeNull();
 
     // Normalized case and a later restoration may reuse the right content.
     const restored = analyzeHGTProvenance(query, [], { [label]: 'g'.repeat(80) }, options);
-    expect(restored.stamps[0].donor?.similarity).toBe(1);
-    expect(restored.stamps[0].donor?.evidence).toBe('minhash');
+    expect(restored.islands[0].referenceMatches[0].jaccard).toBe(1);
+    expect(restored.islands[0].referenceMatches[0].sharedKmers).toBe(1);
 
     // An ineligible replacement must not inherit the earlier long signature.
     const tooShort = analyzeHGTProvenance(query, [], { [label]: 'G' }, options);
-    expect(tooShort.stamps.map(stamp => [stamp.island.start, stamp.island.end])).toEqual([[80, 160]]);
-    expect(tooShort.stamps[0].donorDistribution).toEqual([]);
-    expect(tooShort.stamps[0].donor).toBeNull();
+    expect(tooShort.islands.map(region => [region.start, region.end])).toEqual([[80, 160]]);
+    expect(tooShort.islands[0].referenceMatches).toEqual([]);
+    expect(tooShort.islands[0].closestReference).toBeNull();
+    expect(tooShort.islands[0].referenceStatus).toBe('no-evidence');
   });
 });

@@ -147,24 +147,25 @@ describe('buildReferencePanel', () => {
   });
 });
 
-describe('donor inference depends on a populated panel', () => {
+describe('reference comparison depends on a populated panel', () => {
   const donorPhage: ReferencePanelPhage = { id: 42, name: 'Donor phage', host: 'donor host' };
   const sequences = new Map<number, string>([[42, DONOR_GENOME]]);
   const source = makeSource(sequences);
 
-  it('names no donor when the panel is empty', () => {
+  it('retains composition candidates without a reference assignment when the panel is empty', () => {
     const analysis = analyzeHGTProvenance(QUERY_GENOME, [], {}, { window: 1000, step: 500 });
     // Islands are still detected from composition alone...
-    expect(analysis.stamps.length).toBeGreaterThan(0);
+    expect(analysis.islands.length).toBeGreaterThan(0);
     // ...but with nothing to compare against, no donor is ever named. This is
     // exactly what the web overlay showed before it was given a panel.
-    for (const stamp of analysis.stamps) {
-      expect(stamp.donorDistribution).toHaveLength(0);
-      expect(stamp.donor).toBeNull();
+    for (const region of analysis.islands) {
+      expect(region.referenceMatches).toHaveLength(0);
+      expect(region.closestReference).toBeNull();
+      expect(region.referenceStatus).toBe('no-evidence');
     }
   });
 
-  it('names the correct donor once the catalogue panel is supplied', async () => {
+  it('reports measured similarity to the supplied matching catalogue reference', async () => {
     const panel = await buildReferencePanel(source, [donorPhage], null);
     expect(Object.keys(panel)).toHaveLength(1);
 
@@ -172,21 +173,21 @@ describe('donor inference depends on a populated panel', () => {
       window: 1000,
       step: 500,
     });
-    expect(analysis.stamps.length).toBeGreaterThan(0);
+    expect(analysis.islands.length).toBeGreaterThan(0);
 
-    const attributed = analysis.stamps.filter(s => s.donorDistribution.length > 0);
+    const attributed = analysis.islands.filter(region => region.referenceMatches.length > 0);
     expect(attributed.length).toBeGreaterThan(0);
-    expect(attributed[0].donor).not.toBeNull();
-    expect(attributed[0].donorDistribution[0].taxon).toContain('Donor phage');
+    expect(attributed[0].closestReference).not.toBeNull();
+    expect(attributed[0].referenceMatches[0].label).toContain('Donor phage');
   });
 
-  it('locates the island where the transfer actually was', async () => {
+  it('locates the constructed compositional insertion in the query', async () => {
     const panel = await buildReferencePanel(source, [donorPhage], null);
     const analysis = analyzeHGTProvenance(QUERY_GENOME, [], panel, {
       window: 1000,
       step: 500,
     });
-    const island = analysis.stamps[0].island;
+    const island = analysis.islands[0];
     // The island was spliced in at 12,000 and is 2,500 bp long.
     expect(island.start).toBeLessThanOrEqual(12000);
     expect(island.end).toBeGreaterThanOrEqual(14500);
