@@ -17,6 +17,8 @@ import { executePangenomeRequest, type PangenomeRequest } from '../workers/Pange
 import { PhylodynamicsOverlay } from './overlays/PhylodynamicsOverlay';
 import { resetNCBIRateLimit } from '../api/rate-limit';
 import { parseTemporalSampleTable } from '../../../core/src/analysis/temporal-signal';
+import { CoalescentSkylinePanel } from './overlays/CoalescentSkylinePanel';
+import { executeTemporalRequest, temporalSkylineRequest, TemporalSignalSession, type TemporalRequest, type TemporalWorker } from '../workers/TemporalSignalSession';
 
 type Props = Record<string, unknown>;
 const noop = () => {};
@@ -758,5 +760,141 @@ describe('mounted NCBI source cohort ownership (native host; no browser network/
     expect(container.textContent).toContain('Private imported genome names and sequences are not sent to NCBI');
     expect(hasNcbiCohort()).toBe(false); expect(fixture.requests.length).toBe(before);
     resetNCBIRateLimit();
+  });
+});
+
+/** Runs the production worker entry function in this native process; browser
+ * worker scheduling and visual layout are outside this harness's evidence. */
+class NativeTemporalWorker implements TemporalWorker {
+  onmessage: TemporalWorker['onmessage'] = null;
+  onerror: TemporalWorker['onerror'] = null;
+  onmessageerror: TemporalWorker['onmessageerror'] = null;
+  postMessage(request: TemporalRequest) {
+    void executeTemporalRequest(request, phase => this.onmessage?.({ data: { kind: 'progress', phase } } as MessageEvent))
+      .then(value => this.onmessage?.({ data: { kind: 'result', value } } as MessageEvent))
+      .catch(cause => this.onmessage?.({ data: { kind: 'error', message: cause instanceof Error ? cause.message : String(cause) } } as MessageEvent));
+  }
+  terminate() { this.onmessage = null; }
+}
+function SkylineSessionHarness({ session }: { session: TemporalSignalSession }): React.ReactElement {
+  const state = React.useSyncExternalStore(session.subscribe, session.getSnapshot, session.getSnapshot);
+  useEffect(() => { session.activate(); return session.deactivate; }, [session]);
+  return <>{state.error && <p role="alert">{state.error}</p>}
+    {state.accepted && <CoalescentSkylinePanel accepted={state.accepted} busy={state.busy} run={session.run}/>}</>;
+}
+async function nativeSkylineDataset() {
+  const { dataset } = await executeTemporalRequest({ kind: 'example' });
+  dataset.name = 'Hand-derived serial quartet';
+  dataset.tree.newick = '((A:.02,B:.04)X:.08,(C:.03,D:.05)Y:.11)R;';
+  dataset.samples = dataset.samples.map((sample, index) => ({ ...sample, collectionDate: 2000 + 2 * index }));
+  return dataset;
+}
+const skylineForm = () => labelled('Conditional skyline settings');
+const skylineConfirm = () => find(node => node.type === 'input' && node.props.type === 'checkbox');
+const skylineGrouping = () => find(node => node.type === 'input' && node.props.type === 'number');
+
+describe('mounted conditional skyline controls (native host; real worker operations)', () => {
+  it('computes explicit groups, exports accepted settings, replays the child, and clears it when the clock parent changes', async () => {
+    const session = new TemporalSignalSession(() => new NativeTemporalWorker()); session.activate();
+    const dataset = await nativeSkylineDataset();
+    expect(await session.run({ kind: 'date', dataset, options: {} })).toBe(true);
+    await mount(<SkylineSessionHarness session={session}/>);
+    await settle(() => invoke(skylineGrouping(), 'onChange', { target: { value: '2' } }));
+    await settle(() => invoke(skylineConfirm(), 'onChange', { target: { checked: true } }));
+    await settle(() => invoke(skylineForm(), 'onSubmit', { preventDefault: noop }));
+    const accepted = session.getSnapshot().accepted!;
+    expect(accepted.skyline!.groups.map(group => group.populationScaleYears)).toEqual([6, 8]);
+    expect(labelled('Conditional skyline estimates and lineage exposure').textContent).toContain('6.000000');
+    expect(labelled('Conditional coalescent scale in calendar years').all().filter(node => node.props['data-skyline-group'])).toHaveLength(2);
+    expect(container.textContent).toContain('Ne × generation time in years');
+    expect(container.textContent).toContain('not empirical population-history evidence');
+    await settle(() => invoke(skylineGrouping(), 'onChange', { target: { value: '127' } }));
+    expect(container.textContent).toContain('Accepted grouping: 2 events per group');
+    const blobs: Blob[] = [], filenames: string[] = [];
+    const createUrl = URL.createObjectURL, revokeUrl = URL.revokeObjectURL, createElement = document.createElement;
+    URL.createObjectURL = blob => {
+      if (!(blob instanceof Blob)) throw new Error('Expected the real exported Blob.');
+      blobs.push(blob); return 'blob:native-skyline';
+    };
+    URL.revokeObjectURL = noop;
+    Object.assign(document, { body: { appendChild: noop }, createElement: (tag: string) => {
+      if (tag !== 'a') return createElement(tag);
+      const anchor = { href: '', download: '', click: noop, remove: noop };
+      anchor.click = () => { filenames.push(anchor.download); }; return anchor;
+    } });
+    try {
+      await settle(() => invoke(find(node => node.type === 'button' && node.textContent === 'Export complete skyline experiment JSON'), 'onClick'));
+      await settle(() => invoke(find(node => node.type === 'button' && node.textContent === 'Export skyline groups TSV'), 'onClick'));
+      expect(filenames).toEqual(['conditional-coalescent-skyline.json', 'conditional-coalescent-skyline.tsv']);
+      const json = await blobs[0].text(), exported = JSON.parse(json);
+      expect(exported.resultId).toBe(accepted.skylineRecord!.resultId); expect(exported.parameters.eventsPerGroup).toBe(2);
+      expect(exported.inputs[0].data.resultId).toBe(accepted.datingRecord!.resultId);
+      const rows = (await blobs[1].text()).trim().split('\n').map(row => row.split('\t'));
+      expect(rows.slice(1).map(row => row[7])).toEqual(['6', '8']);
+      expect(rows[1][10]).toBe(accepted.datingRecord!.resultId); expect(rows[1][11]).toBe(exported.resultId);
+      await settle(() => { void session.run({ kind: 'import', content: '\uFEFF' + json }); });
+      expect(session.getSnapshot().accepted!.verified).toBe(true);
+      expect(find(node => node.props['data-testid'] === 'coalescent-skyline-result').props['data-result-id']).toBe(exported.resultId);
+    } finally {
+      URL.createObjectURL = createUrl; URL.revokeObjectURL = revokeUrl; document.createElement = createElement;
+    }
+    await settle(() => { void session.run({ kind: 'date', dataset,
+      options: { rateMode: 'fixed', fixedRate: .01, rateSource: 'Independent synthetic rate declaration' } }); });
+    expect(session.getSnapshot().accepted!.datingRecord!.resultId).not.toBe(accepted.datingRecord!.resultId);
+    expect(session.getSnapshot().accepted!.skylineRecord).toBeUndefined();
+    expect(container.all().some(node => node.props['data-testid'] === 'coalescent-skyline-result')).toBe(false);
+    expect(container.all().some(node => node.type === 'button' && node.textContent.startsWith('Export skyline'))).toBe(false);
+  });
+
+  it('shows zero-exposure groups as unavailable and blocks unresolved or rate-boundary parents', async () => {
+    const dataset = await nativeSkylineDataset(); dataset.tree.newick = '((A:0,B:0)X:.01,C:0)R;';
+    dataset.samples = dataset.samples.slice(0, 3).map(sample => ({ ...sample, collectionDate: sample.id === 'C' ? 2000 : 2001 }));
+    const dated = await executeTemporalRequest({ kind: 'date', dataset, options: { rateMode: 'fixed', fixedRate: .01, rateSource: 'Synthetic exact rate' } });
+    const accepted = await executeTemporalRequest(temporalSkylineRequest(dated, {}));
+    let submissions = 0;
+    const run = async () => { submissions++; return true; };
+    await mount(<CoalescentSkylinePanel accepted={accepted} busy={false} run={run}/>);
+    expect(labelled('Conditional skyline estimates and lineage exposure').all().filter(node => node.type === 'td'
+      && node.textContent === 'Unavailable (zero exposure)')).toHaveLength(2);
+    expect(container.textContent).toContain('No positive finite group estimate is available');
+    expect(container.all().some(node => node.type === 'svg')).toBe(false);
+    const boundary = await executeTemporalRequest({ kind: 'date', dataset: await nativeSkylineDataset(), options: { minimumRate: .02 } });
+    await settle(() => { renderer.updateContainerSync(<CoalescentSkylinePanel accepted={boundary} busy={false} run={run}/>, root!, null); renderer.flushSyncWork(); });
+    expect(find(node => node.type === 'fieldset').props.disabled).toBe(true);
+    await settle(() => invoke(skylineConfirm(), 'onChange', { target: { checked: true } }));
+    await settle(() => invoke(skylineForm(), 'onSubmit', { preventDefault: noop }));
+    expect(submissions).toBe(0);
+    expect(container.all().some(node => node.props['data-testid'] === 'coalescent-skyline-result')).toBe(false);
+  });
+
+  it('handles serialization and deferred transport failures without changing accepted estimates and permits retry', async () => {
+    const dated = await executeTemporalRequest({ kind: 'date', dataset: await nativeSkylineDataset(), options: {} });
+    const accepted = await executeTemporalRequest(temporalSkylineRequest(dated, {}));
+    const corrupt = { ...accepted, datingRecord: { ...accepted.datingRecord!, parameters: { ...accepted.datingRecord!.parameters, invalid: NaN } } };
+    const submissions: TemporalRequest[] = [];
+    let rejectRun: (cause: unknown) => void = () => { throw new Error('No request pending.'); };
+    const run = async (request: TemporalRequest) => {
+      submissions.push(request);
+      if (submissions.length === 1) await new Promise<void>((_resolve, reject) => { rejectRun = reject; });
+      return true;
+    };
+    await mount(<CoalescentSkylinePanel accepted={corrupt} busy={false} run={run}/>);
+    await settle(() => invoke(skylineConfirm(), 'onChange', { target: { checked: true } }));
+    await settle(() => invoke(skylineForm(), 'onSubmit', { preventDefault: noop }));
+    expect(find(node => node.props.role === 'alert').textContent).toContain('finite numbers and plain JSON values');
+    expect(submissions).toHaveLength(0);
+    const table = labelled('Conditional skyline estimates and lineage exposure').textContent;
+    await settle(() => { renderer.updateContainerSync(<CoalescentSkylinePanel accepted={accepted} busy={false} run={run}/>, root!, null); renderer.flushSyncWork(); });
+    await settle(() => invoke(skylineForm(), 'onSubmit', { preventDefault: noop }));
+    await settle(() => rejectRun(new Error('Skyline transport disconnected.')));
+    expect(find(node => node.props.role === 'alert').textContent).toBe('Skyline transport disconnected.');
+    expect(labelled('Conditional skyline estimates and lineage exposure').textContent).toBe(table);
+    await settle(() => invoke(skylineForm(), 'onSubmit', { preventDefault: noop }));
+    expect(submissions).toHaveLength(2);
+    expect(container.all().some(node => node.props.role === 'alert')).toBe(false);
+    expect(find(node => node.props['data-testid'] === 'coalescent-skyline-result').props['data-result-id']).toBe(accepted.skylineRecord!.resultId);
+    await settle(() => { renderer.updateContainerSync(<CoalescentSkylinePanel accepted={accepted} busy run={run}/>, root!, null); renderer.flushSyncWork(); });
+    await settle(() => invoke(skylineForm(), 'onSubmit', { preventDefault: noop }));
+    expect(submissions).toHaveLength(2);
   });
 });

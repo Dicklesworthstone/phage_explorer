@@ -1,8 +1,10 @@
 import {describe,it} from 'bun:test';
 import assert from 'node:assert/strict';
 import {serializeAnalysisRecord,parseAnalysisRecord,createAnalysisRecord} from '../../../core/src/analysis-result';
-import {executeTemporalRequest,TemporalSignalSession,type TemporalRequest,type TemporalWorker,type TemporalMessage} from './TemporalSignalSession';
+import {executeTemporalRequest,temporalSkylineRequest,TemporalSignalSession,type TemporalRequest,type TemporalWorker,type TemporalMessage} from './TemporalSignalSession';
 import {replaySavedResearch} from '../db/research-storage';
+import {exportSkylineTsv} from '../../../core/src/analysis/coalescent-skyline';
+import type {TemporalDataset} from '../../../core/src/analysis/temporal-signal';
 
 function deferred<T>(){let resolve!:(value:T)=>void;let reject!:(reason:Error)=>void;const promise=new Promise<T>((yes,no)=>{resolve=yes;reject=no;});return {promise,resolve,reject};}
 async function flush(){for(let i=0;i<12;i++)await Promise.resolve();}
@@ -208,5 +210,103 @@ describe('strict-clock worker and workspace integration',()=>{
     loaded.dataset.tree.newick='((A:.001,B:.001):.001,(C:.1,D:.5):.001);';
     const incomplete=await executeTemporalRequest({kind:'date',dataset:loaded.dataset,options:{maxIterations:1}});
     assert.equal(incomplete.dating!.status,'unresolved');assert.equal(incomplete.dating!.certificate.converged,false);
+  });
+});
+
+function skylineDataset():TemporalDataset {
+  return {format:'phage-explorer-temporal-signal',version:1,name:'Hand-derived serial quartet',
+    source:{kind:'local',description:'Synthetic branch and date arithmetic, not empirical measurements',reference:null,license:'CC0 fixture'},
+    tree:{newick:'((A:.02,B:.04)X:.08,(C:.03,D:.05)Y:.11)R;',units:'substitutions/site',inferredWithoutDates:true,
+      method:'Independent arithmetic fixture',rooting:'Prespecified synthetic root',alignmentProvenance:'Synthetic branches at 0.01 substitutions/site/year'},
+    samples:['A','B','C','D'].map((id,index)=>({id,accession:null,collectionDate:2000+2*index,
+      dateSource:'Synthetic exact decimal year',permutationGroup:null}))};
+}
+
+describe('conditional skyline worker and parent ownership',()=>{
+  it('computes the independently known serial exposures and replays the complete accepted child',async()=>{
+    const dated=await executeTemporalRequest({kind:'date',dataset:skylineDataset(),options:{}});
+    const phases:string[]=[];
+    const skyline=await executeTemporalRequest(temporalSkylineRequest(dated,{eventsPerGroup:1}),phase=>phases.push(phase));
+    assert.deepEqual(skyline.skyline!.groups.map(group=>group.populationScaleYears),[5,7,8]);
+    assert.equal(skyline.skyline!.totalLineagePairYears,20);assert.equal(skyline.skyline!.coalescentEvents,3);
+    assert.equal(skyline.skyline!.units,'years');assert.equal(skyline.skyline!.scale,'Ne-times-generation-time');
+    assert.deepEqual(skyline.datingRecord,dated.datingRecord);assert.equal(skyline.skylineRecord!.fields.skyline.kind,'fitted-estimate');
+    assert.ok(phases.some(phase=>phase.includes('Verifying the complete dated-tree parent')));
+    const replay=await executeTemporalRequest({kind:'import',content:'\uFEFF'+serializeAnalysisRecord(skyline.skylineRecord!)});
+    assert.equal(replay.verified,true);assert.deepEqual(replay.skyline,skyline.skyline);
+    assert.deepEqual(replay.dating,dated.dating);assert.equal(replay.skylineRecord!.resultId,skyline.skylineRecord!.resultId);
+    const rows=exportSkylineTsv(replay.skylineRecord!).trim().split('\n').map(row=>row.split('\t'));
+    assert.deepEqual(rows.slice(1).map(row=>row[7]),['5','7','8']);
+    assert.equal(rows[1][10],dated.datingRecord!.resultId);assert.equal(rows[1][11],skyline.skylineRecord!.resultId);
+  });
+  it('rejects rehashed false group estimates and false embedded dating without replacing the accepted skyline',async()=>{
+    const f=sessionFixture(),dated=await acceptRequest(f,{kind:'date',dataset:skylineDataset(),options:{}});
+    await acceptRequest(f,temporalSkylineRequest(dated,{}));const before=f.session.getSnapshot().accepted!;
+    for(const parentChanged of [false,true]) {
+      const forged=structuredClone(before.skylineRecord!);
+      if(parentChanged) {
+        const parent=structuredClone(before.datingRecord!);
+        (parent.fields.dating.value as Record<string,unknown>).rootDate=1900;
+        forged.inputs[0].data=JSON.parse(serializeAnalysisRecord(await createAnalysisRecord({...parent,
+          inputs:parent.inputs.map(({sha256:_sha,...input})=>input)})));
+      } else {
+        const result=forged.fields.skyline.value as unknown as {groups:{populationScaleYears:number}[]};
+        result.groups[0].populationScaleYears=999;
+      }
+      const signed=await createAnalysisRecord({...forged,inputs:forged.inputs.map(({sha256:_sha,...input})=>input)});
+      const request:TemporalRequest={kind:'import',content:serializeAnalysisRecord(signed)};
+      const work=f.session.run(request);await flush();
+      await assert.rejects(executeTemporalRequest(request),/differs|differ/i);
+      f.workers.at(-1)!.send({kind:'error',message:'Saved result differs from its numerical replay.'});
+      assert.equal(await work,false);assert.strictEqual(f.session.getSnapshot().accepted,before);
+    }
+    f.session.deactivate();
+  });
+  it('retains descendants only while their exact accepted dating parent remains the same',async()=>{
+    const f=sessionFixture(),dataset=skylineDataset();
+    const diagnostic=await acceptRequest(f,{kind:'analyze',dataset,options:{seed:9}});
+    await acceptRequest(f,{kind:'date',dataset,options:{}});
+    const dated=f.session.getSnapshot().accepted!;
+    await acceptRequest(f,temporalSkylineRequest(dated,{eventsPerGroup:2}));
+    const child=f.session.getSnapshot().accepted!;
+    assert.equal(child.record!.resultId,diagnostic.record!.resultId);assert.equal(child.options.seed,9);
+    assert.deepEqual(child.skyline!.groups.map(group=>group.populationScaleYears),[6,8]);
+    await acceptRequest(f,{kind:'analyze',dataset,options:{seed:10}});
+    assert.equal(f.session.getSnapshot().accepted!.skylineRecord!.resultId,child.skylineRecord!.resultId);
+    await acceptRequest(f,{kind:'date',dataset,options:{}});
+    assert.equal(f.session.getSnapshot().accepted!.skylineRecord!.resultId,child.skylineRecord!.resultId);
+    await acceptRequest(f,{kind:'date',dataset,options:{rateMode:'fixed',fixedRate:.01,rateSource:'Explicit synthetic source'}});
+    assert.equal(f.session.getSnapshot().accepted!.skyline,undefined);assert.equal(f.session.getSnapshot().accepted!.skylineRecord,undefined);
+    assert.match(f.session.getSnapshot().notice!,/previous skyline was cleared/);
+    await acceptRequest(f,temporalSkylineRequest(f.session.getSnapshot().accepted!,{}));
+    await acceptRequest(f,{kind:'import',content:serializeAnalysisRecord(f.session.getSnapshot().accepted!.datingRecord!)});
+    assert.equal(f.session.getSnapshot().accepted!.skylineRecord,undefined,'explicit parent import replaces its former descendants');
+    f.session.deactivate();
+  });
+  it('cancels and retires skyline work without accepting a late result for an older source',async()=>{
+    const f=sessionFixture(),dated=await acceptRequest(f,{kind:'date',dataset:skylineDataset(),options:{}});
+    await acceptRequest(f,temporalSkylineRequest(dated,{}));const before=f.session.getSnapshot().accepted;
+    const request=temporalSkylineRequest(dated,{eventsPerGroup:2}),pending=f.session.run(request);await flush();
+    const worker=f.workers.at(-1)!,late=worker.onmessage!;
+    f.session.cancel();assert.equal(await pending,false);assert.strictEqual(f.session.getSnapshot().accepted,before);
+    assert.equal(worker.terminated,true);
+    const fresh=await acceptRequest(f,{kind:'example'});
+    late({data:{kind:'result',value:await executeTemporalRequest(request)}} as MessageEvent<TemporalMessage>);
+    assert.deepEqual(f.session.getSnapshot().accepted,fresh);assert.equal(f.session.getSnapshot().accepted!.skylineRecord,undefined);
+    f.session.deactivate();
+  });
+  it('retains zero-exposure unavailability and refuses unsupported chronologies and groupings',async()=>{
+    const data=skylineDataset();data.tree.newick='((A:0,B:0)X:.01,C:0)R;';
+    data.samples=data.samples.slice(0,3).map(sample=>({...sample,collectionDate:sample.id==='C'?2000:2001}));
+    const dated=await executeTemporalRequest({kind:'date',dataset:data,options:{rateMode:'fixed',fixedRate:.01,rateSource:'Synthetic exact rate'}});
+    const skyline=await executeTemporalRequest(temporalSkylineRequest(dated,{}));
+    assert.equal(skyline.skyline!.zeroExposureGroups,2);assert.deepEqual(skyline.skyline!.groups.map(group=>group.populationScaleYears),[null,null]);
+    assert.ok(exportSkylineTsv(skyline.skylineRecord!).split('\n').slice(1,3).every(row=>row.split('\t')[7]===''));
+    const boundary=await executeTemporalRequest({kind:'date',dataset:skylineDataset(),options:{minimumRate:.02}});
+    assert.throws(()=>temporalSkylineRequest(boundary,{}),/certified/);
+    await assert.rejects(executeTemporalRequest({kind:'skyline',content:serializeAnalysisRecord(boundary.datingRecord!),options:{}}),/certified/);
+    for(const eventsPerGroup of [0,1.5,128]) {
+      await assert.rejects(executeTemporalRequest(temporalSkylineRequest(dated,{eventsPerGroup})),/integer from 1 to 127/);
+    }
   });
 });

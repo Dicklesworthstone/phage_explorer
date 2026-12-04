@@ -2219,6 +2219,34 @@ Region and skyline records offer TSV through `workflow replay-experiment`;
 mechanistic growth fits and profiles retain complete JSON. These methods can share
 one browser/native tape and complete results archive without a selected genome.
 
+### Compute a conditional coalescent skyline in the browser
+
+In **Dated Phylogeny** (`Ctrl+Shift+Y`), fit a strict clock in the local research
+workbench, then use **Conditional coalescent skyline from the accepted dated
+tree**. The parent must be a certified, converged fit with a fully bifurcating
+tree of 2–128 tips. Choose the number of coalescent events per group, accept the
+displayed model assumptions, and choose **Compute conditional skyline**. This
+replays the complete dated-tree experiment before computing the skyline; when
+present, its alignment, rooting and temporal-diagnostic parents are also verified.
+
+The graph and table report **Ne × generation time in years**, conditional on the
+fixed genealogy and a haploid Kingman model. They do not infer generation time,
+population counts, case counts or confidence intervals. Equal-date coalescences
+stay together; sampling events change lineage exposure without becoming
+coalescences. Groups with zero exposure remain unavailable in the table, graph
+and TSV. Review the assumptions about neutral, unstructured, nonrecombining
+ancestry and the warnings beside each result.
+
+Use **Export complete skyline experiment JSON** for full parent-preserving
+replay, **Export skyline groups TSV** for the numerical table, or the skyline
+section of **Saved research** for an explicit browser-local snapshot. Import the
+JSON through the dated workbench to recompute and verify it. Draft settings do
+not alter the accepted result or its exports. Replacing its dated-tree parent
+clears the previous skyline; cancellation and rejected work preserve the last
+accepted experiment.
+
+### Record and replay captured experiments
+
 In **Saved research workflows**, use **Open standalone experiment JSON** to open
 a producer's exported result. For a recording, choose **Start workflow recording**,
 then **Run and record captured experiment**. Open and record further experiments

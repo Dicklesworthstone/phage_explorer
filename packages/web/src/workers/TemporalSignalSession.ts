@@ -3,6 +3,7 @@ import { analyzeTemporalSignal, createTemporalRecord, parseTemporalSampleTable, 
   resolveTemporalOptions, validateTemporalDataset, type TemporalDataset, type TemporalOptions, type TemporalResult } from '../../../core/src/analysis/temporal-signal';
 import { serializeAnalysisRecord, type AnalysisRecord } from '../../../core/src/analysis-result';
 import type { DatingOptions, DatedTreeResult } from '../../../core/src/analysis/strict-clock';
+import type { SkylineExperiment, SkylineOptions, SkylineResult } from '../../../core/src/analysis/coalescent-skyline';
 
 import type { RootedTemporalSource } from '../../../core/src/analysis/phylogeny-temporal';
 
@@ -13,9 +14,11 @@ export type TemporalRequest =
   | { kind: 'analyze'; dataset: TemporalDataset; options: Partial<TemporalOptions> }
   | { kind: 'date-rooted'; content: string; options: Partial<DatingOptions> }
   | { kind: 'date'; dataset: TemporalDataset; options: Partial<DatingOptions> }
+  | { kind: 'skyline'; content: string; options: Partial<SkylineOptions> }
   | { kind: 'example' };
 export interface TemporalWorkResult { dataset: TemporalDataset; options: TemporalOptions; result: TemporalResult | null; record: AnalysisRecord | null; verified: boolean;
-  dating?: DatedTreeResult; datingRecord?: AnalysisRecord; rootedSource?: RootedTemporalSource }
+  dating?: DatedTreeResult; datingRecord?: AnalysisRecord; rootedSource?: RootedTemporalSource;
+  skyline?: SkylineResult; skylineRecord?: AnalysisRecord }
 export type TemporalMessage = { kind: 'progress'; phase: string } | { kind: 'result'; value: TemporalWorkResult } | { kind: 'error'; message: string };
 
 const LINKED_DATING_METHOD_ID = 'rooted-nj-strict-clock-dating';
@@ -38,6 +41,21 @@ export function temporalDatingRequest(accepted: TemporalWorkResult, options: Par
   return { kind: 'date-rooted', content: serializeAnalysisRecord(accepted.record), options };
 }
 
+/** A complete dated experiment, never a list of fitted dates, supplies the skyline. */
+export function temporalSkylineRequest(accepted: TemporalWorkResult, options: Partial<SkylineOptions>): TemporalRequest {
+  if (!accepted.datingRecord || accepted.dating?.status !== 'fitted' || !accepted.dating.certificate.converged) {
+    throw new Error('Fit a certified strict-clock tree before computing its conditional skyline.');
+  }
+  return { kind: 'skyline', content: serializeAnalysisRecord(accepted.datingRecord), options };
+}
+
+function skylineWorkResult(experiment: SkylineExperiment, verified: boolean): TemporalWorkResult {
+  const { dataset, dating, parentRecord, temporal, result, record } = experiment;
+  return { dataset, dating, datingRecord: parentRecord, options: temporal?.result.options ?? resolveTemporalOptions(),
+    result: temporal?.result ?? null, record: temporal?.record ?? null,
+    ...(temporal ? { rootedSource: temporal.rootedSource } : {}), skyline: result, skylineRecord: record, verified };
+}
+
 export async function executeTemporalRequest(request: TemporalRequest, progress: (phase: string) => void = () => {}): Promise<TemporalWorkResult> {
   if (!request || typeof request !== 'object') throw new Error('Unsupported temporal request.');
   progress('Validating private tree and collection-date inputs');
@@ -47,6 +65,10 @@ export async function executeTemporalRequest(request: TemporalRequest, progress:
     const parsed: unknown = JSON.parse(request.content.replace(/^\uFEFF/, ''));
     if (parsed && typeof parsed === 'object' && 'format' in parsed && parsed.format === 'phage-explorer-analysis') {
       const method = 'method' in parsed ? parsed.method : null;
+      if (method && typeof method === 'object' && 'id' in method && method.id === 'conditional-coalescent-skyline') {
+        const { replaySkylineExperiment } = await import('../../../core/src/analysis/coalescent-skyline');
+        return skylineWorkResult(await replaySkylineExperiment(request.content, undefined, progress), true);
+      }
       if (method && typeof method === 'object' && 'id' in method && method.id === LINKED_DATING_METHOD_ID) {
         const { replayRootedDatingExperiment } = await import('../../../core/src/analysis/phylogeny-temporal');
         const replay = await replayRootedDatingExperiment(request.content, undefined, progress);
@@ -69,6 +91,9 @@ export async function executeTemporalRequest(request: TemporalRequest, progress:
       return { ...replay, options: replay.result.options, verified: true };
     }
     dataset = validateTemporalDataset(parsed);
+  } else if (request.kind === 'skyline') {
+    const { createSkylineExperiment } = await import('../../../core/src/analysis/coalescent-skyline');
+    return skylineWorkResult(await createSkylineExperiment(request.content, request.options, undefined, progress), false);
   } else if (request.kind === 'date-rooted') {
     const { createRootedDatingExperiment } = await import('../../../core/src/analysis/phylogeny-temporal');
     const experiment = await createRootedDatingExperiment(request.content, request.options, undefined, progress);
@@ -174,7 +199,7 @@ export class TemporalSignalSession {
         const previous=this.snapshot.accepted;
         let accepted=value, clearedLinkedDating=false;
         if(previous&&JSON.stringify(previous.dataset)===JSON.stringify(value.dataset)) {
-          if(request.kind==='date')accepted={...value,options:previous.options,result:previous.result,record:previous.record,
+          if(request.kind==='date'||request.kind==='skyline'&&!value.rootedSource&&previous.datingRecord?.resultId===value.datingRecord?.resultId)accepted={...value,options:previous.options,result:previous.result,record:previous.record,
             ...(previous.rootedSource?{rootedSource:previous.rootedSource}:{})};
           else if((request.kind==='analyze'||request.kind==='analyze-rooted')&&previous.dating&&previous.datingRecord) {
             const lineage=previous.datingRecord.fields.lineage?.value;
@@ -183,15 +208,25 @@ export class TemporalSignalSession {
             if(!isLinkedDatingRecord(previous.datingRecord)||sameParent)accepted={...value,dating:previous.dating,datingRecord:previous.datingRecord};
             else clearedLinkedDating=true;
           }
+          // Independent diagnostics can coexist with a skyline. A changed clock
+          // or linked diagnostic parent cannot inherit the former descendant.
+          if((request.kind==='date'||request.kind==='date-rooted'||request.kind==='analyze'||request.kind==='analyze-rooted')
+            &&previous.skyline&&previous.skylineRecord&&accepted.datingRecord?.resultId===previous.datingRecord?.resultId) {
+            accepted={...accepted,skyline:previous.skyline,skylineRecord:previous.skylineRecord};
+          }
         }
-        this.publish({accepted,notice:clearedLinkedDating?'Temporal diagnostics updated. The previous linked clock fit was cleared because its diagnostic parent changed; run dating again.'
-          :value.verified?isLinkedDatingRecord(value.datingRecord)?'Verified full replay: original alignment, root, temporal diagnostics and strict-clock fit match.'
+        const clearedSkyline=!!previous?.skylineRecord&&!accepted.skylineRecord;
+        const notice=clearedLinkedDating?'Temporal diagnostics updated. The previous linked clock fit was cleared because its diagnostic parent changed; run dating again.'
+          :value.verified?value.skyline?'Verified full skyline replay: original source, strict-clock fit and conditional coalescent groups match.'
+          :isLinkedDatingRecord(value.datingRecord)?'Verified full replay: original alignment, root, temporal diagnostics and strict-clock fit match.'
           :value.dating?'Verified strict-clock replay: fresh fit and complete evidence identity match.'
           :value.rootedSource?'Verified full replay: original alignment, root hypothesis and temporal diagnostics match.'
           :'Verified temporal replay: fresh diagnostics and complete evidence identity match.'
+          :value.skyline?'Conditional coalescent skyline computed from its fully replayed dated parent. Review model assumptions and unavailable groups.'
           :value.dating?value.dating.status==='fitted'?'Conditional strict-clock dating computed. Review branch residuals and model assumptions.'
             :'Strict-clock dates unavailable. Inspect the numerical certificate and rate-bound explanation.'
-          :value.result?'Temporal diagnostics computed. Review exclusions, residuals and assumptions.':'Dataset loaded. Review inputs and select Run temporal diagnostics.'});
+          :value.result?'Temporal diagnostics computed. Review exclusions, residuals and assumptions.':'Dataset loaded. Review inputs and select Run temporal diagnostics.';
+        this.publish({accepted,notice:notice+(clearedSkyline?' The previous skyline was cleared with its replaced dated-tree parent.':'')});
         return true;
       }
       return false;

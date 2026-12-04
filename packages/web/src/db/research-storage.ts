@@ -28,6 +28,7 @@ export const RESEARCH_SNAPSHOT_TYPES = {
   phylogeny: { title: 'phylogeny experiments', format: 'phage-explorer-analysis', methods: ['aligned-dna-neighbor-joining', 'explicit-outgroup-rooted-nj'] },
   temporal: { title: 'temporal diagnostic experiments', format: 'phage-explorer-analysis', methods: ['fixed-root-temporal-signal', 'rooted-nj-temporal-signal'] },
   'strict-clock': { title: 'strict-clock experiments', format: 'phage-explorer-analysis', methods: ['fixed-root-strict-clock-dating', 'rooted-nj-strict-clock-dating'] },
+  skyline: { title: 'conditional skyline experiments', format: 'phage-explorer-analysis', methods: ['conditional-coalescent-skyline'] },
   ancestral: { title: 'ancestral experiments', format: 'phage-explorer-analysis', methods: ['ancestral-jc69', 'ancestral-reversible-dna', 'rooted-nj-ancestral'] },
   abundance: { title: 'abundance experiments', format: 'phage-explorer-analysis', methods: ['abundance-clr-nmf'] },
   environmental: { title: 'environmental experiments', format: 'phage-explorer-analysis', methods: ['local-environmental-evidence'] },

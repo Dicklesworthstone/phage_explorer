@@ -11,7 +11,7 @@ import { WORKFLOW_RESULTS_LIMITS, parseWorkflowResults, serializeWorkflowResults
 import { buildAlignmentPangenome, createAlignmentPangenomeRecord, type PangenomeInput } from '../../../core/src/analysis/alignment-pangenome';
 import { resolvePhylogenyOptions } from '../../../core/src/analysis/aligned-phylogeny';
 import { executeAlignedPhylogenyRequest } from '../workers/AlignedPhylogenySession';
-import { executeTemporalRequest, temporalDatingRequest } from '../workers/TemporalSignalSession';
+import { executeTemporalRequest, temporalDatingRequest, temporalSkylineRequest } from '../workers/TemporalSignalSession';
 import { executeAncestralRequest } from '../workers/AncestralSession';
 import { executeHostMetabolismRequest } from '../workers/HostMetabolismSession';
 import { hostGeneWorkflowFixture } from '../../../core/src/analysis/host-gene-knockout.fixture';
@@ -340,12 +340,13 @@ describe('saved research format routing', () => {
       ['phylogeny', 'aligned-dna-neighbor-joining'], ['phylogeny', 'explicit-outgroup-rooted-nj'],
       ['temporal', 'fixed-root-temporal-signal'], ['temporal', 'rooted-nj-temporal-signal'],
       ['strict-clock', 'fixed-root-strict-clock-dating'], ['strict-clock', 'rooted-nj-strict-clock-dating'],
+      ['skyline', 'conditional-coalescent-skyline'],
       ['ancestral', 'ancestral-jc69'], ['ancestral', 'ancestral-reversible-dna'], ['ancestral', 'rooted-nj-ancestral'],
     ] as const;
     for (const [kind, id] of routes) {
       const json = JSON.stringify({ format: 'phage-explorer-analysis', version: 1, method: { id } });
       assert(validateResearchSnapshotContent(kind, json) > 0);
-      for (const other of ['phylogeny', 'temporal', 'strict-clock', 'ancestral'] as const) {
+      for (const other of ['phylogeny', 'temporal', 'strict-clock', 'skyline', 'ancestral'] as const) {
         if (other !== kind) assert.throws(() => validateResearchSnapshotContent(other, json), /match/);
       }
     }
@@ -422,7 +423,7 @@ describe('saved research client transaction ownership (event fixture)', () => {
     await assert.rejects(executeHostMetabolismRequest({ kind: 'import', content: (await reopened.read(bad.id, 'host-metabolism')).content }), /Fresh gene-knockout/);
     await assert.rejects(store.save('host-metabolism', 'Uncomputed input', JSON.stringify(input)), /match/);
   }));
-  it('reopens the complete pangenome, root, temporal, clock and ancestral chain through fresh production replay', () => fixture(async ({ store }) => {
+  it('reopens the complete pangenome, root, temporal, clock, skyline and ancestral chain through fresh production replay', () => fixture(async ({ store }) => {
     const input: PangenomeInput = { format: 'phage-explorer-pangenome', version: 1, name: 'Private saved quartet', source: 'demo',
       sequences: ['A', 'B', 'C', 'D'].map((id, i) => ({ id, description: 'Synthetic sequence',
         sequence: 'A'.repeat(i * 5) + 'G'.repeat(i + 1) + 'A'.repeat(99 - i * 6) })) };
@@ -440,6 +441,7 @@ describe('saved research client transaction ownership (event fixture)', () => {
     } }, options: { permutations: 24, seed: 0 } });
     const dated = await executeTemporalRequest(temporalDatingRequest(temporal, {}));
     assert.equal(dated.dating!.status, 'fitted');
+    const skyline = await executeTemporalRequest(temporalSkylineRequest(dated, { eventsPerGroup: 3 }));
     const ancestral = await executeAncestralRequest({ kind: 'analyze-rooted', rootedSource: { content: rootText, license: 'CC0 synthetic fixture' },
       options: { startColumn: 1, endColumn: 6, minPosterior: .7, substitution: { model: 'HKY85', source: 'Explicit synthetic model assumption',
         frequencies: [.25, .25, .25, .25], kappa: 2, siteRates: [{ rate: 1, weight: 1 }] } } });
@@ -448,6 +450,7 @@ describe('saved research client transaction ownership (event fixture)', () => {
       store.save('temporal', 'Temporal diagnostics', serializeAnalysisRecord(temporal.record!)),
       store.save('strict-clock', 'Conditional clock', serializeAnalysisRecord(dated.datingRecord!)),
       store.save('ancestral', 'Conditional ancestors', serializeAnalysisRecord(ancestral.record!)),
+      store.save('skyline', 'Conditional coalescent groups', serializeAnalysisRecord(skyline.skylineRecord!)),
     ]);
     const reopened = new ResearchStorage('isolated-test');
     const tree = await executeAlignedPhylogenyRequest({ kind: 'replay', content: (await reopened.read(saved[0].id, 'phylogeny')).content });
@@ -467,6 +470,11 @@ describe('saved research client transaction ownership (event fixture)', () => {
     assert.equal(ancestors.unrootedResultId, inference.record.resultId);
     assert.deepEqual(ancestors.result!.patterns, ancestral.result!.patterns);
     assert.deepEqual(ancestors.options.substitution, ancestral.options.substitution);
+    const restoredSkyline = await executeTemporalRequest({ kind: 'import', content: (await reopened.read(saved[4].id, 'skyline')).content });
+    assert.equal(restoredSkyline.verified, true); assert.deepEqual(restoredSkyline.skyline, skyline.skyline);
+    assert.equal(restoredSkyline.skyline!.groups.length, 1); assert.equal(restoredSkyline.skyline!.coalescentEvents, 3);
+    assert.deepEqual(restoredSkyline.skylineRecord, skyline.skylineRecord); assert.deepEqual(restoredSkyline.datingRecord, dated.datingRecord);
+    assert.deepEqual(restoredSkyline.record, temporal.record); assert.deepEqual(restoredSkyline.rootedSource, temporal.rootedSource);
     // Storage integrity and a valid outer hash do not verify a changed embedded parent.
     const inputs = structuredClone(dated.datingRecord!.inputs).map(({ sha256: _sha, ...row }) => row);
     const nested = inputs.find(row => row.id === 'temporalExperiment')!;

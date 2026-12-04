@@ -5,7 +5,7 @@ import { createAlignedPhylogenyExperiment } from '../../../core/src/analysis/ali
 import { rootAlignedPhylogenyExperiment } from '../../../core/src/analysis/phylogeny-rooting';
 import { createRootedTemporalExperiment } from '../../../core/src/analysis/phylogeny-temporal';
 import { createAnalysisRecord, serializeAnalysisRecord } from '../../../core/src/analysis-result';
-import { executeTemporalRequest, isLinkedDatingRecord, temporalAnalysisRequest, temporalDatingRequest, TemporalSignalSession,
+import { executeTemporalRequest, isLinkedDatingRecord, temporalAnalysisRequest, temporalDatingRequest, temporalSkylineRequest, TemporalSignalSession,
   type TemporalRequest, type TemporalWorker, type TemporalMessage, type TemporalWorkResult } from './TemporalSignalSession';
 
 async function parent(): Promise<TemporalWorkResult> {
@@ -83,6 +83,15 @@ describe('linked strict-clock workspace', () => {
       assert.deepEqual(replay.record, original.record); assert.deepEqual(replay.options, original.options);
       assert.deepEqual(replay.rootedSource, original.rootedSource);
       assert.match(session.getSnapshot().notice!, /alignment, root, temporal diagnostics and strict-clock/);
+      await session.run(temporalSkylineRequest(replay, { eventsPerGroup: 3 }));
+      const skyline = session.getSnapshot().accepted!;
+      assert.equal(session.getSnapshot().error, null); assert.equal(skyline.skyline!.coalescentEvents, 3);
+      assert.equal(skyline.skyline!.groups.length, 1); assert.deepEqual(skyline.datingRecord, fitted.datingRecord);
+      await session.run({ kind: 'import', content: serializeAnalysisRecord(skyline.skylineRecord!) });
+      const restored = session.getSnapshot().accepted!;
+      assert.equal(restored.verified, true); assert.deepEqual(restored.skylineRecord, skyline.skylineRecord);
+      assert.deepEqual(restored.datingRecord, fitted.datingRecord); assert.deepEqual(restored.rootedSource, original.rootedSource);
+      assert.deepEqual(restored.record, original.record);
     } finally { clearTimeout(watchdog); session.deactivate(); }
   });
   it('routes linked and external-tree fits explicitly and refuses to drop a missing parent record', async () => {
@@ -99,9 +108,11 @@ describe('linked strict-clock workspace', () => {
     const { session, run } = harness();
     try {
       const initial = await parent();
-      const old = await run(temporalDatingRequest(initial, {}));
+      const dated = await run(temporalDatingRequest(initial, {}));
+      const old = await run(temporalSkylineRequest(dated, {}));
       const next = await run(temporalAnalysisRequest(old, { ...old.options, seed: 7, excludedSamples: ['D'] }));
       assert.equal(next.datingRecord, undefined); assert.equal(next.dating, undefined);
+      assert.equal(next.skylineRecord, undefined); assert.equal(next.skyline, undefined);
       assert.match(session.getSnapshot().notice!, /diagnostic parent changed/);
       assert.equal(next.result!.regression, null);
       const fitted = await run(temporalDatingRequest(next, {}));
@@ -115,9 +126,11 @@ describe('linked strict-clock workspace', () => {
     const { session, run } = harness();
     try {
       const fitted = await run(temporalDatingRequest(await parent(), {}));
-      const same = await run(temporalAnalysisRequest(fitted, fitted.options));
+      const skyline = await run(temporalSkylineRequest(fitted, {}));
+      const same = await run(temporalAnalysisRequest(skyline, skyline.options));
       assert.equal(same.datingRecord!.resultId, fitted.datingRecord!.resultId);
       assert.equal(same.record!.resultId, fitted.record!.resultId);
+      assert.equal(same.skylineRecord!.resultId, skyline.skylineRecord!.resultId);
     } finally { session.deactivate(); }
   });
   it('continues to fit, retain and replay standalone external-tree dating', async () => {

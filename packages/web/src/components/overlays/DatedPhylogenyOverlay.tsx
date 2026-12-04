@@ -11,6 +11,7 @@ import { Overlay } from './Overlay';
 import { useOverlay } from './OverlayProvider';
 import { AnalysisRecordDetails } from './primitives/OverlayProvenance';
 import { StrictClockPanel } from './StrictClockPanel';
+import { CoalescentSkylinePanel } from './CoalescentSkylinePanel';
 import { SavedResearchPanel } from './SavedResearchPanel';
 import { replaySavedResearch } from '../../db/research-storage';
 
@@ -97,7 +98,8 @@ function TemporalSignalPanel({localGenome,canSearch,onCatalog}:{localGenome:bool
     {!accepted?'No input data':accepted.dataset.source.kind==='demo'?'Synthetic example':'User-supplied local phylogram'}</span>}>
     <section aria-label="Private dated-tree diagnostics" style={{display:'grid',gap:'1rem',color:theme.colors.text,overflowWrap:'anywhere'}}>
       <p>Inspect collection dates against a rooted, date-independent phylogram. Input stays local; this cohort is independent of the selected catalog genome.
-        Exploratory diagnostics and optional conditional strict-clock dating are separate operations. No population skyline or selection estimate is generated.
+        Exploratory diagnostics, conditional strict-clock dating and a conditional coalescent skyline are separate operations.
+        A skyline requires the accepted dated tree and explicit coalescent assumptions; selection is not estimated here.
         Save accepted experiments locally or export JSON before closing this workspace.</p>
       <button type="button" aria-expanded={phylogenyOpen} disabled={busy} onClick={()=>setPhylogenyOpen(!phylogenyOpen)}>
         {phylogenyOpen?'Close aligned phylogeny (save or export first)':'Infer an unrooted tree from aligned DNA'}
@@ -119,7 +121,7 @@ function TemporalSignalPanel({localGenome,canSearch,onCatalog}:{localGenome:bool
           returning does not align raw genomes, import dates or confirm study design.</p>
         <button type="button" disabled={!canSearch||busy} onClick={()=>{session.cancel();onCatalog();}}>Open existing NCBI phylogeny search</button>
       </details>
-      <label style={labelStyle} htmlFor={`${id}-saved`}>Import dated-tree dataset or saved diagnostics JSON</label>
+      <label style={labelStyle} htmlFor={`${id}-saved`}>Import dated-tree dataset, diagnostics, clock or skyline JSON</label>
       <input id={`${id}-saved`} type="file" accept=".json,application/json" disabled={busy} onChange={event=>{
         const file=event.currentTarget.files?.[0];event.currentTarget.value='';if(!file)return;
         run(file.size>10*1024*1024?Promise.reject(new Error('Saved temporal file exceeds the 10 MiB limit.')):readAlignedPhylogenyFile(file,10*1024*1024).then(content=>({kind:'import' as const,content})));
@@ -134,8 +136,12 @@ function TemporalSignalPanel({localGenome,canSearch,onCatalog}:{localGenome:bool
       <SavedResearchPanel kind="strict-clock" suggestedName={`${accepted?.dataset.name||'Dated tree'} · strict clock`}
         disabled={busy} onActivityChange={setLibraryBusy}
         capture={accepted?.datingRecord?()=>serializeAnalysisRecord(accepted.datingRecord!):null} restore={restoreLocal}/>
+      <SavedResearchPanel kind="skyline" suggestedName={`${accepted?.dataset.name||'Dated tree'} · conditional skyline`}
+        disabled={busy} onActivityChange={setLibraryBusy}
+        capture={accepted?.skylineRecord?()=>serializeAnalysisRecord(accepted.skylineRecord!):null} restore={restoreLocal}/>
       <p>Saved diagnostics and clock fits keep their accepted settings and source records. A linked clock snapshot contains its complete
-        alignment, root and temporal-diagnostic parents; standalone diagnostic and clock experiments can be saved separately.</p>
+        alignment, root and temporal-diagnostic parents; each skyline snapshot retains its complete clock experiment.
+        Standalone diagnostic and clock experiments can be saved separately.</p>
       <details ref={draftRef} open={!accepted||!!rootDraft}><summary>Prepare a new rooted tree and collection-date table</summary>
         <form onSubmit={event=>{
           event.preventDefault();if(!confirmed)return;
@@ -210,6 +216,7 @@ function TemporalSignalPanel({localGenome,canSearch,onCatalog}:{localGenome:bool
       {accepted?.rootedSource&&<p>The complete temporal experiment retains the original alignment, root decision and collection metadata.
         The complete clock experiment also retains temporal diagnostics and the conditional fit. Separate tree/date datasets, Newick and ancestral exports do not retain the full chain.</p>}
       {accepted&&<StrictClockPanel accepted={accepted} busy={busy} onFit={options=>run(temporalDatingRequest(accepted,options))}/>}
+      {accepted?.datingRecord&&<CoalescentSkylinePanel accepted={accepted} busy={busy} run={session.run}/>}
       {result&&accepted?.record&&<section data-testid="temporal-result" data-result-id={accepted.record.resultId}>
         <h3>Fixed-root exploratory diagnostics</h3>
         <p>{result.tips.filter(tip=>!tip.exclusion).length}/{result.tips.length} tips retained. Root fixed; branch lengths in substitutions/site. No clock-calibrated tree.</p>

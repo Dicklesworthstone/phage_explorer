@@ -76,7 +76,7 @@ for (const journey of ['phylogeny', 'temporal', 'strict-clock', 'ancestral'] as 
       return page.getByRole('region', { name: 'Private dated-tree diagnostics', exact: true });
     };
     const importLabel = journey === 'phylogeny' ? 'Restore verified phylogeny experiment JSON (up to 10 MiB)'
-      : journey === 'ancestral' ? 'Import ancestral dataset or saved evidence JSON' : 'Import dated-tree dataset or saved diagnostics JSON';
+      : journey === 'ancestral' ? 'Import ancestral dataset or saved evidence JSON' : 'Import dated-tree dataset, diagnostics, clock or skyline JSON';
     const evidence = (panel: Locator) => journey === 'phylogeny' ? panel.getByRole('region', { name: 'Accepted root hypothesis', exact: true })
       : panel.getByTestId(journey === 'ancestral' ? 'ancestral-result' : journey === 'temporal' ? 'temporal-result' : 'strict-clock-result');
     const attribute = journey === 'phylogeny' ? 'data-root-result-id' : 'data-result-id';
