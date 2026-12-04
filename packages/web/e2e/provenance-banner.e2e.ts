@@ -8,7 +8,8 @@ import { expectExplorerIdentity, setupTestHarness } from './e2e-harness';
  * built from hashes of accession strings. Deleting the hash was necessary and
  * not sufficient: unavailable data must remain unavailable until a user
  * explicitly selects an illustration. Real retrieved sequences must retain
- * their analysis path and the banner must count the sequences actually used.
+ * a usable source cohort and an explicitly limited similarity preview.
+ * Missing or mismatched FASTA records must never yield an accepted cohort.
  *
  * That is what this file checks, and it checks it by CONTROLLING the network
  * rather than hoping. A test that merely opens the overlay and reads the banner
@@ -18,7 +19,8 @@ import { expectExplorerIdentity, setupTestHarness } from './e2e-harness';
  *
  * No-claim line: this proves the banner tracks the data source. It does not
  * prove the analysis behind the banner is correct; the distance matrix and the
- * clock are covered by unit tests in packages/core.
+ * clock are covered by unit tests in packages/core. Raw NCBI genomes do not
+ * enter the clock, skyline or selection analyses.
  */
 
 /**
@@ -93,6 +95,11 @@ async function openPhylodynamics(page: Page) {
 
   const overlay = page.locator('[data-testid="overlay-phylodynamics"]');
   await overlay.waitFor({ timeout: 20000 });
+  const catalogScope = overlay.locator('summary').filter({ hasText: 'Existing catalog search and method scope' });
+  if (await catalogScope.count()) {
+    await catalogScope.click();
+    await overlay.getByRole('button', { name: 'Open existing NCBI phylogeny search' }).click();
+  }
 
   // Wait for the POSITIVE settled condition, not for LOADING to disappear.
   //
@@ -119,6 +126,8 @@ function mockNcbi(
   fastaCount: number,
   uidBase: number
 ) {
+  const sequences = accessions.map((_, i) =>
+    'ACGTTGCAAGGCTTACGCATTGCA'.repeat(120 + i * 7) + 'ACGT'.repeat(i + 1));
   return async (route: Route) => {
     const url = route.request().url();
 
@@ -141,9 +150,8 @@ function mockNcbi(
       accessions.forEach((acc, i) => {
         result[String(uidBase + i)] = {
           uid: String(uidBase + i),
-          // fetchSequenceSummaries reads `caption` for the accession. Supplying
-          // only `accessionversion` makes it fall back to the numeric uid, which
-          // never matches the FASTA headers and silently drops every sequence.
+          // Metadata and FASTA refer to exactly the same sequence version and
+          // full length. The client rejects inconsistent or partial cohorts.
           caption: acc,
           accessionversion: `${acc}.1`,
           title: `Synthetic phage record ${acc}`,
@@ -151,7 +159,7 @@ function mockNcbi(
           subtype: 'collection_date',
           subname: dates[i],
           createdate: dates[i].replace(/-/g, '/'),
-          slen: '2900',
+          slen: String(sequences[i].length),
         };
       });
       return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ result }) });
@@ -161,8 +169,7 @@ function mockNcbi(
       const fasta = accessions
         .slice(0, fastaCount)
         .map((acc, i) => {
-          const seq = 'ACGTTGCAAGGCTTACGCATTGCA'.repeat(120 + i * 7) + 'ACGT'.repeat(i + 1);
-          return `>${acc} synthetic test record\n${seq.match(/.{1,70}/g)!.join('\n')}\n`;
+          return `>${acc}.1 synthetic test record\n${sequences[i].match(/.{1,70}/g)!.join('\n')}\n`;
         })
         .join('');
       return route.fulfill({ contentType: 'text/plain', body: fasta });
@@ -179,7 +186,7 @@ function mockNcbi(
  * whole app -- three inits pushed the test past a five-minute budget and made
  * it unusable in CI, which runs at 180 s per test. Switching phage costs a
  * click: the overlay's effect keys on the phage, so it re-analyses, and the
- * API cache key includes the phage so no stale result can be served.
+ * accepted source cohort is bound to that phage and repository instance.
  */
 async function switchPhage(page: Page, pattern: RegExp): Promise<void> {
   // Close the overlay so the list is reachable.
@@ -207,7 +214,7 @@ async function switchPhage(page: Page, pattern: RegExp): Promise<void> {
  * database back from IndexedDB instead, so the expensive boot happens once.
  *
  * The phases stay independent in what they assert: each reroutes the network
- * from scratch and clears the API cache, so no phase can pass on a result the
+ * from scratch and changes the accepted source, so no phase can pass on a result the
  * previous one produced.
  */
 test('the provenance banner tracks the data that was actually used', async ({
@@ -238,17 +245,17 @@ test('the provenance banner tracks the data that was actually used', async ({
     /\bREAL DATA\b/
   );
   expect(body).toMatch(/DATA UNAVAILABLE/);
-  await expect(overlay.getByRole('img', { name: /UPGMA phylogenetic tree/ })).toHaveCount(0);
+  await expect(overlay.getByRole('img', { name: /UPGMA/ })).toHaveCount(0);
   await overlay.getByRole('button', { name: 'Show synthetic phylodynamics illustration' }).click();
   await expect(overlay).toContainText('15 synthetic 300-base sequences');
-  await expect(overlay.getByRole('img', { name: /UPGMA phylogenetic tree/ })).toBeVisible();
+  await expect(overlay.getByRole('img', { name: /Synthetic UPGMA tree illustration/ })).toBeVisible();
 
   // ---------------------------------------------------------------------
   // Phase 2: six dated records with six FASTA bodies of DIFFERENT lengths,
   // which is the real shape of GenBank records for one phage and the shape the
   // old aligned-only path could not handle. If the alignment-free matrix were
-  // ever unwired, the analysis would throw and land on the demo path, failing
-  // this phase.
+  // ever unwired, the similarity preview would be unavailable, failing this
+  // phase. An accepted source cohort alone does not prove a preview was drawn.
   //
   // Six, not five: a test sitting exactly on the minimum tells you nothing
   // about which side of it the code is on.
@@ -264,24 +271,28 @@ test('the provenance banner tracks the data that was actually used', async ({
 
   await switchPhage(page, /T4/i);
   overlay = await openPhylodynamics(page);
+  await expect(overlay.getByRole('img', { name: /Mash and UPGMA similarity dendrogram/ })).toBeVisible({ timeout: 120000 });
   body = (await overlay.innerText()).replace(/\s+/g, ' ');
 
   // This is what makes phase 1 meaningful. If the overlay could never reach the
   // real path in this harness, phase 1 would pass trivially and prove nothing.
   expect(body, 'real sequences must produce a REAL DATA banner').toMatch(/\bREAL DATA\b/);
 
-  const full = body.match(/based on (\d+) dated sequences/i);
-  expect(full).not.toBeNull();
-  expect(Number(full![1])).toBe(accessions.length);
+  expect(body).toContain(`${accessions.length} complete, accession-matched sequence records`);
+  expect(body).toContain(`Mash/UPGMA similarity preview: ${accessions.length} records`);
+  await expect(overlay.getByRole('button', { name: /Clock|Skyline/ })).toHaveCount(0);
+  expect(body).not.toContain('Clock R²'); expect(body).not.toContain('dN/dS:');
+  await expect(overlay.getByRole('button', { name: 'Export source cohort JSON' })).toBeVisible();
 
-  // The year range must come from the subset that was analysed.
+  // The original date reports remain visible in the source records.
+  await overlay.locator('summary').filter({ hasText: 'Every record, collection-date precision and preview exclusion' }).click();
+  body = (await overlay.innerText()).replace(/\s+/g, ' ');
   expect(body).toContain(String(Math.min(...years)));
   expect(body).toContain(String(Math.max(...years)));
 
   // ---------------------------------------------------------------------
   // Phase 3: the search finds eight records, only six FASTA bodies come back.
-  // Ordinary NCBI behaviour, and where the over-reporting bug lived: the banner
-  // quoted the accession count rather than the number analysed.
+  // A partial response cannot produce an accession-matched source cohort.
   // ---------------------------------------------------------------------
   const found = 8;
   const returned = 6;
@@ -302,12 +313,11 @@ test('the provenance banner tracks the data that was actually used', async ({
   overlay = await openPhylodynamics(page);
   body = (await overlay.innerText()).replace(/\s+/g, ' ');
 
-  expect(body, 'six retrieved sequences retain the real analysis path').toMatch(/\bREAL DATA\b/);
-  const m = body.match(/based on (\d+) dated sequences/i);
-  expect(m).not.toBeNull();
-  expect(Number(m![1])).toBe(returned);
-  expect(Number(m![1])).not.toBe(found);
-  expect(body).toContain('Equal-length raw genomes are insufficient');
+  expect(body).toContain('DATA UNAVAILABLE');
+  expect(body).toContain('omitted requested accession');
+  expect(body).not.toMatch(/\bREAL DATA\b|\bDEMO MODE\b/);
+  await expect(overlay.getByTestId('ncbi-source-cohort')).toHaveCount(0);
+  await expect(overlay.getByRole('button', { name: /^Export / })).toHaveCount(0);
 
   await finalize();
 });

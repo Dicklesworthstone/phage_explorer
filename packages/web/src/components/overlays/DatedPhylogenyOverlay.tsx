@@ -24,7 +24,7 @@ export function DatedPhylogenyOverlay(props: {repository:PhageRepository|null;cu
   const {isOpen}=useOverlay();const [catalog,setCatalog]=useState(false);
   if(!isOpen('phylodynamics'))return null;
   if(catalog&&props.currentPhage&&!props.currentPhage.localGenome)return <Suspense fallback={<Overlay id="phylodynamics" title="Loading catalog phylogeny"><p>Loading the existing NCBI sequence workflow…</p></Overlay>}>
-    <CatalogPhylodynamics {...props}/>
+    <CatalogPhylodynamics {...props} onReturnToLocal={()=>setCatalog(false)}/>
   </Suspense>;
   return <TemporalSignalPanel localGenome={!!props.currentPhage?.localGenome} canSearch={!!props.currentPhage&&!props.currentPhage.localGenome} onCatalog={()=>setCatalog(true)}/>;
 }
@@ -113,8 +113,10 @@ function TemporalSignalPanel({localGenome,canSearch,onCatalog}:{localGenome:bool
       {ancestralOpen&&<Suspense fallback={<p>Loading alignment-based reconstruction…</p>}><AncestralReconstructionPanel temporalInput={accepted?.dataset} rootedInput={ancestralRoot}/></Suspense>}
       {localGenome&&<p>Reference data unavailable for this local genome. Its name and sequence are not sent to external reference services. Sequence analyses remain available.</p>}
       <details><summary>Existing catalog search and method scope</summary>
-        <p>The existing NCBI sequence search and alignment-free Mash/UPGMA tree viewer remain available separately. They do not supply this workflow's date-independent rooted phylogram.
-          Close and reopen this overlay to return to local diagnostics.</p>
+        <p>NCBI discovery exports complete versioned FASTA, original collection-date metadata and a source archive.
+          Its Mash/UPGMA similarity preview does not supply this workflow's date-independent rooted phylogram.
+          Save or export accepted work before switching. The discovery view has an explicit return button;
+          returning does not align raw genomes, import dates or confirm study design.</p>
         <button type="button" disabled={!canSearch||busy} onClick={()=>{session.cancel();onCatalog();}}>Open existing NCBI phylogeny search</button>
       </details>
       <label style={labelStyle} htmlFor={`${id}-saved`}>Import dated-tree dataset or saved diagnostics JSON</label>

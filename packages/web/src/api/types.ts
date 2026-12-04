@@ -97,6 +97,7 @@ export interface NCBIESearchResult {
 export interface NCBIESummaryDoc {
   uid: string;
   caption: string;
+  accessionversion?: string;
   title: string;
   extra: string;
   gi: number;
@@ -124,20 +125,57 @@ export interface NCBIESummaryDoc {
   strain: string;
 }
 
-/** Processed phylodynamics data for overlay */
+/** Source date precision is retained; these bounds never imply an observed instant.
+ * Bounds are inclusive UTC ISO timestamps. Missing/unsupported values retain raw text. */
+export interface NCBICollectionDate {
+  raw: string | null;
+  precision: 'year' | 'month' | 'day' | 'hour' | 'minute' | 'second' | 'range' | 'unavailable';
+  earliest: string | null;
+  latest: string | null;
+  reason: string | null;
+}
+
+export interface NCBICohortSample extends NCBISequenceRecord {
+  collectionDate: NCBICollectionDate;
+}
+
+/** Discovery metadata, including records whose collection date cannot be resolved. */
 export interface PhylodynamicsData {
-  sequences: Array<{
+  query: string;
+  retrievedAt: string;
+  searchUrl: string;
+  summaryUrls: string[];
+  queryTranslation: string | null;
+  totalSearchResults: number;
+  requestedIds: string[];
+  sequences: NCBICohortSample[];
+}
+
+export interface NCBIFastaData {
+  url: string;
+  retrievedAt: string;
+  /** Exact decoded response text, including headers, wrapping and line endings. */
+  text: string;
+  records: Array<{ requestedAccession: string; accession: string; header: string; sequence: string }>;
+}
+
+/** A source archive, not an alignment or inferred phylogeny. DNA occurs only
+ * once, in the original FASTA; each metadata row identifies its matched record. */
+export interface NCBISourceCohort {
+  format: 'phage-explorer-ncbi-cohort';
+  version: 1;
+  discovery: Omit<PhylodynamicsData, 'sequences'>;
+  fasta: Omit<NCBIFastaData, 'records'> & { sha256: string };
+  records: Array<{
     accession: string;
-    organism: string;
-    collectionDate: Date;
-    country?: string;
-    host?: string;
+    requestedAccession: string;
+    header: string;
     sequenceLength: number;
+    sequenceSha256: string;
+    metadata: NCBICohortSample;
+    exactDayExclusion: string | null;
   }>;
-  timeRange: { earliest: Date; latest: Date };
-  countryBreakdown: Record<string, number>;
-  hostBreakdown: Record<string, number>;
-  temporalCoverage: Array<{ date: Date; count: number }>;
+  limitations: string[];
 }
 
 // ============================================================================

@@ -9,7 +9,7 @@
  * Hotkey: Ctrl+Shift+Y (phylod[Y]namics)
  */
 
-import React, { useEffect, useRef, useState, useCallback } from 'react';
+import React, { useEffect, useRef, useState, useCallback, useMemo } from 'react';
 import type { PhageFull } from '@phage-explorer/core';
 import type { PhageRepository } from '../../db';
 import { useTheme } from '../../hooks/useTheme';
@@ -42,14 +42,19 @@ import {
   fetchDatedPhageSequences,
   fetchSequencesFasta,
   getPhageSearchTerms,
-  getCached,
-  setCache,
-  generateCacheKey,
-} from '../../api';
+  createNCBISourceCohort,
+  exportNCBICohortFasta,
+  exportNCBICohortDates,
+  exportNCBICohortMetadata,
+  NCBI_COHORT_LIMITS,
+} from '../../api/ncbi-entrez';
+import type { NCBISourceCohort } from '../../api/types';
+import { downloadString } from '../../utils/export';
 
 interface PhylodynamicsOverlayProps {
   repository: PhageRepository | null;
   currentPhage: PhageFull | null;
+  onReturnToLocal?: () => void;
 }
 
 export function PhylodynamicsStats({ result, colors }: {
@@ -94,7 +99,7 @@ type ViewMode = 'tree' | 'clock' | 'skyline';
 type DataSource = 'loading' | 'real' | 'demo' | 'error';
 
 export function PhylodynamicsOverlay({
-  currentPhage,
+  repository, currentPhage, onReturnToLocal,
 }: PhylodynamicsOverlayProps): React.ReactElement | null {
   const { theme } = useTheme();
   const colors = theme.colors;
@@ -104,24 +109,28 @@ export function PhylodynamicsOverlay({
   const clockCanvasRef = useRef<HTMLCanvasElement>(null);
   const skylineCanvasRef = useRef<HTMLCanvasElement>(null);
 
-  const [loading, setLoading] = useState(false);
   const [viewMode, setViewMode] = useState<ViewMode>('tree');
-  const [storedResult, setResult] = useState<PhylodynamicsResult | null>(null);
-  const [resultKey, setResultKey] = useState<string | null>(null);
-  const [demoPhageId, setDemoPhageId] = useState<number | null>(null);
+  const [demoSource, setDemoSource] = useState<{ phage: PhageFull | null; repository: PhageRepository | null } | null>(null);
   const [retryCount, setRetryCount] = useState(0);
-  const demonstration = demoPhageId === (currentPhage?.id ?? -1);
-  const inputKey = `${currentPhage?.id ?? 'none'}:${demonstration ? 'demo' : 'real'}:${retryCount}`;
-  const result = resultKey === inputKey ? storedResult : null;
-  useEffect(() => { setDemoPhageId(null); }, [currentPhage?.id]);
-  const [error, setError] = useState<string | null>(null);
-  const [dataSource, setDataSource] = useState<DataSource>('loading');
-  const [apiMessage, setApiMessage] = useState<string>('');
-  const [sequenceCount, setSequenceCount] = useState<number>(0);
-
-  // Track if overlay is open to avoid stale closure issues
-  const wasOpenRef = useRef(false);
-  const lastAnalyzedKeyRef = useRef<string | null>(null);
+  const [recordLimitDraft, setRecordLimitDraft] = useState('30');
+  const [recordLimit, setRecordLimit] = useState(30);
+  const proposedLimit = Number(recordLimitDraft);
+  const validLimit = Number.isSafeInteger(proposedLimit) && proposedLimit >= 1 && proposedLimit <= NCBI_COHORT_LIMITS.records;
+  const demonstration = demoSource !== null && demoSource.phage === currentPhage && demoSource.repository === repository;
+  const open = isOpen('phylodynamics');
+  const input = useMemo(() => ({ phage: currentPhage, repository, open, demonstration, retryCount, recordLimit }),
+    [currentPhage, repository, open, demonstration, retryCount, recordLimit]);
+  const [snapshot, setSnapshot] = useState<{
+    input: typeof input; loading: boolean; result: PhylodynamicsResult | null;
+    cohort: NCBISourceCohort | null; source: DataSource; error: string | null; message: string; count: number;
+  } | null>(null);
+  const current = snapshot?.input === input ? snapshot : null;
+  const result = current?.result ?? null, cohort = current?.cohort ?? null;
+  const loading = open && (!current || current.loading);
+  const error = current?.error ?? null, dataSource = current?.source ?? 'loading';
+  const apiMessage = current?.message ?? '', sequenceCount = current?.count ?? 0;
+  const requestController = useRef<AbortController | null>(null);
+  const [exportError, setExportError] = useState<{ input: typeof input; message: string } | null>(null);
 
   // Hotkey: Ctrl+Shift+Y (phylod[Y]namics)
   useHotkey(
@@ -130,207 +139,92 @@ export function PhylodynamicsOverlay({
     { modes: ['NORMAL'] }
   );
 
-  // Run analysis when overlay opens
+  // Discovery, exact source records and preview share one owner. Cached legacy
+  // analysis-only objects are deliberately not accepted as source cohorts.
   useEffect(() => {
-    const nowOpen = isOpen('phylodynamics');
-    const justOpened = nowOpen && !wasOpenRef.current;
-    wasOpenRef.current = nowOpen;
-
-    if (!nowOpen) {
-      return;
-    }
-
-    const phageKey = inputKey;
-    const phageName = currentPhage?.name ?? 'bacteriophage';
-    const shouldRun = justOpened || lastAnalyzedKeyRef.current !== phageKey || !result;
-    if (!shouldRun) return;
-
-    setLoading(true);
-    setError(null);
-    setDataSource('loading');
-    setApiMessage('');
-    setResult(null);
-
-    let cancelled = false;
-
+    if (!input.open) return;
+    const controller = new AbortController(); requestController.current = controller;
+    const signal = controller.signal;
+    let state = { input, loading: true, result: null as PhylodynamicsResult | null,
+      cohort: null as NCBISourceCohort | null, source: 'loading' as DataSource,
+      error: null as string | null, message: '', count: 0 };
+    const publish = (next: Partial<typeof state>) => {
+      if (signal.aborted) return;
+      state = { ...state, ...next }; setSnapshot(state);
+    };
+    publish({}); setViewMode('tree');
     const runAnalysis = async () => {
       try {
-        lastAnalyzedKeyRef.current = phageKey;
-
-        // Check cache first
-        const cacheKey = generateCacheKey('phylodynamics', { phageKey, phageName, method: 'explicit-demo-coding-alignment-3' });
-        const cached = getCached<{ result: PhylodynamicsResult; source: 'real' | 'demo'; count: number }>(cacheKey);
-        if (cached) {
-          if (cancelled) return;
-          setResultKey(phageKey);
-          setResult(cached.result);
-          setDataSource(cached.source);
-          setSequenceCount(cached.count);
-          setApiMessage(cached.source === 'real' ? 'Data loaded from cache' : '');
-          setLoading(false);
+        if (!input.phage) throw new Error('Select a catalog genome before searching NCBI.');
+        if (input.phage.localGenome && !input.demonstration) {
+          throw new Error('Private imported genome names and sequences are not sent to NCBI. Use the local research workbench.');
+        }
+        if (input.demonstration) {
+          const sequences = generateDemoPhylodynamicsData(15, 300, 5);
+          publish({ result: analyzePhylodynamics(sequences), source: 'demo', count: sequences.length,
+            message: 'Explicit illustration: 15 synthetic 300-base sequences with generated dates over five years. These are not sampled organisms or reproducible observations.' });
           return;
         }
-
-        if (demonstration) {
-          const seed = currentPhage?.id ?? 1;
-          const sequences = generateDemoPhylodynamicsData(15, 300, seed);
-          const analysisResult = analyzePhylodynamics(sequences);
-          if (cancelled) return;
-          setResultKey(phageKey);
-          setResult(analysisResult);
-          setDataSource('demo');
-          setSequenceCount(sequences.length);
-          setApiMessage(`Explicit illustration: 15 synthetic 300-base sequences, seed ${seed}, with generated dates. These are not samples of ${phageName}.`);
-          return;
-        }
-
-        // Try real API: Search NCBI for dated phage sequences
-        let usedRealData = false;
-        try {
-          // Get search terms for this phage
-          const searchTerms = getPhageSearchTerms(phageName);
-          setApiMessage(`Searching NCBI for dated ${searchTerms[0]} sequences...`);
-
-          // Try each search term until we get results
-          for (const term of searchTerms) {
-            const ncbiResult = await fetchDatedPhageSequences(term, 30);
-            if (cancelled) return;
-
-            if (ncbiResult.success && ncbiResult.data.sequences.length >= 5) {
-              setApiMessage(`Found ${ncbiResult.data.sequences.length} dated sequences. Building phylogeny...`);
-
-              // Fetch the ACTUAL sequences.
-              //
-              // This used to be `generatePseudoSequence(seq.accession, ...)`, a
-              // hash of the accession string, with the comment "Real sequences
-              // would need alignment which is expensive". The alignment concern
-              // was real -- Jukes-Cantor needs aligned equal-length sequences,
-              // and aligning 30 phage genomes in a browser is not practical --
-              // but the resolution was to synthesise the input and keep the
-              // "REAL DATA" banner over a tree, clock rate and skyline computed
-              // entirely from hashes.
-              //
-              // Alignment-free Mash distance removes the constraint that forced
-              // the shortcut, so the real sequences can be used directly. The
-              // matrix is built below and passed into the analysis; without
-              // that, the tree would silently fall back to Jukes-Cantor and
-              // compare non-homologous columns of unaligned genomes.
-              setApiMessage(`Fetching ${ncbiResult.data.sequences.length} sequences from NCBI...`);
-              const accessions = ncbiResult.data.sequences.map(seq => seq.accession);
-              const fastaResult = await fetchSequencesFasta(accessions);
-              if (cancelled) return;
-
-              if (!fastaResult.success || fastaResult.data.size < 5) {
-                // Not enough real sequence to build a tree. Report unavailable
-                // data; illustrations require a separate user action.
-                break;
-              }
-
-              const datedSequences: DatedSequence[] = ncbiResult.data.sequences
-                .map(seq => {
-                  const bare = seq.accession.split('.')[0];
-                  const sequence = fastaResult.data.get(bare) ?? fastaResult.data.get(seq.accession);
-                  if (!sequence) return null;
-                  return {
-                    id: seq.accession,
-                    date: seq.collectionDate.getFullYear() + seq.collectionDate.getMonth() / 12,
-                    sequence,
-                  };
-                })
-                .filter((d): d is DatedSequence => d !== null);
-
-              if (datedSequences.length < 5) break;
-
-              // Alignment-free distances from MinHash sketches.
-              //
-              // This is the step that makes the real sequences usable. Every
-              // number below it -- tree, clock rate, skyline -- is derived from
-              // this matrix, so if the sketches cannot be built there is no
-              // analysis to show. Keep missing data distinct from illustrations.
-              await initMinHashWasm();
-              if (cancelled) return;
-              const sketches = new SketchCache();
-              let sketchesOk = true;
-              for (const d of datedSequences) {
-                if (!sketches.getOrBuild(d.id, d.sequence)) {
-                  sketchesOk = false;
-                  break;
-                }
-              }
-              if (!sketchesOk) break;
-
-              const distances = computeAlignmentFreeDistanceMatrix(
-                datedSequences,
-                (a, b) => {
-                  const sa = sketches.get(a.id);
-                  const sb = sketches.get(b.id);
-                  if (!sa || !sb) return 0;
-                  return estimateJaccard(sa.signature, sb.signature);
-                },
-                MINHASH_DEFAULT_K
-              );
-
-              // Run phylodynamic analysis
-              const analysisResult = analyzePhylodynamics(datedSequences, {
-                runClock: true,
-                runSkyline: true,
-                runSelection: true,
-                distances,
-              });
-
-              if (cancelled) return;
-              setResultKey(phageKey);
-              setResult(analysisResult);
-              setDataSource('real');
-              // Report what was ANALYSED, not what was found. These differ
-              // whenever a fetch returns fewer sequences than the search did,
-              // and the banner used to quote the larger number.
-              setSequenceCount(datedSequences.length);
-              const years = datedSequences.map(d => Math.floor(d.date));
-              setApiMessage(
-                `Analysis based on ${datedSequences.length} dated sequences from NCBI ` +
-                `(${Math.min(...years)}-${Math.max(...years)})`
-              );
-              usedRealData = true;
-
-              // Cache the result
-              setCache(
-                cacheKey,
-                { result: analysisResult, source: 'real' as const, count: datedSequences.length },
-                { ttl: 24 * 60 * 60 * 1000 }
-              );
-              break;
-            }
+        for (const term of getPhageSearchTerms(input.phage.name)) {
+          publish({ message: `Searching NCBI for ${term} sequence records…` });
+          const metadata = await fetchDatedPhageSequences(term, input.recordLimit, signal);
+          signal.throwIfAborted();
+          if (!metadata.success) {
+            if (metadata.error.code === 'NO_SEQUENCES') continue;
+            throw new Error(metadata.error.message);
           }
-        } catch {
-          // Keep failure separate from the explicit demonstration path.
+          publish({ message: `Fetching ${metadata.data.sequences.length} complete sequence records…` });
+          const fasta = await fetchSequencesFasta(metadata.data.sequences.map(row => row.accession), signal);
+          signal.throwIfAborted();
+          if (!fasta.success) throw new Error(fasta.error.message);
+          const accepted = await createNCBISourceCohort(metadata.data, fasta.data, signal);
+          const eligible = accepted.records.filter(row => !row.exactDayExclusion);
+          const baseMessage = `${accepted.records.length} complete NCBI records retrieved for “${term}”; ${eligible.length} have a resolved collection day.`;
+          publish({ cohort: accepted, source: 'real', count: accepted.records.length, message: baseMessage });
+          if (eligible.length < 5) {
+            publish({ message: `${baseMessage} The dated similarity preview needs five resolved-day records. All source records remain exportable.` });
+            return;
+          }
+          // Dates here are labels, not clock observations. Partial/range dates
+          // are never assigned a representative day; all remain in the cohort.
+          const datedSequences: DatedSequence[] = eligible.map(row => {
+            const day = new Date(row.metadata.collectionDate.earliest!.slice(0, 10) + 'T00:00:00.000Z');
+            const year = day.getUTCFullYear();
+            const start = new Date(day); start.setUTCMonth(0, 1);
+            const end = new Date(start); end.setUTCFullYear(year + 1);
+            return { id: row.accession, date: year + (day.getTime() - start.getTime()) / (end.getTime() - start.getTime()),
+              sequence: fasta.data.records.find(record => record.accession === row.accession)!.sequence };
+          });
+          try {
+            await initMinHashWasm(); signal.throwIfAborted();
+            const sketches = new SketchCache();
+            for (const row of datedSequences) {
+              if (!sketches.getOrBuild(row.id, row.sequence)) throw new Error(`No usable MinHash sketch for ${row.id}.`);
+            }
+            const distances = computeAlignmentFreeDistanceMatrix(datedSequences, (a, b) => {
+              const left = sketches.get(a.id), right = sketches.get(b.id);
+              if (!left || !right) throw new Error('A required MinHash sketch is unavailable.');
+              return estimateJaccard(left.signature, right.signature);
+            }, MINHASH_DEFAULT_K);
+            publish({ result: analyzePhylodynamics(datedSequences, { distances,
+              runClock: false, runSkyline: false, runSelection: false }),
+              message: `${baseMessage} Mash/UPGMA similarity preview: ${eligible.length} records. No clock, skyline or selection inference.` });
+          } catch (cause) {
+            signal.throwIfAborted();
+            publish({ message: `${baseMessage} Similarity preview unavailable: ${cause instanceof Error ? cause.message : String(cause)} All source records remain exportable.` });
+          }
+          return;
         }
-
-        // Missing data is not permission to substitute synthetic sequences.
-        if (!usedRealData) {
-          if (cancelled) return;
-          setResult(null);
-          setDataSource('error');
-          setError('At least five dated nucleotide sequences and usable MinHash sketches are required. No usable cohort was retrieved; NCBI may be unavailable or the selected phage may lack dated records. Retry the search or explicitly select the synthetic illustration.');
-        }
+        throw new Error('No sequence cohort was returned for the catalog search terms. Retry the search or use local inputs.');
       } catch (err) {
-        if (cancelled) return;
-        setResult(null);
-        setDataSource('error');
-        setError(err instanceof Error ? err.message : 'Phylodynamics analysis failed.');
+        if (!signal.aborted) publish({ result: null, cohort: null, source: 'error', error: err instanceof Error ? err.message : 'NCBI discovery failed.' });
       } finally {
-        if (!cancelled) {
-          setLoading(false);
-        }
+        publish({ loading: false });
       }
     };
-
-    runAnalysis();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [isOpen, result, currentPhage, inputKey, demonstration]);
+    void runAnalysis();
+    return () => { controller.abort(); if (requestController.current === controller) requestController.current = null; };
+  }, [input]);
 
   // Generate pseudo-sequence from accession for analysis
   // This creates a deterministic sequence that can be used for tree building
@@ -459,8 +353,8 @@ export function PhylodynamicsOverlay({
       ctx.fillStyle = colors.textDim;
       ctx.font = '10px monospace';
       ctx.textAlign = 'center';
-      ctx.fillText('← Past', padding + 40, height - padding / 2 + 12);
-      ctx.fillText('Present →', width - padding - 40, height - padding / 2 + 12);
+      ctx.fillText(dataSource === 'real' ? 'Observed sequences' : 'Present (illustration)', padding + 80, height - padding / 2 + 12);
+      ctx.fillText(dataSource === 'real' ? 'Greater clustering distance' : 'Past (illustration) →', width - padding - 100, height - padding / 2 + 12);
     };
 
     draw();
@@ -468,7 +362,7 @@ export function PhylodynamicsOverlay({
     const resizeObserver = new ResizeObserver(draw);
     resizeObserver.observe(canvas);
     return () => resizeObserver.disconnect();
-  }, [isOpen, viewMode, result, colors]);
+  }, [isOpen, viewMode, result, colors, dataSource]);
 
   // Draw root-to-tip regression (molecular clock)
   useEffect(() => {
@@ -739,15 +633,43 @@ export function PhylodynamicsOverlay({
     return () => resizeObserver.disconnect();
   }, [isOpen, viewMode, result, colors]);
 
-  if (!isOpen('phylodynamics')) return null;
+  if (!open) return null;
+  const exportCohort = (kind: 'fasta' | 'original' | 'metadata' | 'dates' | 'json') => {
+    if (!cohort) return;
+    try {
+      const content = kind === 'fasta' ? exportNCBICohortFasta(cohort) : kind === 'original' ? cohort.fasta.text
+        : kind === 'metadata' ? exportNCBICohortMetadata(cohort) : kind === 'dates' ? exportNCBICohortDates(cohort)
+          : JSON.stringify(cohort, null, 2) + '\n';
+      const extension = kind === 'fasta' || kind === 'original' ? 'fasta' : kind === 'json' ? 'json' : 'tsv';
+      downloadString(content, `ncbi-cohort-${kind}.${extension}`, kind === 'json' ? 'application/json'
+        : extension === 'tsv' ? 'text/tab-separated-values' : 'text/plain');
+      setExportError(null);
+    } catch (cause) {
+      setExportError({ input, message: cause instanceof Error ? cause.message : 'Could not export the current cohort.' });
+    }
+  };
 
   return (
-    <Overlay id="phylodynamics" title="PHYLODYNAMIC TRAJECTORY EXPLORER" size="xl">
+    <Overlay id="phylodynamics" title={demonstration ? 'SYNTHETIC PHYLODYNAMICS ILLUSTRATION' : 'NCBI SOURCE COHORT & SIMILARITY'} size="xl">
       <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem', height: '100%' }}>
-        <div>
-          <button type="button" onClick={() => { setDemoPhageId(null); setRetryCount(n => n + 1); }}>Search real dated sequences</button>
-          <button type="button" onClick={() => setDemoPhageId(currentPhage?.id ?? -1)}>Show synthetic phylodynamics illustration</button>
+        <div style={{ display: 'flex', gap: '.5rem', flexWrap: 'wrap' }}>
+          <label>Maximum NCBI records{' '}
+            <input type="number" aria-label="Maximum NCBI records" min={1} max={NCBI_COHORT_LIMITS.records} step={1}
+              value={recordLimitDraft} onChange={event => setRecordLimitDraft(event.target.value)} style={{ width: '5rem' }} />
+          </label>
+          <button type="button" disabled={!currentPhage || !!currentPhage.localGenome || !validLimit}
+            onClick={() => { setRecordLimit(proposedLimit); setDemoSource(null); setRetryCount(n => n + 1); }}>Search real dated sequences</button>
+          <button type="button" onClick={() => setDemoSource({ phage: currentPhage, repository })}>Show synthetic phylodynamics illustration</button>
+          <button type="button" disabled={!loading} onClick={() => {
+            requestController.current?.abort();
+            setSnapshot({ input, loading: false, result: null, cohort: null, source: 'error',
+              error: 'NCBI work cancelled. Retry to retrieve a new complete cohort.', message: '', count: 0 });
+          }}>Cancel NCBI work</button>
+          {onReturnToLocal && <button type="button" onClick={onReturnToLocal}>Return to local research workbench</button>}
         </div>
+        {!validLimit && <p role="alert">Choose a whole number from 1 to {NCBI_COHORT_LIMITS.records} records.</p>}
+        <p>Search applies the chosen record limit. Complete FASTA responses are limited to 10 MiB; lower the limit and search again
+          if the response is too large. Local import and analysis have their own limits and may require a smaller subset.</p>
         {/* Data source banner */}
         <div
           style={{
@@ -766,7 +688,7 @@ export function PhylodynamicsOverlay({
           )}
           {dataSource === 'real' && (
             <>
-              <strong style={{ color: colors.success }}>REAL DATA</strong>: {apiMessage || `Analysis based on ${sequenceCount} dated sequences from NCBI GenBank.`}
+              <strong style={{ color: colors.success }}>REAL DATA</strong>: {apiMessage || `${sequenceCount} source records from NCBI GenBank.`}
             </>
           )}
           {dataSource === 'demo' && (
@@ -781,6 +703,50 @@ export function PhylodynamicsOverlay({
           )}
         </div>
 
+        {cohort && <section aria-label="Retrieved NCBI source cohort" data-testid="ncbi-source-cohort">
+          <h3>{cohort.records.length} complete, accession-matched sequence records</h3>
+          <p>Query: <strong>{cohort.discovery.query}</strong>. Retrieved {cohort.fasta.retrievedAt}.
+            The search reported {cohort.discovery.totalSearchResults} matches; this cohort contains the requested {cohort.records.length} records.
+            No sequence is truncated. Records with uncertain or missing dates remain in every source export.</p>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '.5rem' }}>
+            <button type="button" onClick={() => exportCohort('fasta')}>Export complete FASTA for local tools</button>
+            <button type="button" onClick={() => exportCohort('dates')}>Export dates for local workbench</button>
+            <button type="button" onClick={() => exportCohort('metadata')}>Export full metadata TSV</button>
+            <button type="button" onClick={() => exportCohort('json')}>Export source cohort JSON</button>
+            <button type="button" onClick={() => exportCohort('original')}>Export original NCBI FASTA</button>
+          </div>
+          {exportError?.input === input && <p role="alert">{exportError.message}</p>}
+          <p>The local-tools FASTA uses accession.version headers and complete uppercase DNA. The original FASTA preserves
+            the received headers, case and wrapping; the JSON archive retains it with metadata and SHA-256 identities.</p>
+          <details><summary>Use these inputs in the local research workbench</summary>
+            <p>Export before leaving this discovery view. The complete FASTA can be opened in the local-genome importer.
+              For phylogeny, first prepare a supported homologous alignment while preserving the exported sequence IDs.
+              Return to the local workbench, choose “Infer an unrooted tree from aligned DNA”, supply that alignment and its homology evidence,
+              then choose and justify a root before attaching the dates table. Returning navigates only; it does not align sequences or confirm study design.</p>
+            <p>The compatible dates table preserves calendar years, months and days. Ranges, timestamps and unsupported dates have blank
+              date cells with the original report and reason in dateSource. The full metadata and source JSON preserve their stated bounds.
+              Missingness and uncertain dates remain explicit; date-independent cohort selection, alignment and rooting require your own justification.</p>
+          </details>
+          <details><summary>Every record, collection-date precision and preview exclusion</summary>
+            <div style={{ overflowX: 'auto' }}><table aria-label="NCBI cohort records and collection dates">
+              <thead><tr><th>Accession.version</th><th>Bases</th><th>Reported collection date</th><th>Precision</th><th>Dated preview eligibility</th></tr></thead>
+              <tbody>{cohort.records.map(row => <tr key={row.accession}>
+                <td><a href={`https://www.ncbi.nlm.nih.gov/nuccore/${row.accession}`} target="_blank" rel="noreferrer">{row.accession}</a></td>
+                <td>{row.sequenceLength}</td><td>{row.metadata.collectionDate.raw ?? 'Not supplied'}</td>
+                <td>{row.metadata.collectionDate.precision}</td><td>{row.exactDayExclusion ?? 'Resolved collection day'}</td>
+              </tr>)}</tbody>
+            </table></div>
+            <p>Preview inclusion requires five eligible records and usable sketches. Time precision is retained in the archive;
+              the similarity preview uses resolved calendar days only as labels.</p>
+          </details>
+          <details><summary>Source provenance and limitations</summary>
+            <p><a href={cohort.discovery.searchUrl} target="_blank" rel="noreferrer">Original NCBI search</a>{' · '}
+              <a href={cohort.fasta.url} target="_blank" rel="noreferrer">Versioned FASTA request</a></p>
+            <p>Original FASTA SHA-256: <code>{cohort.fasta.sha256}</code></p>
+            <ul>{cohort.limitations.map(limitation => <li key={limitation}>{limitation}</li>)}</ul>
+          </details>
+        </section>}
+
         {/* Info banner */}
         <div
           style={{
@@ -791,14 +757,16 @@ export function PhylodynamicsOverlay({
             fontSize: '0.9rem',
           }}
         >
-          <strong style={{ color: colors.accent }}>Phylodynamics</strong>: Time-scaled
-          evolutionary analysis using UPGMA trees, molecular clock regression, and
-          coalescent skyline for effective population size.
+          {demonstration ? <><strong style={{ color: colors.accent }}>Synthetic illustration</strong>: generated sequences and dates
+            demonstrate the legacy UPGMA, regression and skyline displays.</>
+            : <><strong style={{ color: colors.accent }}>Alignment-free similarity</strong>: Mash distances and UPGMA cluster fetched
+              sequences. This view does not estimate a molecular clock, ancestral dates, population skyline or selection.
+              Use the explicit local alignment and dated-tree workflows for supported inference.</>}
         </div>
 
         {/* View mode tabs */}
         <div style={{ display: 'flex', gap: '0.5rem' }}>
-          {(['tree', 'clock', 'skyline'] as ViewMode[]).map(mode => (
+          {((demonstration ? ['tree', 'clock', 'skyline'] : ['tree']) as ViewMode[]).map(mode => (
             <button
               key={mode}
               onClick={() => setViewMode(mode)}
@@ -814,7 +782,7 @@ export function PhylodynamicsOverlay({
                 textTransform: 'uppercase',
               }}
             >
-              {mode === 'tree' && '🌳 Tree'}
+              {mode === 'tree' && (demonstration ? '🌳 Tree' : 'Similarity dendrogram')}
               {mode === 'clock' && '⏱ Clock'}
               {mode === 'skyline' && '📈 Skyline'}
             </button>
@@ -828,13 +796,13 @@ export function PhylodynamicsOverlay({
           </OverlayLoadingState>
         ) : error ? (
           <OverlayErrorState
-            message="Phylodynamic analysis failed"
+            message="NCBI source cohort unavailable"
             details={error}
           />
         ) : !result ? (
           <OverlayEmptyState
-            message="No analysis data available"
-            hint="Select a phage to analyze phylodynamic trajectories."
+            message={cohort ? 'Similarity preview unavailable; complete source exports are available above' : 'No analysis data available'}
+            hint={cohort ? apiMessage : 'Select a catalog phage or return to the local research workbench.'}
           />
         ) : (
           <div
@@ -849,14 +817,14 @@ export function PhylodynamicsOverlay({
             <canvas
               ref={treeCanvasRef}
               role="img"
-              aria-label="UPGMA phylogenetic tree showing evolutionary relationships between phage sequences"
+              aria-label={demonstration ? 'Synthetic UPGMA tree illustration' : 'Mash and UPGMA similarity dendrogram of unaligned sequences'}
               style={{
                 width: '100%',
                 height: '100%',
                 display: viewMode === 'tree' ? 'block' : 'none',
               }}
             />
-            <canvas
+            {demonstration && <canvas
               ref={clockCanvasRef}
               role="img"
               aria-label="Root-to-tip regression plot for molecular clock analysis showing divergence over time"
@@ -865,8 +833,8 @@ export function PhylodynamicsOverlay({
                 height: '100%',
                 display: viewMode === 'clock' ? 'block' : 'none',
               }}
-            />
-            <canvas
+            />}
+            {demonstration && <canvas
               ref={skylineCanvasRef}
               role="img"
               aria-label="Coalescent skyline plot showing estimated effective population size over time"
@@ -875,12 +843,12 @@ export function PhylodynamicsOverlay({
                 height: '100%',
                 display: viewMode === 'skyline' ? 'block' : 'none',
               }}
-            />
+            />}
           </div>
         )}
 
         {/* Stats footer */}
-        {result && <PhylodynamicsStats result={result} colors={colors} />}
+        {result && demonstration && <PhylodynamicsStats result={result} colors={colors} />}
       </div>
     </Overlay>
   );

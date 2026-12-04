@@ -8,12 +8,15 @@ import { ComparisonDiffView } from './overlays/ComparisonOverlay';
 import { SequenceView } from './SequenceView';
 import { resetKeyboardManager } from '../keyboard/KeyboardManager';
 import { useWebPreferences } from '../store/createWebStore';
-import { serializeAnalysisRecord, type PhageFull } from '@phage-explorer/core';
+import { importLocalGenomes, serializeAnalysisRecord, type PhageFull } from '@phage-explorer/core';
 import type { PhageRepository, ProteinDomain } from '../db';
 import { ProteinDomainOverlay } from './overlays/ProteinDomainOverlay';
 import { OverlayProvider, useOverlay } from './overlays/OverlayProvider';
 import { PangenomeInversionPanel } from './overlays/PangenomeGraphOverlay';
 import { executePangenomeRequest, type PangenomeRequest } from '../workers/PangenomeSession';
+import { PhylodynamicsOverlay } from './overlays/PhylodynamicsOverlay';
+import { resetNCBIRateLimit } from '../api/rate-limit';
+import { parseTemporalSampleTable } from '../../../core/src/analysis/temporal-signal';
 
 type Props = Record<string, unknown>;
 const noop = () => {};
@@ -333,7 +336,7 @@ function DomainView({ repository, phage, open }: { repository: PhageRepository |
   return <ProteinDomainOverlay repository={repository} currentPhage={phage} />;
 }
 async function showDomains(source: ReturnType<typeof domainSource>, id = 1, open = true, missing = false) {
-  const tree = <OverlayProvider><DomainView repository={missing ? null : source.repository as PhageRepository}
+  const tree = <OverlayProvider><DomainView repository={missing ? null : source.repository as unknown as PhageRepository}
     phage={source.phages[id - 1]} open={open} /></OverlayProvider>;
   if (!root) await mount(tree);
   else await settle(() => { renderer.updateContainerSync(tree, root!, null); renderer.flushSyncWork(); });
@@ -538,7 +541,9 @@ describe('mounted inversion controls (native host; no browser download or layout
     URL.revokeObjectURL = noop;
     Object.assign(document, { body: { appendChild: noop }, createElement: (tag: string) => {
       if (tag !== 'a') return createElement(tag);
-      return { href: '', download: '', click() { filenames.push(this.download); }, remove: noop };
+      const anchor = { href: '', download: '', click: noop, remove: noop };
+      anchor.click = () => { filenames.push(anchor.download); };
+      return anchor;
     } });
     try {
       await settle(() => invoke(find(node => node.type === 'button' && node.textContent === 'Export inversion experiment JSON'), 'onClick'));
@@ -571,5 +576,187 @@ describe('mounted inversion controls (native host; no browser download or layout
     expect(find(node => node.type === 'fieldset').props.disabled).toBe(true);
     await settle(() => invoke(find(node => node.type === 'form'), 'onSubmit', { preventDefault: noop }));
     expect(calls).toBe(0);
+  });
+});
+
+function ncbiSources(sampleCount = 1) {
+  const sources = ['Alpha', 'Beta', 'Retired'].map((name, index) => ({
+    phage: { ...domainSource(name).phages[0], id: 1, name: `${name} query` },
+    repository: {} as PhageRepository,
+    uid: String(index + 11), accession: `AB${100001 + index}.1`,
+    sequence: ['ACGT'.repeat(8001), 'TGCA'.repeat(8002), 'GATTACA'.repeat(4400)][index],
+    date: ['2024', '2025-03-04', 'not collected'][index],
+  })).map((source, index) => ({ ...source, records: Array.from({ length: sampleCount }, (_, recordIndex) => ({
+    uid: String(Number(source.uid) * 100 + recordIndex),
+    accession: recordIndex === 0 ? source.accession : `AB${200001 + index * 100 + recordIndex}.1`,
+    sequence: 'G'.repeat(recordIndex) + source.sequence + 'T'.repeat(recordIndex),
+    date: sampleCount === 1 ? source.date : `${2020 + recordIndex}-06-01`,
+  })) }));
+  const requests: Array<{ source: string; stage: string; limit: string | null; signal: AbortSignal | null | undefined }> = [];
+  let held: { source: string; stage: string; gate: ReturnType<typeof domainGate> } | null = null;
+  let badVersion = false;
+  replaceGlobal('fetch', async (input: URL | RequestInfo, init?: RequestInit) => {
+    // This fixture exercises ownership, not rate-limiter wall time. The API
+    // suite separately checks real queued and streamed cancellation behavior.
+    resetNCBIRateLimit();
+    const url = new URL(String(input));
+    const stage = url.pathname.includes('esearch') ? 'search' : url.pathname.includes('esummary') ? 'summary' : 'fasta';
+    const source = sources.find(row => stage === 'search' ? url.searchParams.get('term')?.startsWith(row.phage.name + ' AND')
+      : url.searchParams.get('id') === row.records.map(record => stage === 'summary' ? record.uid : record.accession).join(','));
+    if (!source) throw new Error(`Unexpected fixture request: ${url.pathname}`);
+    requests.push({ source: source.phage.name, stage, limit: url.searchParams.get('retmax'), signal: init?.signal });
+    if (held?.source === source.phage.name && held.stage === stage) await held.gate.promise;
+    if (stage === 'search') return Response.json({ esearchresult: { count: String(source.records.length),
+      idlist: source.records.map(record => record.uid), querytranslation: source.phage.name } });
+    if (stage === 'summary') return Response.json({ result: Object.fromEntries(source.records.map(record => [record.uid, {
+      caption: record.accession.split('.')[0], accessionversion: record.accession, title: source.phage.name,
+      organism: source.phage.name, slen: record.sequence.length, subtype: 'collection_date', subname: record.date,
+    }])) });
+    return new Response(source.records.map(record => {
+      const accession = badVersion ? record.accession.replace(/\.1$/, '.9') : record.accession;
+      return `>${accession} ${source.phage.name}\r\n${record.sequence}\r\n`;
+    }).join(''));
+  });
+  resetNCBIRateLimit();
+  return { sources, requests,
+    hold(source: typeof sources[number], stage: string) { held = { source: source.phage.name, stage, gate: domainGate() }; },
+    release() { const previous = held; held = null; previous?.gate.resolve(); },
+    mismatch(value: boolean) { badVersion = value; },
+  };
+}
+function NcbiView({ source, open = true, onReturn = noop }: {
+  source: ReturnType<typeof ncbiSources>['sources'][number]; open?: boolean; onReturn?: () => void;
+}) {
+  const overlays = useOverlay();
+  useEffect(() => {
+    if (open) overlays.open('phylodynamics'); else overlays.close('phylodynamics');
+  }, [open, overlays.open, overlays.close]);
+  return <PhylodynamicsOverlay repository={source.repository} currentPhage={source.phage} onReturnToLocal={onReturn} />;
+}
+async function showNcbi(source: ReturnType<typeof ncbiSources>['sources'][number], open = true, onReturn = noop) {
+  const tree = <OverlayProvider><NcbiView source={source} open={open} onReturn={onReturn} /></OverlayProvider>;
+  if (!root) await mount(tree);
+  else await settle(() => { renderer.updateContainerSync(tree, root!, null); renderer.flushSyncWork(); });
+  await settle();
+}
+const hasNcbiCohort = () => container.all().some(node => node.props['data-testid'] === 'ncbi-source-cohort');
+async function waitNcbi(predicate: () => boolean) {
+  const deadline = performance.now() + 2000;
+  while (!predicate() && performance.now() < deadline) await settle();
+  expect(predicate()).toBe(true);
+}
+
+describe('mounted NCBI source cohort ownership (native host; no browser network/layout claim)', () => {
+  it('draws the real raw-genome similarity preview and removes synthetic clock views when returning from an illustration', async () => {
+    const fixture = ncbiSources(6), source = fixture.sources[0];
+    const similarityCanvas = () => container.all().find(node => node.type === 'canvas'
+      && node.props['aria-label'] === 'Mash and UPGMA similarity dendrogram of unaligned sequences');
+    await showNcbi(source); await waitNcbi(() => !!similarityCanvas());
+    expect(container.textContent).toContain('Mash/UPGMA similarity preview: 6 records');
+    expect(similarityCanvas()!.draws).toBeGreaterThan(0);
+    expect(container.textContent).not.toContain('Clock R²'); expect(container.textContent).not.toContain('dN/dS:');
+    expect(container.all().some(node => node.type === 'button' && /Clock|Skyline/.test(node.textContent))).toBe(false);
+    await domainClick('Show synthetic phylodynamics illustration'); await domainClick('⏱ Clock');
+    expect(container.textContent).toContain('DEMO MODE');
+    expect(container.all().some(node => node.type === 'canvas' && String(node.props['aria-label']).startsWith('Root-to-tip regression'))).toBe(true);
+    await domainClick('Search real dated sequences'); await waitNcbi(() => !!similarityCanvas());
+    expect(container.textContent).toContain('REAL DATA'); expect(container.textContent).not.toContain('DEMO MODE');
+    expect(container.textContent).not.toContain('Clock R²');
+    expect(container.all().some(node => node.type === 'canvas' && /molecular clock|Coalescent skyline/.test(String(node.props['aria-label'])))).toBe(false);
+    resetNCBIRateLimit();
+  });
+
+  it('exports full source DNA and original dates through real controls into supported local input parsers', async () => {
+    const fixture = ncbiSources(), source = fixture.sources[0];
+    let returned = 0;
+    await showNcbi(source, true, () => { returned++; }); await waitNcbi(hasNcbiCohort);
+    expect(container.textContent).toContain('1 complete, accession-matched sequence records');
+    expect(container.textContent).toContain('year precision');
+    expect(container.textContent).toContain('All source records remain exportable');
+    expect(container.textContent).not.toContain('Clock R²'); expect(container.textContent).not.toContain('dN/dS:');
+    const blobs: Blob[] = [], filenames: string[] = [];
+    const createUrl = URL.createObjectURL, revokeUrl = URL.revokeObjectURL, createElement = document.createElement;
+    URL.createObjectURL = blob => { if (!(blob instanceof Blob)) throw new Error('Expected a source Blob.'); blobs.push(blob); return 'blob:ncbi-native-fixture'; };
+    URL.revokeObjectURL = noop;
+    Object.assign(document, { body: { appendChild: noop }, createElement: (tag: string) => {
+      if (tag !== 'a') return createElement(tag);
+      const anchor = { href: '', download: '', click: noop, remove: noop };
+      anchor.click = () => { filenames.push(anchor.download); }; return anchor;
+    } });
+    try {
+      for (const label of ['Export complete FASTA for local tools', 'Export dates for local workbench',
+        'Export source cohort JSON', 'Export original NCBI FASTA', 'Export full metadata TSV']) await domainClick(label);
+      expect(filenames).toEqual(['ncbi-cohort-fasta.fasta', 'ncbi-cohort-dates.tsv', 'ncbi-cohort-json.json',
+        'ncbi-cohort-original.fasta', 'ncbi-cohort-metadata.tsv']);
+      const local = await importLocalGenomes({ name: filenames[0], text: await blobs[0].text() });
+      expect(local.genomes[0].sequence).toBe(source.sequence);
+      const dates = parseTemporalSampleTable(await blobs[1].text());
+      expect(dates[0].id).toBe(source.accession); expect(dates[0].collectionDate).toBe('2024');
+      const archive = JSON.parse(await blobs[2].text());
+      expect(archive.records[0].sequenceLength).toBe(32004);
+      expect(archive.records[0].metadata.collectionDate.raw).toBe('2024');
+      expect(archive.records[0].metadata.collectionDate.precision).toBe('year');
+      expect(archive.fasta.text).toBe(`>${source.accession} ${source.phage.name}\r\n${source.sequence}\r\n`);
+      expect(await blobs[3].text()).toBe(archive.fasta.text);
+      expect(await blobs[4].text()).toContain('year precision');
+    } finally {
+      URL.createObjectURL = createUrl; URL.revokeObjectURL = revokeUrl; document.createElement = createElement;
+    }
+    await domainClick('Return to local research workbench'); expect(returned).toBe(1);
+    resetNCBIRateLimit();
+  });
+
+  it('hides old-source exports immediately, ignores retired responses and recovers from version mismatches', async () => {
+    const fixture = ncbiSources(), [alpha, beta, retired] = fixture.sources;
+    await showNcbi(alpha); await waitNcbi(hasNcbiCohort);
+    fixture.hold(retired, 'fasta'); await showNcbi(retired);
+    await waitNcbi(() => fixture.requests.some(request => request.source === retired.phage.name && request.stage === 'fasta'));
+    expect(hasNcbiCohort()).toBe(false);
+    expect(container.textContent).not.toContain(alpha.accession);
+    await showNcbi(beta); await waitNcbi(hasNcbiCohort);
+    fixture.release(); await settle();
+    expect(container.textContent).toContain(beta.accession);
+    expect(container.textContent).not.toContain(retired.accession);
+    const oldRequest = fixture.requests.find(request => request.source === retired.phage.name && request.stage === 'fasta');
+    expect(oldRequest?.signal?.aborted).toBe(true);
+    fixture.mismatch(true); await domainClick('Search real dated sequences');
+    await waitNcbi(() => container.textContent.includes('accession/version mismatch'));
+    expect(hasNcbiCohort()).toBe(false);
+    expect(container.all().some(node => node.type === 'button' && node.textContent.startsWith('Export '))).toBe(false);
+    fixture.mismatch(false); await domainClick('Search real dated sequences'); await waitNcbi(hasNcbiCohort);
+    expect(container.textContent).toContain(beta.accession);
+    const beforeLimitEdit = fixture.requests.length;
+    await settle(() => invoke(labelled('Maximum NCBI records'), 'onChange', { target: { value: '101' } }));
+    expect(domainButton('Search real dated sequences').props.disabled).toBe(true);
+    expect(container.textContent).toContain('Choose a whole number from 1 to 100 records');
+    expect(hasNcbiCohort()).toBe(true); expect(fixture.requests.length).toBe(beforeLimitEdit);
+    await settle(() => invoke(labelled('Maximum NCBI records'), 'onChange', { target: { value: '1' } }));
+    expect(fixture.requests.length).toBe(beforeLimitEdit);
+    fixture.hold(beta, 'fasta'); await domainClick('Search real dated sequences');
+    await waitNcbi(() => fixture.requests.slice(beforeLimitEdit).some(request => request.stage === 'fasta'));
+    expect(hasNcbiCohort()).toBe(false);
+    expect(fixture.requests.slice(beforeLimitEdit).find(request => request.stage === 'search')?.limit).toBe('1');
+    fixture.release(); await waitNcbi(hasNcbiCohort);
+    resetNCBIRateLimit();
+  });
+
+  it('cancels close and explicit requests without late export resurrection and refuses private-name network searches', async () => {
+    const fixture = ncbiSources(), [alpha, beta, retired] = fixture.sources;
+    fixture.hold(alpha, 'fasta'); await showNcbi(alpha);
+    await waitNcbi(() => fixture.requests.some(request => request.source === alpha.phage.name && request.stage === 'fasta'));
+    await domainClick('Cancel NCBI work'); fixture.release(); await settle();
+    expect(container.textContent).toContain('NCBI work cancelled'); expect(hasNcbiCohort()).toBe(false);
+    fixture.hold(retired, 'summary'); await showNcbi(retired);
+    await waitNcbi(() => fixture.requests.some(request => request.source === retired.phage.name && request.stage === 'summary'));
+    await showNcbi(retired, false); fixture.release(); await settle();
+    expect(fixture.requests.some(request => request.source === retired.phage.name && request.stage === 'fasta')).toBe(false);
+    await showNcbi(beta); await waitNcbi(hasNcbiCohort); expect(container.textContent).toContain(beta.accession);
+    const before = fixture.requests.length;
+    const privateSource = { ...alpha, phage: { ...alpha.phage, name: 'PRIVATE-NAME-DO-NOT-SEND',
+      localGenome: { contentId: 'private-fixture' } } as unknown as PhageFull };
+    await showNcbi(privateSource); await settle();
+    expect(container.textContent).toContain('Private imported genome names and sequences are not sent to NCBI');
+    expect(hasNcbiCohort()).toBe(false); expect(fixture.requests.length).toBe(before);
+    resetNCBIRateLimit();
   });
 });

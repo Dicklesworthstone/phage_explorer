@@ -594,7 +594,7 @@ exists only for old releases that publish no checksums.
 
 ## Security & Privacy
 
-- **Network calls**: Only to NCBI during database build
+- **Network calls**: Catalog builds query NCBI; browser external-data views can also query NCBI, RCSB and their displayed providers. NCBI source-cohort discovery accepts catalog genomes; this view does not send imported genome names or sequences.
 - **Minimal telemetry**: Vercel Analytics and Speed Insights only; no user data collection
 - **Local data**: All data stored in local SQLite database
 - **Open source**: Full source code available for audit
@@ -925,7 +925,7 @@ cancellation and numerical replay.
 | **Tail Fiber Tropism** | Precomputed trigram receptor candidates from `data/tropism-embeddings.json`, with deposited GenBank protein translations and sequence hydropathy available in the panel and JSON export |
 | **Prophage Excision** | Reconstructs exact excised phage and restored host molecules from declared attL/attR; preserves source maps, both FASTA products and portable replay; optional integrase/repeat clues |
 
-Tropism candidates are annotation or similarity cues; they do not establish host range or binding affinity. Structural affinity and mutation illustrations, host interaction models, and synthetic pangenome or growth examples require explicit demonstration mode, with their inputs and assumptions shown beside the output. Phylodynamics preserves its NCBI sequence path but requires an identified coding alignment before reporting selection statistics; failed retrieval shows unavailable data and offers an explicit synthetic illustration.
+Tropism candidates are annotation or similarity cues; they do not establish host range or binding affinity. Structural affinity and mutation illustrations, host interaction models, and synthetic pangenome or growth examples require explicit demonstration mode, with their inputs and assumptions shown beside the output. NCBI discovery exports complete sequence cohorts and offers a Mash/UPGMA similarity preview. Clock, skyline and selection estimates require the explicit local analysis workflows; raw unaligned NCBI records do not produce those estimates. Failed retrieval shows unavailable data and offers an explicit synthetic illustration.
 
 ### Measured Host-Range Efficiency
 
@@ -2493,13 +2493,60 @@ The data pipeline fetches sequences from NCBI's Entrez API:
 | **Domain scan** | Protein sequences | Pfam-A hits via local PyHMMER scan; InterPro/SMART remain optional |
 | **Embedding** | Protein sequences | ESM2 320-dimensional vectors plus k-mer hash fallback |
 
-### Phylodynamics Support
+### NCBI source cohorts for local research
 
-For temporal analysis, the pipeline:
-- Parses collection dates (ISO, "May-2020", "2020", etc.)
-- Bins sequences by month/year
-- Extracts geographic metadata
-- Computes temporal coverage histograms
+Open **Dated Phylogeny** (`Ctrl+Shift+Y`) with a catalog genome selected, then
+expand **Existing catalog search and method scope** and choose the NCBI search.
+Discovery retrieves a source cohort that can be exported for local analysis.
+Set **Maximum NCBI records** to a whole number from 1 to 100 and choose
+**Search real dated sequences** to apply it. The initial limit is 30 records.
+If the complete FASTA response exceeds 10 MiB, lower the limit and search again;
+no partial response or truncated sequence is accepted. Cancel stops the current
+request, and a new selection, retry or close retires its results and export controls.
+Private imported genome names and sequences are not sent by this view.
+
+Every accepted sequence matches the requested accession and, when specified,
+its exact version. Missing, duplicate, unexpected or version-mismatched records
+and metadata/sequence length disagreements fail the entire cohort. "Complete"
+means the complete fetched sequence record; it does not establish that a record
+is a complete genome. The source archive retains the original FASTA text,
+retrieval URLs and times, metadata, accession versions and SHA-256 identities
+for both the original response and each normalized sequence.
+
+The panel offers five exports:
+
+| Export | Content and use |
+|--------|-----------------|
+| **Complete FASTA for local tools** | Full uppercase DNA with accession.version headers; works with the local-genome importer and preserves IDs for subsequent alignment. |
+| **Dates for local workbench** | `sampleId`, `collectionDate`, `dateSource` and `accession` TSV columns accepted by the temporal workbench. Calendar year, month and day precision are retained. |
+| **Full metadata TSV** | Every record, original collection-date text, stated precision and bounds, exclusion reasons, source metadata and sequence identity. |
+| **Source cohort JSON** | The complete fetched-source archive, including original FASTA and metadata; it is a source archive rather than a replayed phylogeny. |
+| **Original NCBI FASTA** | The original response text, including headers, case and wrapping. |
+
+Partial, missing and invalid dates remain in the cohort and its source exports.
+The dates table leaves ranges, timestamps, unsupported formats and years outside
+the temporal parser's 1000–3000 range blank, with the original report or an
+explicit reference to the full metadata in `dateSource`. It does not substitute
+a midpoint or invent a collection day. The metadata and JSON retain supported
+calendar or timestamp bounds and the original text.
+
+For local phylogeny, export the source files, prepare an explicitly justified
+homologous alignment while preserving accession IDs, and choose **Return to
+local research workbench**. Select **Infer an unrooted tree from aligned DNA**,
+supply the alignment and homology evidence, then choose and justify a root
+before attaching the dates table. Returning only navigates; export before
+leaving. Local import and analysis limits are separate from retrieval limits,
+so a large cohort may require an explicitly chosen subset. Discovery membership
+does not establish homology, representative sampling or date-independent
+selection, alignment and rooting.
+
+An optional similarity preview requires at least five records with a resolved
+collection day and usable MinHash sketches. It clusters complete unaligned
+sequences using Mash distances and UPGMA; dates label samples only. Records
+excluded from the preview remain exportable, and a preview failure preserves
+the accepted source cohort. This preview does not estimate a molecular clock,
+ancestral dates, population skyline or selection. Legacy synthetic displays
+remain available through the explicit illustration button.
 
 ---
 
