@@ -57,6 +57,15 @@ export function AnalysisMenuOverlay({ onClose }: MenuOverlayProps): React.ReactE
           minLevel: 'novice',
         },
         {
+          id: 'analysis-exact-repeats',
+          label: 'Exact Repeat Pairs',
+          description: 'Direct/inverted arms, linear/circular search, full inspection and JSON / TSV exports',
+          icon: '↔',
+          shortcut: 'R',
+          action: () => openOverlay('repeats'),
+          minLevel: 'novice',
+        },
+        {
           id: 'analysis-diff',
           label: 'Toggle Diff vs Reference',
           description: 'Enable/disable diff mode against reference phage',

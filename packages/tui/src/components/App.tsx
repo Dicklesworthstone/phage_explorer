@@ -1126,11 +1126,6 @@ export function App({ repository, foldEmbeddings = [], navigation: suppliedNavig
       promote('intermediate');
       toggleOverlay(PROMOTER_ID);
     } else if (input === 'r' || input === 'R') {
-      if (!isIntermediate) {
-        setError('Repeat overlay unlocks after ~5 minutes or once promoted.');
-        return;
-      }
-      promote('intermediate');
       toggleOverlay(REPEAT_ID);
     } else if (input === 'i' || input === 'I') {
       if (!isIntermediate) {
@@ -1154,11 +1149,6 @@ export function App({ repository, foldEmbeddings = [], navigation: suppliedNavig
     } else if (input === 'k' || input === 'K') {
       toggleOverlay('aaKey');
     } else if (input === 'a' || input === 'A') {
-      if (!isIntermediate) {
-        setError('Analysis menu unlocks after ~5 minutes or once promoted.');
-        return;
-      }
-      promote('intermediate');
       openOverlay(ANALYSIS_MENU_ID);
     } else if (input === 'x' || input === 'X') {
       if (!isIntermediate) {
@@ -1202,6 +1192,10 @@ export function App({ repository, foldEmbeddings = [], navigation: suppliedNavig
   if (activeOverlay === 'logo') {
     return <LogoOverlay source={selectedCdsSource} isCurrentSource={isCurrentCdsSource}
       onClose={() => closeOverlay('logo')} />;
+  }
+  if (activeOverlay === 'repeats') {
+    return <RepeatOverlay source={selectedCdsSource} isCurrentSource={isCurrentCdsSource}
+      onClose={() => closeOverlay('repeats')} />;
   }
 
   // Loading display
@@ -1407,16 +1401,6 @@ export function App({ repository, foldEmbeddings = [], navigation: suppliedNavig
             sequence={sequence}
             genomeLength={currentPhage?.genomeLength ?? sequence.length}
           />
-        </Box>
-      )}
-
-      {activeOverlay === 'repeats' && (
-        <Box
-          position="absolute"
-          marginLeft={Math.max(0, Math.floor((terminalCols - 72) / 2))}
-          marginTop={Math.max(0, Math.floor((terminalRows - 12) / 2))}
-        >
-          <RepeatOverlay sequence={sequence} />
         </Box>
       )}
 

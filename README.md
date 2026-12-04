@@ -1747,6 +1747,38 @@ explicit actions in their panel; actions in other panels are not recorded.
 Broader overlay coverage, TUI evidence display and complete action replay remain
 open work.
 
+### Exact repeat analysis in the terminal
+
+Press **R**, choose **Exact Repeat Pairs** in the Analysis menu, or find
+**Exact repeat** in the command palette. The terminal scans the complete accepted
+catalog or imported genome in an interruptible worker. It enumerates fixed-length,
+non-overlapping direct and inverted pairs; ambiguous bases retain their positions
+but cannot match inside an arm. The initial arm length is 8 bases, maximum gap
+5,000 bases and retained-pair limit 2,000.
+
+| Key | Action |
+|-----|--------|
+| **A**, **G**, **L** | Edit arm length, maximum gap and retained-pair limit. |
+| **C** | Switch the draft between linear and circular search. A declared linear source cannot be treated as circular. For unknown topology, circular search is an explicit complete-molecule assumption. |
+| **Space** | Analyze the complete source with the draft settings. |
+| **Tab** | Switch between pairs, search coverage and complete result/source identity. |
+| **↑/↓**, **PgUp/PgDn** | Inspect every retained pair or scroll the evidence details. |
+| **←/→**, **Enter** | Select an arm, then navigate to its original genomic start. |
+| **J**, **T** | Write the accepted complete experiment JSON or all retained pairs as TSV to a new private file. |
+| **I** | Replay saved repeat JSON and require it to match the exact selected sequence and source. |
+| **X** or **Esc** while busy | Cancel the worker or current file operation, preserving the previous accepted result. |
+
+The display distinguishes a complete scan from a truncated ordered prefix.
+Changing a draft or browsing a page never changes accepted exports. Circular
+arms crossing the origin show both original coordinate segments; exports retain
+unrolled zero-based ends and the segment mapping. Selecting another source
+retires its worker, results, navigation and export controls, including when two
+genomes share a label. JSON replay recomputes both pairs and search coverage.
+Output files are created with exclusive access and mode `0600`; existing paths
+are preserved. The method supports 1–5,000,000 DNA bases, arms of 4–256 bases,
+gaps up to 100,000 bases and at most 20,000 retained pairs. Exhausting the fixed
+comparison budget fails the run rather than accepting a partial computation.
+
 ### Reproducible periodicity analysis
 
 **Periodicity Spectrogram** (`Alt+W`) analyzes the selected catalog or imported

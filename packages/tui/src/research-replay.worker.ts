@@ -17,8 +17,9 @@ import { GC_SKEW_METHOD, GC_SKEW_LIMITS, resolveGCSkewOptions, type ResolvedGCSk
 import { PERIODICITY_METHOD, PERIODICITY_LIMITS, resolvePeriodicityOptions, validatePeriodicityRequest,
   executePeriodicityRequest, exportPeriodicityTsv, type PeriodicityOptions, type PeriodicityRequest,
   type PeriodicityAnalysis } from '../../core/src/analysis/periodicity';
-import { EXACT_REPEAT_METHOD, CIRCULAR_EXACT_REPEAT_METHOD, resolveExactRepeatOptions, type ExactRepeatScan } from '../../core/src/analysis/exact-repeat-pairs';
-import { MOSAIC_METHOD, parseMosaicDataset, resolveMosaicRadarConfig,
+import { EXACT_REPEAT_METHOD, CIRCULAR_EXACT_REPEAT_METHOD, EXACT_REPEAT_LIMITS, resolveExactRepeatOptions,
+  validateExactRepeatSourceTopology, type ExactRepeatOptions, type ExactRepeatScan } from '../../core/src/analysis/exact-repeat-pairs';
+import { parseMosaicDataset, resolveMosaicRadarConfig,
   type MosaicDataset, type MosaicRadarConfig } from '../../core/src/analysis/recombination-radar';
 import { parseProteinReferenceBundle, type ProteinReferenceBundle } from '../../core/src/protein-reference';
 import { PROTEIN_STRUCTURE_LIMITS, resolveProteinStructureOptions,
@@ -480,7 +481,74 @@ export function terminalResultExtraction(archive: WorkflowResults, inputArchiveS
   return { report, recordJson: serializeAnalysisRecord(record) };
 }
 
+/** Direct source capture for the live terminal. This keeps catalog identity and
+ * full original bases without manufacturing a local FASTA or changing topology. */
+export interface TerminalExactRepeatSource {
+  sequence: string; accession: string | null; source: 'local' | 'catalog'; topology: 'linear' | 'circular' | 'unknown';
+}
+export function parseTerminalExactRepeatSource(content: string): TerminalExactRepeatSource {
+  const value: unknown = JSON.parse(content);
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Expected a captured repeat source.');
+  const source = value as TerminalExactRepeatSource;
+  if (Object.keys(source).sort().join('|') !== 'accession|sequence|source|topology'
+    || typeof source.sequence !== 'string' || !source.sequence.length || source.sequence.length > EXACT_REPEAT_LIMITS.bases
+    || /[^ACGTRYSWKMBDHVN]/i.test(source.sequence)
+    || source.accession !== null && (typeof source.accession !== 'string' || source.accession.length > 2000)
+    || !['local', 'catalog'].includes(source.source) || !['linear', 'circular', 'unknown'].includes(source.topology)) {
+    throw new Error('Exact repeat analysis requires a complete 1–5,000,000-base IUPAC DNA source and its original identity.');
+  }
+  return source;
+}
+export function terminalExactRepeatRequestSha256(request: { content: string; options: ExactRepeatOptions }): string {
+  return hashText(JSON.stringify([request.content, resolveExactRepeatOptions(request.options)]));
+}
+/** Validate bounded transport data without repeating the pair search in the UI. */
+export function terminalExactRepeatRecordMatches(record: AnalysisRecord, source: TerminalExactRepeatSource,
+  settings: ExactRepeatOptions): boolean {
+  const options = resolveExactRepeatOptions(settings), circular = options.topology === 'circular';
+  const n = source.sequence.length, arm = options.armLength;
+  if (!sameJson(record.method, circular ? CIRCULAR_EXACT_REPEAT_METHOD : EXACT_REPEAT_METHOD)
+    || !sameJson(record.parameters, options) || record.seed !== null || record.inputs.length !== 1
+    || record.inputs[0].id !== 'sequence' || record.inputs[0].data !== source.sequence
+    || record.inputs[0].accession !== source.accession || record.inputs[0].source !== source.source
+    || record.fields.pairs?.kind !== 'sequence-score' || record.fields.search?.kind !== 'sequence-score') return false;
+  const search = record.fields.search.value as unknown as ExactRepeatScan['search'];
+  const pairs = record.fields.pairs.value as unknown as ExactRepeatScan['pairs'];
+  const bounded = (value: unknown, max: number): value is number => typeof value === 'number'
+    && Number.isSafeInteger(value) && value >= 0 && value <= max;
+  const starts = n < 2 * arm ? 0 : circular ? n : n - 2 * arm + 1;
+  if (!search || typeof search !== 'object' || Array.isArray(search) || !Array.isArray(pairs)
+    || pairs.length > options.maxPairs || search.sequenceLength !== n || !sameJson(search.options, options)
+    || typeof search.complete !== 'boolean' || !bounded(search.resolvedBases, n)
+    || !bounded(search.rightStartsVisited, starts) || !bounded(search.comparedBases, EXACT_REPEAT_LIMITS.comparisons)
+    || search.comparisonBudget !== EXACT_REPEAT_LIMITS.comparisons) return false;
+  if (search.complete) {
+    if (search.stoppedAtRightStart !== null || search.rightStartsVisited !== starts) return false;
+  } else if (pairs.length !== options.maxPairs || !bounded(search.stoppedAtRightStart, circular ? n - 1 : n - arm)
+    || (!circular && search.stoppedAtRightStart < arm)
+    || search.rightStartsVisited !== search.stoppedAtRightStart + (circular ? 1 : 1 - arm)) return false;
+  if (search.comparedBases < (pairs.length + (search.complete ? 0 : 1)) * arm) return false;
+  let resolvedBases = 0;
+  for (let i = 0; i < n; i++) {
+    const base = source.sequence.charCodeAt(i) | 32;
+    if (base === 97 || base === 99 || base === 103 || base === 116) resolvedBases++;
+  }
+  const coverage = { available: resolvedBases, total: n, unit: 'bases' };
+  if (search.resolvedBases !== resolvedBases || !sameJson(record.fields.pairs.coverage, coverage)
+    || !sameJson(record.fields.search.coverage, coverage)) return false;
+  return pairs.every(pair => {
+    if (!pair || typeof pair !== 'object' || Array.isArray(pair) || !['direct', 'inverted'].includes(pair.type)
+      || !bounded(pair.leftStart, n - 1) || !bounded(pair.rightStart, n - 1)
+      || pair.leftEnd !== pair.leftStart + arm || pair.rightEnd !== pair.rightStart + arm
+      || !bounded(pair.gap, options.maxGap)) return false;
+    const distance = circular ? (pair.rightStart - pair.leftStart + n) % n : pair.rightStart - pair.leftStart;
+    return distance >= arm && pair.gap === distance - arm && (circular
+      ? distance <= Math.floor(n / 2) && (2 * distance !== n || pair.leftStart < pair.rightStart)
+      : pair.leftEnd <= n && pair.rightEnd <= n);
+  });
+}
 export type TerminalResearchRequest = { type: 'fit-growth'; content: string } |
+  { type: 'analyze-exact-repeat-source'; content: string; options: ExactRepeatOptions } |
   { type: 'analyze-attachment'; content: string; options: AttachmentOptions } |
   { type: 'analyze-excision'; content: string; options: AttachmentOptions } |
   { type: 'inspect-rna'; content: string; contentId: string | null; geneId: number | null } |
@@ -502,6 +570,7 @@ export type TerminalResearchRequest = { type: 'fit-growth'; content: string } |
   { type: 'replay'; content: string; repetitions: number; exportAnalysis: boolean; captureResults?: boolean } |
   { type: 'replay-experiment'; content: string; outputFormat: 'none' | 'json' | 'tsv' | 'fasta' };
 export type TerminalResearchResult = { type: 'growth-fitted'; inputFileSha256: string; recordJson: string } |
+  { type: 'exact-repeats-analyzed'; inputFileSha256: string; requestSha256: string; recordJson: string } |
   { type: 'attachment-analyzed'; inputFileSha256: string; requestSha256: string; recordJson: string } |
   { type: 'rna-inspected'; report: TerminalRNAInspection } |
   { type: 'rna-analyzed'; inputFileSha256: string; requestSha256: string; genome: TerminalGenomeSummary; recordJson: string } |
@@ -529,7 +598,7 @@ export function validateTerminalResearchRequest(value: unknown): asserts value i
   const allowed = request.type === 'inspect' || request.type === 'inspect-genomes' || request.type === 'inspect-mosaic' || request.type === 'inspect-protein-reference' || request.type === 'record' || request.type === 'replay-results' || request.type === 'inspect-results' || request.type === 'fit-growth' || request.type === 'fit-pfu-growth' || request.type === 'fit-stability' ? ['type', 'content']
     : request.type === 'inspect-rna' ? ['type', 'content', 'contentId', 'geneId']
     : request.type === 'analyze-rna' ? ['type', 'content', 'contentId', 'geneId', 'start', 'end', 'strand', 'options']
-    : request.type === 'analyze-mosaic' || request.type === 'analyze-protein-structure' || request.type === 'analyze-attachment' || request.type === 'analyze-excision' ? ['type', 'content', 'options']
+    : request.type === 'analyze-exact-repeat-source' || request.type === 'analyze-mosaic' || request.type === 'analyze-protein-structure' || request.type === 'analyze-attachment' || request.type === 'analyze-excision' ? ['type', 'content', 'options']
     : request.type === 'extract-result' ? ['type', 'content', 'execution'] : request.type === 'analyze-experiment'
     ? ['type', 'content', 'contentId', 'analysis', 'outputFormat'] : request.type === 'replay-experiment'
     ? ['type', 'content', 'outputFormat'] : ['type', 'content', 'repetitions', 'exportAnalysis'];
@@ -542,9 +611,14 @@ export function validateTerminalResearchRequest(value: unknown): asserts value i
   const limit = ['analyze-attachment', 'analyze-excision'].includes(String(request.type)) ? ATTACHMENT_LIMITS.inputBytes
     : ['inspect-protein-reference', 'analyze-protein-structure'].includes(String(request.type)) ? PROTEIN_STRUCTURE_LIMITS.referenceBytes
     : ['replay-results', 'inspect-results', 'extract-result'].includes(String(request.type)) ? WORKFLOW_RESULTS_LIMITS.bytes : COMMAND_LIMITS.bytes;
-  if (!['inspect', 'record', 'replay', 'replay-results', 'inspect-results', 'extract-result', 'replay-experiment', 'inspect-genomes', 'analyze-experiment', 'inspect-mosaic', 'analyze-mosaic', 'inspect-protein-reference', 'analyze-protein-structure', 'fit-growth', 'fit-pfu-growth', 'fit-stability', 'inspect-rna', 'analyze-rna', 'analyze-attachment', 'analyze-excision'].includes(String(request.type)) || Object.keys(request).sort().join('|') !== allowed.sort().join('|') ||
+  if (!['inspect', 'record', 'replay', 'replay-results', 'inspect-results', 'extract-result', 'replay-experiment', 'inspect-genomes', 'analyze-experiment', 'analyze-exact-repeat-source', 'inspect-mosaic', 'analyze-mosaic', 'inspect-protein-reference', 'analyze-protein-structure', 'fit-growth', 'fit-pfu-growth', 'fit-stability', 'inspect-rna', 'analyze-rna', 'analyze-attachment', 'analyze-excision'].includes(String(request.type)) || Object.keys(request).sort().join('|') !== allowed.sort().join('|') ||
     typeof request.content !== 'string' || request.content.length > limit || new TextEncoder().encode(request.content).length > limit) {
     throw new Error(`Expected a supported terminal operation and UTF-8 input of at most ${limit / 1024 / 1024} MiB.`);
+  }
+  if (request.type === 'analyze-exact-repeat-source') {
+    const source = parseTerminalExactRepeatSource(request.content as string);
+    const options = resolveExactRepeatOptions(request.options as ExactRepeatOptions);
+    validateExactRepeatSourceTopology(source.topology, options);
   }
   if (request.type === 'fit-growth' && new TextEncoder().encode(request.content as string).length > 1_000_000) throw new Error('Plaque input exceeds 1,000,000 UTF-8 bytes.');
   if (request.type === 'fit-pfu-growth' && new TextEncoder().encode(request.content as string).length > 1_000_000) throw new Error('Corrected-PFU input exceeds 1,000,000 UTF-8 bytes.');
@@ -612,6 +686,13 @@ export async function executeTerminalResearchRequest(request: TerminalResearchRe
   progress: (value: ReplayProgress) => void = () => {}): Promise<TerminalResearchResult> {
   validateTerminalResearchRequest(request);
   request = structuredClone(request);
+  if (request.type === 'analyze-exact-repeat-source') {
+    const source = parseTerminalExactRepeatSource(request.content);
+    const { createExactRepeatRecord } = await import('../../core/src/analysis/exact-repeat-pairs');
+    const record = await createExactRepeatRecord(source.sequence, request.options, source);
+    return { type: 'exact-repeats-analyzed', inputFileSha256: hashText(request.content),
+      requestSha256: terminalExactRepeatRequestSha256(request), recordJson: serializeAnalysisRecord(record) };
+  }
   if (request.type === 'analyze-attachment' || request.type === 'analyze-excision') {
     const input = parseTerminalAttachmentInput(request);
     const { reconstructAttachment, createAttachmentExperimentRecord, reconstructProphageExcision, createProphageExcisionRecord } =

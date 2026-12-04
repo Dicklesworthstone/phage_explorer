@@ -29,6 +29,7 @@ import { ATTACHMENT_LIMITS, resolveAttachmentOptions, exportAttachmentProductsFa
 import { validateTerminalResearchRequest, validateTerminalAnalysis, isTerminalGenomeSummary, terminalAnalysisRequestSha256, terminalAnalysisParametersMatch, terminalSequenceSummary,
   terminalResultsInspection, terminalResultExtraction, terminalMosaicInspection, terminalMosaicRequestSha256, prepareTerminalPeriodicity,
   prepareTerminalAnnotatedCodonBias,
+  parseTerminalExactRepeatSource, terminalExactRepeatRequestSha256, terminalExactRepeatRecordMatches,
   terminalProteinReferenceInspection, terminalProteinStructureRequestSha256, prepareTerminalRNA, terminalRNARequestSha256,
   parseTerminalAttachmentInput, terminalAttachmentRequestSha256, terminalAttachmentRecordMatches, terminalAttachmentSummary,
   type TerminalAnalysis, type TerminalResearchRequest, type TerminalResearchResult,
@@ -846,6 +847,7 @@ export async function runTerminalResearchWorker(request: TerminalResearchRequest
   abort(signal);
   validateTerminalResearchRequest(request);
   const submitted = structuredClone(request);
+  const repeatSource = submitted.type === 'analyze-exact-repeat-source' ? parseTerminalExactRepeatSource(submitted.content) : null;
   const plan = submitted.type === 'record' ? parseCommandPlan(submitted.content) : null;
   const saved = submitted.type === 'replay-experiment' ? await parseAnalysisRecord(submitted.content.replace(/^\uFEFF/, '')) : null;
   const rnaPrepared = submitted.type === 'inspect-rna' || submitted.type === 'analyze-rna' ? await prepareTerminalRNA(submitted, signal) : null;
@@ -921,6 +923,18 @@ export async function runTerminalResearchWorker(request: TerminalResearchRequest
         if (value?.type === 'error' && typeof value.message === 'string') { finish(undefined, new Error(value.message)); return; }
         if (value?.type === 'rna-inspected' && submitted.type === 'inspect-rna' && rnaPrepared
           && commandValuesEqual(value.report, rnaPrepared.inspection)) finish(value);
+        else if (value?.type === 'exact-repeats-analyzed' && submitted.type === 'analyze-exact-repeat-source' && repeatSource
+          && value.inputFileSha256 === tapeSha256 && value.requestSha256 === terminalExactRepeatRequestSha256(submitted)
+          && typeof value.recordJson === 'string' && new TextEncoder().encode(value.recordJson).length <= COMMAND_LIMITS.bytes) {
+          validating = true;
+          void parseAnalysisRecord(value.recordJson).then(record => {
+            abort(signal);
+            if (!terminalExactRepeatRecordMatches(record, repeatSource, submitted.options)) {
+              throw new Error('Exact repeat output differs from the captured sequence, settings or bounded result structure.');
+            }
+            finish(value);
+          }).catch(cause => finish(undefined, cause));
+        }
         else if (value?.type === 'attachment-analyzed' && (submitted.type === 'analyze-attachment' || submitted.type === 'analyze-excision')
           && attachmentInput && value.inputFileSha256 === tapeSha256 && value.requestSha256 === terminalAttachmentRequestSha256(submitted)
           && typeof value.recordJson === 'string' && new TextEncoder().encode(value.recordJson).length <= COMMAND_LIMITS.bytes) {
@@ -1393,6 +1407,7 @@ export async function executeWorkflowCommand(command: Exclude<WorkflowCommand, {
       }
       return result.report;
     }
+    if (result.type !== 'replayed') throw new Error('Unexpected direct-source analysis result for this workflow command.');
     if (command.type === 'replay' && command.output !== undefined) {
       if (command.allResults) {
         if (typeof result.allResultsJson !== 'string') throw new Error('No complete workflow results were returned.');

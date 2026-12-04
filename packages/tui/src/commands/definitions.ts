@@ -214,12 +214,12 @@ export function initializeCommands(navigation?: { back: () => void; forward: () 
 
   registerCommand({
     id: 'repeats',
-    label: 'Repeats / palindromes',
-    description: 'Detect short palindromic repeats',
-    keywords: ['repeat', 'palindrome'],
+    label: 'Exact repeat pairs and exports',
+    description: 'Inspect direct/inverted pairs with explicit arm, gap and topology settings; replay and export JSON / TSV',
+    keywords: ['repeat', 'palindrome', 'inverted', 'direct', 'circular', 'export'],
     category: 'Overlay',
     shortcut: 'R',
-    minLevel: 'intermediate',
+    minLevel: 'novice',
     action: () => usePhageStore.getState().toggleOverlay('repeats'),
   });
 
