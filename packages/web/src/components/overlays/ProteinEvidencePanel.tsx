@@ -1,12 +1,15 @@
 import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { serializeAnalysisRecord } from '../../../../core/src/analysis-result';
 import type { ProteinSurfaceResult } from '../../../../core/src/analysis/protein-surface';
-import { prepareProteinCoordinateInput, parseProteinAlignmentFasta, type ProteinCoordinateInput, type ProteinReferenceBundle, type ProteinReferenceInputs, type ProteinAlignmentInput } from '../../../../core/src/protein-reference';
+import { prepareProteinCoordinateInput, validateProteinCoordinateInput, parseProteinAlignmentFasta, type ProteinCoordinateInput, type ProteinReferenceBundle, type ProteinReferenceInputs, type ProteinAlignmentInput } from '../../../../core/src/protein-reference';
 import type { PhageFull } from '../../../../core/src/types';
+import { mapCdsResidueRange } from '../../../../core/src/phase-portraits';
 import { exportProteinStructureTsv, exportProteinAlignmentTsv, type ProteinStructureOptions,
   type ProteinAlignmentExperiment, exportProteinCoordinateTsv, type ProteinCoordinateExperiment } from '../../../../core/src/analysis/tail-fiber-structure';
-import { ProteinEvidenceSession, readProteinEvidenceFile, type ProteinEvidenceExperiment, type ProteinEvidenceOrigin } from '../../workers/ProteinEvidenceSession';
+import { ProteinEvidenceSession, readProteinEvidenceFile, captureProteinGenomicCds, type ProteinCdsRepository, type ProteinEvidenceExperiment, type ProteinEvidenceOrigin } from '../../workers/ProteinEvidenceSession';
 import { replaySavedResearch } from '../../db/research-storage';
+import { useLocalGenomes } from '../../db/local-genomes';
+import { usePhageStore } from '../../store';
 import { SavedResearchPanel } from './SavedResearchPanel';
 import { OverlayStatCard, OverlayStatGrid } from './primitives';
 
@@ -244,7 +247,7 @@ function ProteinAlignmentWorkbench({ context }: { context: object }): React.Reac
   </section>;
 }
 
-/** Standalone local geometry never borrows the selected genome's identity. */
+/** Surface areas describe supplied atoms, with missing-atom coverage explicit. */
 function ProteinSurfaceResults({ surface }: { surface: ProteinSurfaceResult }): React.ReactElement {
   const [start, setStart] = useState(0);
   useEffect(() => setStart(0), [surface]);
@@ -292,8 +295,9 @@ function ProteinSurfaceResults({ surface }: { surface: ProteinSurfaceResult }): 
   </section>;
 }
 
-export function ProteinCoordinateResults({ experiment, verified }: {
+export function ProteinCoordinateResults({ experiment, verified, onNavigate, navigationBusy = false }: {
   experiment: ProteinCoordinateExperiment; verified: boolean;
+  onNavigate?: (position: number) => void; navigationBusy?: boolean;
 }): React.ReactElement {
   const { input, result, record, options } = experiment;
   const [start, setStart] = useState(1), [error, setError] = useState<string | null>(null);
@@ -313,8 +317,16 @@ export function ProteinCoordinateResults({ experiment, verified }: {
     <h4>{input.name}: supplied protein coordinates</h4>
     <p>{verified ? 'Fresh replay verified.' : 'Fresh analysis.'} Protein record: {result.protein.id}.
       {' '}{input.source.kind === 'demo' ? 'User-declared teaching coordinates.' : 'User-supplied local coordinates.'}
-      {' '}No current genome, accession or genomic CDS mapping is implied.</p>
+      {' '}{result.genomicCds ? 'The protein is reconstructed from the retained genomic CDS source.' : 'No current genome, accession or genomic CDS mapping is implied.'}</p>
     <p>Declared source: {input.source.description}. Reference: {input.source.reference ?? 'No citation supplied'}.</p>
+    {result.genomicCds && <div>
+      <p>Genomic source: {result.genomicCds.name} ({result.genomicCds.accession}); CDS {result.genomicCds.geneId}, {result.genomicCds.geneName}.
+        {' '}Translation table {result.genomicCds.geneticCode}; codon_start {result.genomicCds.codonStart}.
+        {' '}The complete translated protein agrees with the coordinate protein.</p>
+      <p>Retained source: {input.genomicCds!.input.name} ({result.genomicCds.format}). Genomic positions refer to that exact source.
+        {' '}“Go to genomic codon” verifies the current genome and selected CDS before navigating; replay alone does not authorize a jump.</p>
+      <p>Genomic content identity: <code>{result.genomicCds.contentId}</code>.</p>
+    </div>}
     {input.alignment && result.alignment && <p>Attached alignment: {input.alignment.input.name}; explicitly matched target {result.alignment.proteinId}.
       {' '}{result.alignment.rows} rows / {result.alignment.columns} columns. Source: {input.alignment.input.source.description};
       {' '}reference: {input.alignment.input.source.reference ?? 'No citation supplied'}.
@@ -371,7 +383,8 @@ export function ProteinCoordinateResults({ experiment, verified }: {
     <div style={{ overflowX: 'auto' }}><table>
       <caption>Explicitly mapped local C-alpha coordinates{result.alignment ? ' and supplied alignment evidence' : ''}</caption>
       <thead><tr><th>Protein position</th><th>AA</th><th>Label / author residue</th><th>Coordinate (Å)</th><th>Within-chain neighbors</th>{result.partners && <th>Partner-chain neighbors</th>}<th>Compared residues</th><th>Nearest compared CA (Å)</th>
-        {result.alignment && <><th>Alignment column</th><th>Observed / rows</th><th>Gaps / unknowns</th><th>AA counts</th><th>Entropy (bits)</th></>}</tr></thead>
+        {result.alignment && <><th>Alignment column</th><th>Observed / rows</th><th>Gaps / unknowns</th><th>AA counts</th><th>Entropy (bits)</th></>}
+        {result.genomicCds && <><th>Coding-strand codon</th><th>Genomic segments (1-based inclusive, transcript order)</th><th>Genome navigation</th></>}</tr></thead>
       <tbody>{rows.map(row => <tr key={row.position}>
         <td>{row.position}</td><td>{row.aminoAcid}</td>
         <td>{row.coordinate ? row.coordinate.labelSeqId + ' / ' + row.coordinate.authSeqId + row.coordinate.insertionCode : 'unavailable'}</td>
@@ -383,6 +396,10 @@ export function ProteinCoordinateResults({ experiment, verified }: {
           <td>{row.alignment ? row.alignment.gaps + ' / ' + row.alignment.unknown : 'unavailable'}</td>
           <td>{row.alignment?.counts ? Object.entries(row.alignment.counts).map(([aa, count]) => aa + ':' + count).join(', ') : 'unavailable'}</td>
           <td>{shown(row.alignment?.entropyBits ?? null, 4)}</td></>}
+        {result.genomicCds && <><td>{row.genomic?.codon ?? 'unavailable'}</td>
+          <td>{row.genomic?.segments.map(segment => `${segment.start + 1}–${segment.end} (${segment.strand})`).join('; ') ?? 'unavailable'}</td>
+          <td><button type="button" aria-label={`Go to genomic codon ${row.position}`} disabled={!onNavigate || navigationBusy || !row.genomic}
+            onClick={() => onNavigate?.(row.position)}>Go to genomic codon</button></td></>}
       </tr>)}</tbody>
     </table></div>
     <details><summary>{result.partners ? 'Supplied-chain contact pairs' : 'Within-chain contact pairs'} ({result.contacts.length})</summary>
@@ -403,7 +420,10 @@ export function ProteinCoordinateResults({ experiment, verified }: {
   </section>;
 }
 
-function ProteinCoordinateWorkbench({ context }: { context: object }): React.ReactElement {
+function ProteinCoordinateWorkbench({ context, repository, phage, selectedGeneId, onNavigateToGenome }: {
+  context: object; repository?: ProteinCdsRepository | null; phage: PhageFull | null; selectedGeneId: number | null;
+  onNavigateToGenome?: () => void;
+}): React.ReactElement {
   const session = useMemo(() => new ProteinEvidenceSession(() => new Worker(new URL('../../workers/protein-evidence.worker.ts', import.meta.url), { type: 'module' })), []);
   const [revision, setRevision] = useState(0);
   const scope = useMemo(() => ({ context, revision }), [context, revision]);
@@ -413,6 +433,8 @@ function ProteinCoordinateWorkbench({ context }: { context: object }): React.Rea
   const busy = !!state?.busy || storageBusy;
   const [loaded, setLoaded] = useState<{ context: object; input: ProteinCoordinateInput } | null>(null);
   const [cif, setCif] = useState<File | null>(null), [protein, setProtein] = useState<File | null>(null);
+  const [proteinSource, setProteinSource] = useState<'file' | 'genomic'>('file');
+  const selectedGene = phage?.genes.find(gene => gene.id === selectedGeneId && gene.type === 'CDS');
   const partnerId = useRef(0);
   const [partners, setPartners] = useState<Array<{ id: number; file: File | null; chain: string; start: string; alternate: string }>>([]);
   const [comparePartners, setComparePartners] = useState(true);
@@ -425,6 +447,11 @@ function ProteinCoordinateWorkbench({ context }: { context: object }): React.Rea
   const [surfaceEnabled, setSurfaceEnabled] = useState(false);
   const [probeRadius, setProbeRadius] = useState('1.4'), [surfacePoints, setSurfacePoints] = useState('960');
   const [error, setError] = useState<string | null>(null);
+  const [navigation, setNavigation] = useState<{ scope: object; busy: boolean; error: string | null } | null>(null);
+  const navigationController = useRef<AbortController | null>(null);
+  const liveScope = useRef(scope); liveScope.current = scope;
+  const acceptedRef = useRef(state?.coordinateAccepted); acceptedRef.current = state?.coordinateAccepted;
+  useEffect(() => () => { navigationController.current?.abort(); }, [scope]);
   useEffect(() => { session.activate(); return session.deactivate; }, [session]);
   useEffect(() => { session.setScope(scope); }, [session, scope]);
   useEffect(() => {
@@ -442,17 +469,23 @@ function ProteinCoordinateWorkbench({ context }: { context: object }): React.Rea
   const current = loaded?.context === context ? loaded.input : null;
   const invalidate = (input: boolean) => { session.cancel(); setRevision(value => value + 1); setError(null); if (input) setLoaded(null); };
   const review = () => {
-    if (!cif || !protein) return;
+    if (!cif || (proteinSource === 'file' ? !protein : !repository || !phage || !selectedGene)) return;
     const coordinates = cif, sequence = protein, msa = alignment, target = alignmentTarget.trim();
+    const genomic = proteinSource === 'genomic' ? { repository: repository!, phage: phage!, geneId: selectedGene!.id,
+      genomes: useLocalGenomes.getState().genomes } : null;
     const capturedPartners = partners.map(partner => ({ ...partner }));
     const mapping = { labelAsymId: chain.trim(), proteinStart: Number(proteinStart), model: Number(model), alternateLocation: alternate.trim() || null };
     const source: ProteinCoordinateInput['source'] = { kind: demo ? 'demo' : 'local', description: description.trim() || coordinates.name, reference: citation.trim() || null };
     const msaSource: ProteinAlignmentInput['source'] = { kind: alignmentDemo ? 'demo' : 'local',
       description: alignmentDescription.trim() || msa?.name || '', reference: alignmentCitation.trim() || null };
     setLoaded(null); setError(null);
-    void session.run(scope, async () => {
-      const [content, fasta, alignedFasta] = await Promise.all([readProteinEvidenceFile(coordinates, 'coordinates'),
-        readProteinEvidenceFile(sequence, 'protein'), msa ? readProteinEvidenceFile(msa, 'alignment') : Promise.resolve(null)]);
+    void session.run(scope, async signal => {
+      const [content, suppliedFasta, alignedFasta, linked] = await Promise.all([readProteinEvidenceFile(coordinates, 'coordinates'),
+        genomic ? Promise.resolve(null) : readProteinEvidenceFile(sequence!, 'protein'),
+        msa ? readProteinEvidenceFile(msa, 'alignment') : Promise.resolve(null),
+        genomic ? captureProteinGenomicCds(genomic.repository, genomic.phage, genomic.geneId, genomic.genomes, signal) : Promise.resolve(null)]);
+      signal.throwIfAborted();
+      const fasta = linked ? `>${linked.protein.id} ${linked.protein.description}\n${linked.protein.sequence}\n` : suppliedFasta!;
       const attached = msa && alignedFasta !== null ? { proteinId: target, input: parseProteinAlignmentFasta(alignedFasta, msa.name, msaSource) } : undefined;
       const mappedPartners = await Promise.all(capturedPartners.map(async partner => {
         if (!partner.file) throw new Error('Select a protein FASTA for every partner chain.');
@@ -464,15 +497,17 @@ function ProteinCoordinateWorkbench({ context }: { context: object }): React.Rea
         return { protein: prepared.protein, labelAsymId: prepared.structure.labelAsymId,
           proteinStart: prepared.structure.proteinStart, alternateLocation: prepared.structure.alternateLocation };
       }));
-      return { kind: 'inspect-coordinates', input: prepareProteinCoordinateInput(content, fasta, coordinates.name, mapping, source, attached,
-        mappedPartners.length ? mappedPartners : undefined) };
+      const prepared = prepareProteinCoordinateInput(content, fasta, coordinates.name, mapping, source, attached,
+        mappedPartners.length ? mappedPartners : undefined);
+      return { kind: 'inspect-coordinates', input: linked
+        ? validateProteinCoordinateInput({ ...prepared, genomicCds: linked.source }) : prepared };
     }, { kind: 'reference-file', name: coordinates.name });
   };
   const read = (file: File, replay: boolean) => {
     setError(null);
     void session.run(scope, async () => {
       const content = await readProteinEvidenceFile(file, replay ? 'experiment' : 'coordinates');
-      return replay ? { kind: 'replay-coordinates', content } : { kind: 'inspect-coordinates', input: JSON.parse(content) as ProteinCoordinateInput };
+      return replay ? { kind: 'replay-coordinates', content } : { kind: 'inspect-coordinates', input: JSON.parse(content.replace(/^\uFEFF/, '')) as ProteinCoordinateInput };
     }, { kind: replay ? 'saved-experiment' : 'reference-file', name: file.name });
   };
   const analyze = () => {
@@ -493,17 +528,53 @@ function ProteinCoordinateWorkbench({ context }: { context: object }): React.Rea
         ...(surfaceEnabled ? { surface: { probeRadiusAngstrom: probe, pointsPerAtom: points } } : {}),
         ...(current.partners ? { contactScope: comparePartners ? 'assembly' as const : 'chain' as const } : {}) } }, { kind: 'reference-file', name: current.name });
   };
+  const navigate = (position: number) => {
+    const accepted = state?.coordinateAccepted;
+    if (!accepted?.input.genomicCds || !repository || !phage || !selectedGene) return;
+    navigationController.current?.abort();
+    const controller = new AbortController(); navigationController.current = controller;
+    const owned = () => !controller.signal.aborted && liveScope.current === scope && acceptedRef.current === accepted;
+    setNavigation({ scope, busy: true, error: null });
+    void captureProteinGenomicCds(repository, phage, selectedGene.id, useLocalGenomes.getState().genomes, controller.signal).then(linked => {
+      if (!owned()) return;
+      const retained = accepted.input.genomicCds!;
+      if (linked.source.contentId !== retained.contentId || linked.source.geneId !== retained.geneId ||
+        linked.source.input.text !== retained.input.text || linked.protein.sequence !== accepted.input.protein.sequence) {
+        throw new Error('The current genome/CDS differs from this experiment’s retained source. No navigation was applied.');
+      }
+      const segments = mapCdsResidueRange(linked.reference, position - 1, position), first = segments[0];
+      const store = usePhageStore.getState();
+      if (!first || segments.reduce((length, segment) => length + segment.end - segment.start, 0) !== 3 ||
+        store.currentPhage !== phage || store.selectedGeneId !== selectedGene.id) throw new Error('The selected genome/CDS changed before navigation. Retry using the current source.');
+      store.setSelectedGeneId(selectedGene.id); store.setViewMode('dna');
+      store.setScrollPosition(first.strand === '+' ? first.start : first.end - 1);
+      onNavigateToGenome?.();
+    }).catch(cause => {
+      if (owned()) setNavigation({ scope, busy: false, error: cause instanceof Error ? cause.message : String(cause) });
+    }).finally(() => {
+      if (owned()) setNavigation(previous => previous?.scope === scope ? { ...previous, busy: false } : previous);
+      if (navigationController.current === controller) navigationController.current = null;
+    });
+  };
   return <section aria-label="Local mmCIF coordinate workbench">
     <h4>Analyze your own mmCIF protein coordinates</h4>
-    <p>Supply one protein FASTA and a local mmCIF file. Choose the exact label chain, model and polymer offset before calculating geometry.
+    <p>Supply a local mmCIF file and either one protein FASTA or the selected genomic CDS. Choose the exact label chain, model and polymer offset before calculating geometry.
       {' '}No receptor, embedding, publication or homolog alignment is required.
       {' '}Optionally map partner proteins in the same mmCIF file to measure query-to-partner proximity and buried surface area, or attach an already aligned protein FASTA to inspect diversity at the query protein positions. Files stay in this browser.</p>
     <fieldset disabled={busy}>
       <legend>Local files and explicit sequence mapping</legend>
       <label>Local mmCIF file <input aria-label="Local mmCIF file" type="file" accept=".cif,.mmcif,text/plain"
         onChange={event => { invalidate(true); setCif(event.currentTarget.files?.[0] ?? null); }} /></label>
-      <label>Coordinate protein FASTA <input aria-label="Coordinate protein FASTA" type="file" accept=".fa,.faa,.fasta,.fas,text/plain"
+      <label>Coordinate protein source <select aria-label="Coordinate protein source" value={proteinSource}
+        onChange={event => { invalidate(true); setProteinSource(event.target.value as 'file' | 'genomic'); }}>
+        <option value="file">Supplied protein FASTA</option><option value="genomic">Selected genomic CDS</option>
+      </select></label>
+      {proteinSource === 'file' ? <label>Coordinate protein FASTA <input aria-label="Coordinate protein FASTA" type="file" accept=".fa,.faa,.fasta,.fas,text/plain"
         onChange={event => { invalidate(true); setProtein(event.currentTarget.files?.[0] ?? null); }} /></label>
+        : <p>{selectedGene && repository ? `Selected CDS ${selectedGene.id}: ${selectedGene.locusTag || selectedGene.name || selectedGene.product || 'unnamed'} in ${phage!.name}.`
+          : 'Select an annotated CDS in a loaded genome before reviewing this mapping.'}
+          {' '}Review reads the complete genome and reimports its retained source. Joined/reverse coordinates, phase and translation table are respected;
+          incomplete, ambiguous or unsupported translations are unavailable. The genomic source travels with every coordinate export.</p>}
       <label>mmCIF label chain ID <input aria-label="mmCIF label chain ID" value={chain} maxLength={128}
         onChange={event => { invalidate(true); setChain(event.target.value); }} /></label>
       <label>Protein position for polymer label 1 <input aria-label="Protein position for polymer label 1" type="number" min="1" max="20000" value={proteinStart}
@@ -551,7 +622,7 @@ function ProteinCoordinateWorkbench({ context }: { context: object }): React.Rea
         <p>Choose an explicit FASTA record ID whose complete ungapped sequence exactly matches the coordinate protein.
           Partial matches, unknown target residues and matching labels alone cannot establish a mapping. The alignment keeps its own attribution.</p>
       </fieldset>
-      <button type="button" disabled={!cif || !protein || !chain.trim() || !proteinStart.trim() || !model.trim() || !!alignment && !alignmentTarget.trim() ||
+      <button type="button" disabled={!cif || (proteinSource === 'file' ? !protein : !repository || !selectedGene) || !chain.trim() || !proteinStart.trim() || !model.trim() || !!alignment && !alignmentTarget.trim() ||
         partners.some(partner => !partner.file || !partner.chain.trim() || !partner.start.trim())} onClick={review}>Review local mmCIF mapping</button>
       <p>Use label_asym_id, not the author chain name. The offset maps label_seq_id 1 to the supplied protein position, including unmodeled residues.
         {' '}Only canonical amino acids are supported. Explicit alternate selection includes that conformer and atoms without alternatives.</p>
@@ -560,14 +631,15 @@ function ProteinCoordinateWorkbench({ context }: { context: object }): React.Rea
       <label>Replay local coordinate experiment JSON <input aria-label="Replay local coordinate experiment JSON" type="file" accept=".json,application/json"
         onChange={event => { const file = event.currentTarget.files?.[0]; event.currentTarget.value = ''; if (file) read(file, true); }} /></label>
     </fieldset>
-    <p>Limits: 4 MiB combined coordinate input, 128 KiB per protein FASTA, 20,000 residues and 4,096 selected C-alpha atoms per protein chain; up to eight partners.
+    <p>Limits: 4 MiB combined coordinate input including any retained genomic source, 128 KiB per protein FASTA, 20,000 residues and 4,096 selected C-alpha atoms per protein chain; up to eight partners.
       Analysis is bounded to 20 million pair checks and 20,000 contacts; excessive input is rejected rather than truncated.
       An optional MSA is limited to 2 MiB, 256 rows and 1,000,000 cells. Downloads retain the supplied private inputs.</p>
     {current && <p role="status">Validated local mapping: {current.protein.id}, label chain {current.structure.labelAsymId}, model {current.structure.model};
       {' '}label position 1 → protein position {current.structure.proteinStart}.
       {current.alignment && <> Attached alignment {current.alignment.input.name}, exact target {current.alignment.proteinId}.</>}
       {current.partners && <> Explicit partners: {current.partners.map(partner => partner.protein.id + ' / ' + partner.labelAsymId).join(', ')}.</>}
-      {' '}This standalone input is independent of the current genome.</p>}
+      {' '}{current.genomicCds ? `Genomic CDS ${current.genomicCds.geneId} reconstructed from the retained source ${current.genomicCds.input.name}.`
+        : 'This standalone input is independent of the current genome.'}</p>}
     <fieldset disabled={!current || busy}>
       <legend>Local coordinate geometry settings</legend>
       {current?.partners && <label><input type="checkbox" checked={comparePartners}
@@ -594,6 +666,9 @@ function ProteinCoordinateWorkbench({ context }: { context: object }): React.Rea
     {state?.busy && <button type="button" onClick={session.cancel}>Cancel local coordinate analysis</button>}
     {state?.phase && <p aria-live="polite">{state.phase}</p>}
     {(error || state?.error) && <p role="alert">{error || state?.error}</p>}
+    {navigation?.scope === scope && navigation.busy && <p role="status">Verifying the current genomic source before navigation…{' '}
+      <button type="button" onClick={() => { navigationController.current?.abort(); setNavigation({ scope, busy: false, error: 'Genomic navigation cancelled.' }); }}>Cancel genomic navigation</button></p>}
+    {navigation?.scope === scope && navigation.error && <p role="alert">{navigation.error}</p>}
     <SavedResearchPanel kind="protein-coordinates" suggestedName={(state?.coordinateAccepted?.input.name ?? 'Protein coordinates') + ' · geometry'}
       capture={state?.coordinateAccepted ? () => serializeAnalysisRecord(state.coordinateAccepted!.record) : null}
       disabled={!!state?.busy} onActivityChange={setStorageBusy}
@@ -604,16 +679,17 @@ function ProteinCoordinateWorkbench({ context }: { context: object }): React.Rea
           cancel: session.cancel, error: () => session.getSnapshot().error,
         });
       }} />
-    {state?.coordinateAccepted && <ProteinCoordinateResults experiment={state.coordinateAccepted} verified={state.verified} />}
+    {state?.coordinateAccepted && <ProteinCoordinateResults experiment={state.coordinateAccepted} verified={state.verified}
+      onNavigate={repository && phage && selectedGene ? navigate : undefined} navigationBusy={navigation?.scope === scope && navigation.busy} />}
   </section>;
 }
 
 type Settings = { proteinId: string; chain: string; cutoff: string; separation: string; contactScope: 'chain' | 'assembly' };
 const defaults: Settings = { proteinId: '', chain: 'auto', cutoff: '8', separation: '3', contactScope: 'assembly' };
 
-export function ProteinEvidencePanel({ repository, phage, selectedGeneId, inputs, onSelectGene }: {
-  repository?: object | null; phage: PhageFull | null; selectedGeneId: number | null;
-  inputs: ProteinReferenceInputs | null; onSelectGene: (id: number) => void;
+export function ProteinEvidencePanel({ repository, phage, selectedGeneId, inputs, onSelectGene, onNavigateToGenome }: {
+  repository?: ProteinCdsRepository | null; phage: PhageFull | null; selectedGeneId: number | null;
+  inputs: ProteinReferenceInputs | null; onSelectGene: (id: number) => void; onNavigateToGenome?: () => void;
 }): React.ReactElement {
   const session = useMemo(() => new ProteinEvidenceSession(() => new Worker(new URL('../../workers/protein-evidence.worker.ts', import.meta.url), { type: 'module' })), []);
   const context = useMemo(() => ({ repository, phage, selectedGeneId }), [repository, phage, selectedGeneId]);
@@ -669,10 +745,10 @@ export function ProteinEvidencePanel({ repository, phage, selectedGeneId, inputs
   };
   return <section aria-label="Protein evidence workbench">
     <h3>Protein alignment and structural evidence</h3>
-    <p>Compute finite-sample amino-acid diversity and observed C-alpha neighborhoods from exact source-backed inputs. Files stay in this browser.
-      {' '}The method reports mapped distances and missing coverage; it does not estimate surface area, affinity or mutation effects.</p>
+    <p>Compute finite-sample amino-acid diversity, observed C-alpha neighborhoods and optional heavy-atom surface areas from exact source-backed inputs. Files stay in this browser.
+      {' '}Results report mapped observations and missing coverage; they do not establish affinity, host range or mutation effects.</p>
     <ProteinAlignmentWorkbench context={context} />
-    <ProteinCoordinateWorkbench context={context} />
+    <ProteinCoordinateWorkbench context={context} repository={repository} phage={phage} selectedGeneId={selectedGeneId} onNavigateToGenome={onNavigateToGenome} />
     <div style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap' }}>
       <label>Load protein reference JSON <input aria-label="Load protein reference JSON" type="file" accept=".json,application/json" disabled={busy}
         onChange={event => { const file = event.currentTarget.files?.[0]; event.currentTarget.value = ''; if (file) read(file, 'reference'); }} /></label>

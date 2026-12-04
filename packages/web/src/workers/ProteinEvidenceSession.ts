@@ -2,6 +2,7 @@
 import { analysisJson, parseAnalysisRecord, type AnalysisRecord } from '../../../core/src/analysis-result';
 import { parseProteinReferenceBundle, parseProteinAlignmentFasta, PROTEIN_ALIGNMENT_LIMITS,
   validateProteinCoordinateInput, parseProteinCoordinates, PROTEIN_COORDINATE_LIMITS,
+  prepareProteinGenomicCds, validateProteinCoordinateCds, type ResolvedProteinGenomicCds,
   type ProteinReferenceBundle, type ProteinAlignmentInput, type ProteinCoordinateInput } from '../../../core/src/protein-reference';
 import {
   createProteinStructureExperiment, replayProteinStructureExperiment, resolveProteinStructureOptions,
@@ -11,6 +12,45 @@ import {
   createProteinCoordinateExperiment, replayProteinCoordinateExperiment, resolveProteinCoordinateOptions,
   PROTEIN_COORDINATE_METHOD, proteinCoordinateMethod, type ProteinCoordinateExperiment,
 } from '../../../core/src/analysis/tail-fiber-structure';
+import { exportCatalogGenomeSnapshot, type LocalGenome } from '../../../core/src/genome-import';
+import type { PhageFull } from '../../../core/src/types';
+
+export interface ProteinCdsRepository {
+  getFullGenomeLength(id: number): Promise<number>;
+  getSequenceWindow(id: number, start: number, end: number): Promise<string>;
+  getOfflineDataset?: () => { describe(): { contentVersion: string } } | null;
+}
+
+/** Verify the complete active sequence and selected annotation against a
+ * replayable original input. This never uploads or publishes a private genome.
+ */
+export async function captureProteinGenomicCds(repository: ProteinCdsRepository, phage: PhageFull,
+  geneId: number, localGenomes: readonly LocalGenome[], signal: AbortSignal): Promise<ResolvedProteinGenomicCds> {
+  signal.throwIfAborted();
+  const captured = structuredClone(phage), selected = captured.genes.filter(gene => gene.id === geneId);
+  if (selected.length !== 1 || selected[0].type !== 'CDS') throw new Error('Select exactly one annotated CDS in the current genome.');
+  const local = captured.localGenome ? localGenomes.filter(genome => genome.phage.localGenome?.contentId === captured.localGenome!.contentId) : [];
+  if (captured.localGenome && local.length !== 1) throw new Error('The complete original source for this private genome is unavailable. Reimport its source before linking a CDS.');
+  const original = local[0] ? { ...local[0].original } : null;
+  const version = () => repository.getOfflineDataset?.()?.describe().contentVersion ?? null, contentVersion = version();
+  const check = () => { signal.throwIfAborted(); if (version() !== contentVersion) throw new Error('The repository version changed while reading the selected CDS. Retry using the current genome.'); };
+  const length = await abortable(repository.getFullGenomeLength(captured.id), signal); check();
+  if (!Number.isSafeInteger(length) || length < 1 || length > PROTEIN_COORDINATE_LIMITS.bytes || length !== captured.genomeLength) {
+    throw new Error('The complete selected genome must match its declared length and fit the 4 MiB coordinate-input limit.');
+  }
+  const sequence = await abortable(repository.getSequenceWindow(captured.id, 0, length), signal); check();
+  if (sequence.length !== length) throw new Error('The repository returned incomplete genomic sequence; no CDS mapping was accepted.');
+  const input = original ?? await abortable(exportCatalogGenomeSnapshot(captured, sequence.toUpperCase(), { contentVersion }), signal);
+  check();
+  const resolved = await abortable(prepareProteinGenomicCds(input, {
+    ...(captured.localGenome ? { contentId: captured.localGenome.contentId } : {}), accession: captured.accession, geneId,
+  }, signal), signal);
+  check();
+  if (resolved.genome.sequence !== sequence.toUpperCase() || !same(resolved.gene, selected[0])) {
+    throw new Error('The active genome bases or selected annotation differ from their retained source. Reload the exact source before linking residues.');
+  }
+  return resolved;
+}
 
 export type ProteinEvidenceExperiment = Awaited<ReturnType<typeof createProteinStructureExperiment>>;
 export type ProteinEvidenceOrigin =
@@ -47,7 +87,8 @@ export async function readProteinEvidenceFile(file: Pick<File, 'size' | 'arrayBu
   if (!Number.isSafeInteger(file.size) || file.size < 0 || file.size > maximum) throw new Error('Protein input exceeds the ' + maximum / 1024 + ' KiB file limit.');
   const bytes = await file.arrayBuffer();
   if (bytes.byteLength > maximum) throw new Error('Protein input exceeds the ' + maximum / 1024 + ' KiB file limit.');
-  return new TextDecoder('utf-8', { fatal: true }).decode(bytes).replace(/^\uFEFF/, '');
+  const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: kind === 'coordinates' }).decode(bytes);
+  return kind === 'coordinates' ? text : text.replace(/^\uFEFF/, '');
 }
 
 /** Only the real core producer and fresh numerical replay can produce an experiment. */
@@ -70,6 +111,7 @@ export async function executeProteinEvidenceRequest(request: ProteinEvidenceRequ
   }
   if (request.kind === 'inspect-coordinates') {
     progress('Validating supplied mmCIF chain/model, exact protein mapping and any attached alignment target');
+    await validateProteinCoordinateCds(validateProteinCoordinateInput(request.input));
     return { kind: 'coordinates', input: parseProteinCoordinates(request.input).input };
   }
   if (request.kind === 'analyze-coordinates') {
@@ -252,6 +294,10 @@ export class ProteinEvidenceSession {
                       result.surface.pointsPerAtom === experiment.options.surface.pointsPerAtom &&
                       result.surface.scope === experiment.options.contactScope
                     : result.surface === undefined;
+                  const genomicMatches = input.genomicCds
+                    ? result.genomicCds?.contentId === input.genomicCds.contentId && result.genomicCds.geneId === input.genomicCds.geneId
+                      && result.residues.every(row => row.genomic?.codon.length === 3 && row.genomic.segments.reduce((length, segment) => length + segment.end - segment.start, 0) === 3)
+                    : result.genomicCds === undefined && result.residues.every(row => row.genomic === undefined);
                   if (!same(record.method, proteinCoordinateMethod(input, experiment.options)) || record.seed !== null || record.inputs.length !== 1 ||
                       record.inputs[0].id !== 'coordinates' || record.inputs[0].accession !== null || record.inputs[0].source !== input.source.kind ||
                       result.protein.id !== input.protein.id || result.protein.length !== input.protein.sequence.length ||
@@ -259,7 +305,7 @@ export class ProteinEvidenceSession {
                       result.structure.model !== input.structure.model || result.structure.alternateLocation !== input.structure.alternateLocation ||
                       !same(record.inputs[0].data, input) || !same(record.parameters, experiment.options) ||
                       record.fields.geometry?.kind !== (demo ? 'demo' : 'sequence-score') ||
-                      !same(record.fields.geometry.value, result) || !alignmentMatches || !partnersMatch || !surfaceMatches ||
+                      !same(record.fields.geometry.value, result) || !alignmentMatches || !partnersMatch || !surfaceMatches || !genomicMatches ||
                       (expectedCoordinates !== null && (!same(expectedCoordinates, input) || !same(expectedCoordinateOptions, experiment.options))) ||
                       (saved !== null && !same(saved, record))) {
                     throw new Error('Local mmCIF reply differs from its submitted source, mapping, settings or saved identity.');

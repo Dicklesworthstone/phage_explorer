@@ -114,7 +114,7 @@ export function ProteinReferenceCoverage({ inputs }: { inputs: ProteinReferenceI
 }
 
 export function HostInteractionOverlay({ repository }: { repository?: PhageRepository | null }): React.ReactElement | null {
-  const { isOpen, toggle } = useOverlay();
+  const { isOpen, toggle, close } = useOverlay();
   const { theme } = useTheme();
   const colors = theme.colors;
   const phage = usePhageStore((s) => s.currentPhage);
@@ -190,7 +190,7 @@ export function HostInteractionOverlay({ repository }: { repository?: PhageRepos
         <OverlayEmptyState
           message="Select a bacteriophage from the sidebar or catalog to view its host effector interactions."
         />
-        <ProteinEvidencePanel repository={repository} phage={null} selectedGeneId={selectedGeneId} inputs={null} onSelectGene={selectGene} />
+        <ProteinEvidencePanel repository={repository} phage={null} selectedGeneId={selectedGeneId} inputs={null} onSelectGene={selectGene} onNavigateToGenome={() => close('hostInteractions')} />
       </Overlay>
     );
   }
@@ -206,7 +206,7 @@ export function HostInteractionOverlay({ repository }: { repository?: PhageRepos
           Physical affinities and mutation effects require mapped protein structures and validated interaction evidence. The current pseudo-vector model cannot establish these quantities for the selected phage.
         </OverlayDescription>
         <ProteinReferenceCoverage inputs={referenceInputs} />
-        <ProteinEvidencePanel repository={repository} phage={phage} selectedGeneId={selectedGeneId} inputs={referenceInputs} onSelectGene={selectGene} />
+        <ProteinEvidencePanel repository={repository} phage={phage} selectedGeneId={selectedGeneId} inputs={referenceInputs} onSelectGene={selectGene} onNavigateToGenome={() => close('hostInteractions')} />
         <OverlayEmptyState
           message={demonstration ? 'No illustrative interactions exceed the selected threshold.' : `${phage.genes.length} gene annotations are available. Stored receptor-candidate evidence can be explored in the tropism panel.`}
         />

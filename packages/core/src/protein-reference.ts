@@ -1,7 +1,8 @@
 /** Source-backed protein inputs. Availability never grants host-range or docking inference. */
 import type { GeneInfo, PhageFull } from './types';
 import { analysisJson } from './analysis-result';
-import { reconstructCdsReference } from './analysis/cds-consequences';
+import { reconstructCdsReference, type CdsReference } from './analysis/cds-consequences';
+import { importLocalGenomes, hasPartialFeatureBounds, type GenomeInput, type LocalGenome } from './genome-import';
 import { PROTEIN_HEAVY_RADII, PROTEIN_SURFACE_LIMITS, standardProteinHeavyAtomNames, type ProteinHeavyElement } from './analysis/protein-surface';
 
 export interface ProteinReferenceSource {
@@ -228,12 +229,29 @@ export interface ProteinCoordinatePartner {
   proteinStart: number;
   alternateLocation: string | null;
 }
+/** Exact original private input or portable catalog snapshot. Numeric CDS IDs
+ * are meaningful only within the content-identified imported record.
+ */
+export interface ProteinGenomicCdsSource {
+  input: GenomeInput;
+  contentId: string;
+  geneId: number;
+}
+export interface ResolvedProteinGenomicCds {
+  source: ProteinGenomicCdsSource;
+  genome: LocalGenome;
+  gene: GeneInfo;
+  reference: CdsReference;
+  protein: { id: string; description: string; sequence: string };
+}
 export interface ProteinCoordinateInput {
   format: 'phage-explorer-protein-coordinates';
   version: 1;
   name: string;
   source: ProteinAlignmentInput['source'];
   protein: { id: string; description: string; sequence: string };
+  /** Reimport and reconstruct this exact CDS before accepting its protein. */
+  genomicCds?: ProteinGenomicCdsSource;
   /** Explicit target in a separately attributed supplied MSA. Its complete
    * ungapped sequence must equal the coordinate protein, regardless of labels.
    */
@@ -247,6 +265,74 @@ export interface ProteinCoordinateInput {
 }
 export const PROTEIN_COORDINATE_LIMITS = { bytes: 4 * 1024 * 1024, proteinBytes: 128 * 1024,
   residues: 20_000, observedResidues: 4096, columns: 128, partners: 8 } as const;
+
+export function validateProteinGenomicCdsSource(value: unknown): ProteinGenomicCdsSource {
+  if (!alignmentObject(value)) throw new Error('A genomic CDS requires its exact source input, content identity and gene ID.');
+  alignmentKeys(value, ['input', 'contentId', 'geneId'], 'Genomic CDS source');
+  if (!alignmentObject(value.input)) throw new Error('The original genomic input must be embedded.');
+  alignmentKeys(value.input, ['name', 'text'], 'Genomic source input');
+  const name = alignmentText(value.input.name, 'Genomic source filename', false, 2000);
+  if (typeof value.input.text !== 'string' || !value.input.text.trim() ||
+    value.input.text.length > PROTEIN_COORDINATE_LIMITS.bytes || new TextEncoder().encode(value.input.text).length > PROTEIN_COORDINATE_LIMITS.bytes) {
+    throw new Error('The complete genomic source must fit the existing 4 MiB coordinate-input limit. No source is truncated.');
+  }
+  if (typeof value.contentId !== 'string' || !/^[a-f0-9]{64}$/.test(value.contentId) ||
+    !Number.isSafeInteger(value.geneId) || Number(value.geneId) < 1) throw new Error('Choose an exact genomic record content ID and positive CDS ID.');
+  return { input: { name, text: value.input.text }, contentId: value.contentId, geneId: Number(value.geneId) };
+}
+
+function genomicCdsProtein(source: ProteinGenomicCdsSource, genome: LocalGenome): ResolvedProteinGenomicCds {
+  const gene = genome.phage.genes.find(row => row.id === source.geneId);
+  if (!gene || gene.type !== 'CDS') throw new Error('The selected CDS is absent from the exact genomic source record.');
+  if (hasPartialFeatureBounds(gene)) throw new Error('A partial CDS cannot establish a complete coordinate protein.');
+  const reference = reconstructCdsReference(gene, genome.sequence);
+  const sequence = reference.protein?.replace(/\*$/, '') ?? '';
+  if (reference.reasons.length || !sequence || !/^[ACDEFGHIKLMNPQRSTVWY]+$/.test(sequence)) {
+    throw new Error('Genomic CDS protein unavailable: ' + (reference.reasons.join(' ') || 'A complete canonical translation is required.'));
+  }
+  if (sequence.length > PROTEIN_COORDINATE_LIMITS.residues) throw new Error('The complete genomic CDS exceeds 20,000 protein residues.');
+  const description = `${genome.phage.accession}; ${reference.name}`.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').slice(0, 512);
+  return { source, genome, gene, reference,
+    protein: { id: `cds_${source.contentId}_${source.geneId}`, description, sequence } };
+}
+
+/** Capture a selected record from an original input without synthesizing FASTA
+ * or dropping the annotation source. Catalog callers supply the existing
+ * portable catalog-snapshot format, whose provenance remains explicit.
+ */
+export async function prepareProteinGenomicCds(input: GenomeInput,
+  selection: { contentId?: string; accession: string; geneId: number }, signal?: AbortSignal): Promise<ResolvedProteinGenomicCds> {
+  signal?.throwIfAborted();
+  const selected = { ...selection };
+  const captured = validateProteinGenomicCdsSource({ input, contentId: selected.contentId ?? '0'.repeat(64), geneId: selected.geneId });
+  const records = await importLocalGenomes(captured.input);
+  signal?.throwIfAborted();
+  const candidates = records.genomes.filter(genome => selected.contentId
+    ? genome.phage.localGenome?.contentId === selected.contentId : genome.phage.accession === selected.accession);
+  if (candidates.length !== 1 || candidates[0].phage.accession !== selected.accession) {
+    throw new Error('The genomic source does not identify exactly the selected record.');
+  }
+  return genomicCdsProtein({ ...captured, contentId: candidates[0].phage.localGenome!.contentId }, candidates[0]);
+}
+
+/** Every analysis and replay reconstructs from the retained source. Stored
+ * translations, labels and previous results cannot substitute for these bases.
+ */
+export async function resolveProteinGenomicCds(value: unknown, signal?: AbortSignal): Promise<ResolvedProteinGenomicCds> {
+  signal?.throwIfAborted();
+  const source = validateProteinGenomicCdsSource(value), records = await importLocalGenomes(source.input);
+  signal?.throwIfAborted();
+  const candidates = records.genomes.filter(genome => genome.phage.localGenome?.contentId === source.contentId);
+  if (candidates.length !== 1) throw new Error('The retained genomic content identity differs from the original source.');
+  return genomicCdsProtein(source, candidates[0]);
+}
+
+export async function validateProteinCoordinateCds(input: ProteinCoordinateInput, signal?: AbortSignal): Promise<ResolvedProteinGenomicCds | null> {
+  if (!input.genomicCds) return null;
+  const resolved = await resolveProteinGenomicCds(input.genomicCds, signal);
+  if (resolved.protein.sequence !== input.protein.sequence) throw new Error('The complete reconstructed genomic CDS protein differs from the supplied coordinate protein.');
+  return resolved;
+}
 export interface ProteinHeavyAtom {
   labelSeqId: number; authSeqId: number; insertionCode: string; aminoAcid: string;
   atomName: string; element: ProteinHeavyElement; occupancy: number; x: number; y: number; z: number;
@@ -272,7 +358,8 @@ export function validateProteinCoordinateInput(value: unknown): ProteinCoordinat
     throw new Error('Unsupported protein coordinate format/version.');
   }
   alignmentKeys(value, ['format', 'version', 'name', 'source', 'protein', 'structure',
-    ...('alignment' in value ? ['alignment'] : []), ...('partners' in value ? ['partners'] : [])], 'Protein coordinate input');
+    ...('alignment' in value ? ['alignment'] : []), ...('partners' in value ? ['partners'] : []),
+    ...('genomicCds' in value ? ['genomicCds'] : [])], 'Protein coordinate input');
   const name = alignmentText(value.name, 'Coordinate input name');
   if (!alignmentObject(value.source)) throw new Error('Coordinate source attribution is required.');
   alignmentKeys(value.source, ['kind', 'description', 'reference'], 'Coordinate source');
@@ -317,7 +404,8 @@ export function validateProteinCoordinateInput(value: unknown): ProteinCoordinat
   if (alternateLocation !== null && (/\s/.test(alternateLocation) || ['.', '?'].includes(alternateLocation))) throw new Error('An alternate location must be an explicit ID, or null for unambiguous atoms only.');
   const input: ProteinCoordinateInput = { format: 'phage-explorer-protein-coordinates', version: 1, name, source,
     protein: { id, description, sequence }, structure: { format: 'mmcif', content: structure.content, labelAsymId,
-      proteinStart: structure.proteinStart, model: structure.model, alternateLocation }, ...(alignment ? { alignment } : {}) };
+      proteinStart: structure.proteinStart, model: structure.model, alternateLocation }, ...(alignment ? { alignment } : {}),
+      ...('genomicCds' in value ? { genomicCds: validateProteinGenomicCdsSource(value.genomicCds) } : {}) };
   if ('partners' in value) {
     if (!Array.isArray(value.partners) || !value.partners.length || value.partners.length > PROTEIN_COORDINATE_LIMITS.partners) {
       throw new Error('Provide 1–8 explicit partner-chain mappings, or omit partners for single-chain analysis.');

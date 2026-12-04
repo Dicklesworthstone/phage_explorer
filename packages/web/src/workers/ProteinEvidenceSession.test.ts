@@ -2,15 +2,115 @@ import { describe, it } from 'bun:test';
 import assert from 'node:assert/strict';
 import snapshot from '../../../../data/protein-references/lambda-lamb-v1.json';
 import { analysisJson, createAnalysisRecord, serializeAnalysisRecord } from '../../../core/src/analysis-result';
-import { parseProteinReferenceBundle, parseProteinAlignmentFasta, PROTEIN_ALIGNMENT_LIMITS, prepareProteinCoordinateInput, PROTEIN_COORDINATE_LIMITS } from '../../../core/src/protein-reference';
+import { parseProteinReferenceBundle, parseProteinAlignmentFasta, PROTEIN_ALIGNMENT_LIMITS, prepareProteinCoordinateInput, PROTEIN_COORDINATE_LIMITS, validateProteinCoordinateInput } from '../../../core/src/protein-reference';
+import { importLocalGenomes } from '../../../core/src/genome-import';
 import { type ProteinStructureOptions } from '../../../core/src/analysis/tail-fiber-structure';
 import { replaySavedResearch } from '../db/research-storage';
 import {
-  ProteinEvidenceSession, executeProteinEvidenceRequest, readProteinEvidenceFile,
+  ProteinEvidenceSession, executeProteinEvidenceRequest, readProteinEvidenceFile, captureProteinGenomicCds,
   type ProteinEvidenceWorker, type ProteinEvidenceRequest, type ProteinEvidenceMessage, type ProteinEvidenceOrigin,
 } from './ProteinEvidenceSession';
 
 const origin: ProteinEvidenceOrigin = { kind: 'reference-file', name: 'exact-reference.json' };
+
+const genomicSource = { name: 'private-original.gb', text: '\uFEFFLOCUS       PRIVATE 14 bp DNA circular\r\nACCESSION   PRIVATE\r\nVERSION     PRIVATE.1\r\n' +
+  'FEATURES             Location/Qualifiers\r\n     CDS             join(1..3,8..14)\r\n' +
+  '                     /codon_start=2\r\n                     /transl_table=15\r\n                     /translation="MQ"\r\n' +
+  'ORIGIN\r\n        1 aatccccgtagtaa\r\n//\r\n' };
+async function loadedGenomicSource() {
+  const imported = await importLocalGenomes(genomicSource), genome = imported.genomes[0];
+  const repository = { getFullGenomeLength: async () => genome.sequence.length,
+    getSequenceWindow: async () => genome.sequence };
+  return { imported, genome, repository };
+}
+
+describe('complete current-genome CDS capture', () => {
+  it('retains the original private source and captures annotation before asynchronous repository reads', async () => {
+    const { imported, genome, repository } = await loadedGenomicSource();
+    const phage = structuredClone(genome.phage);
+    const pending = captureProteinGenomicCds(repository, phage, 1, imported.genomes, new AbortController().signal);
+    phage.genes[0].name = 'Changed after submit';
+    const linked = await pending;
+    assert.deepEqual(linked.source.input, genomicSource);
+    assert.equal(linked.source.contentId, genome.phage.localGenome!.contentId);
+    assert.equal(linked.protein.sequence, 'MQ'); assert.equal(linked.reference.codonStart, 2);
+    assert.equal(linked.gene.name, genome.phage.genes[0].name);
+  });
+
+  it('captures complete catalog bases, original annotation rows and explicit catalog provenance', async () => {
+    const { genome, repository } = await loadedGenomicSource();
+    const phage = { ...genome.phage, id: 17, slug: 'catalog-private', localGenome: undefined };
+    const linked = await captureProteinGenomicCds({ ...repository,
+      getOfflineDataset: () => ({ describe: () => ({ contentVersion: '7'.repeat(64) }) }) }, phage, 1, [], new AbortController().signal);
+    const source = JSON.parse(linked.source.input.text);
+    assert.equal(source.format, 'phage-explorer-catalog-snapshot');
+    assert.equal(source.provenance.contentVersion, '7'.repeat(64));
+    assert.equal(source.genome.sequence, genome.sequence); assert.deepEqual(source.genome.genes, phage.genes);
+    assert.equal(linked.genome.phage.localGenome!.format, 'catalog-snapshot'); assert.equal(linked.protein.sequence, 'MQ');
+  });
+
+  it('refuses missing originals, truncated bases and same-ID source or annotation mismatches', async () => {
+    const { imported, genome, repository } = await loadedGenomicSource(), signal = new AbortController().signal;
+    await assert.rejects(captureProteinGenomicCds(repository, genome.phage, 1, [], signal), /original source/);
+    await assert.rejects(captureProteinGenomicCds({ ...repository, getSequenceWindow: async () => genome.sequence.slice(0, -1) },
+      genome.phage, 1, imported.genomes, signal), /incomplete/);
+    await assert.rejects(captureProteinGenomicCds({ ...repository, getSequenceWindow: async () => 'C' + genome.sequence.slice(1) },
+      genome.phage, 1, imported.genomes, signal), /differ/);
+    const phage = structuredClone(genome.phage); phage.genes[0].name = 'Another annotation';
+    await assert.rejects(captureProteinGenomicCds(repository, phage, 1, imported.genomes, signal), /annotation differ/);
+    await assert.rejects(captureProteinGenomicCds(repository, genome.phage, 2, imported.genomes, signal), /exactly one/);
+  });
+
+  it('stops capture on cancellation and an in-place dataset version change', async () => {
+    const { imported, genome, repository } = await loadedGenomicSource();
+    let finish!: (value: string) => void;
+    const controller = new AbortController();
+    const pending = captureProteinGenomicCds({ ...repository, getSequenceWindow: () => new Promise(done => { finish = done; }) },
+      genome.phage, 1, imported.genomes, controller.signal);
+    await tick(); controller.abort(); await assert.rejects(pending, /cancel|abort/i); finish(genome.sequence);
+    let version = 'one';
+    await assert.rejects(captureProteinGenomicCds({ ...repository,
+      getOfflineDataset: () => ({ describe: () => ({ contentVersion: version }) }),
+      getSequenceWindow: async () => { version = 'two'; return genome.sequence; } },
+    genome.phage, 1, imported.genomes, new AbortController().signal), /version changed/);
+  });
+
+  it('preserves original mmCIF BOM and CRLF bytes through the actual file reader', async () => {
+    const content = '\uFEFFdata_original\r\n#\r\n';
+    const bytes = new TextEncoder().encode(content);
+    assert.equal(await readProteinEvidenceFile({ size: bytes.length, arrayBuffer: async () => bytes.buffer }, 'coordinates'), content);
+  });
+
+  it('captures a selected CDS then inspects, computes and replays its genomic mapping in actual disposable workers', async () => {
+    const { imported, genome, repository } = await loadedGenomicSource();
+    const linked = await captureProteinGenomicCds(repository, genome.phage, 1, imported.genomes, new AbortController().signal);
+    const cif = 'data_local\nloop_\n' + ['group_PDB','type_symbol','label_atom_id','label_alt_id','label_comp_id',
+      'label_asym_id','label_seq_id','auth_asym_id','auth_seq_id','pdbx_PDB_ins_code','Cartn_x','Cartn_y','Cartn_z',
+      'occupancy','pdbx_PDB_model_num'].map(name => '_atom_site.' + name).join('\n') + '\n' +
+      'ATOM C CA . MET A 1 Z 1 ? 0 0 0 1 1\nATOM C CA . GLN A 2 Z 2 ? 3 4 0 1 1\n#\n';
+    const input = validateProteinCoordinateInput({ ...prepareProteinCoordinateInput(cif,
+      `>${linked.protein.id}\n${linked.protein.sequence}`, 'local.cif', { labelAsymId: 'A', proteinStart: 1 }), genomicCds: linked.source });
+    const scope = {}, session = new ProteinEvidenceSession(() => new Worker(new URL('./protein-evidence.worker.ts', import.meta.url), { type: 'module' }));
+    session.activate(); session.setScope(scope);
+    try {
+      assert.equal(await session.run(scope, { kind: 'inspect-coordinates', input }, origin), true, session.getSnapshot().error ?? '');
+      assert.deepEqual(session.getSnapshot().coordinates!.genomicCds!.input, genomicSource);
+      assert.equal(await session.run(scope, { kind: 'analyze-coordinates', input,
+        options: { contactCutoffAngstrom: 5, minSequenceSeparation: 1 } }, origin), true, session.getSnapshot().error ?? '');
+      const experiment = session.getSnapshot().coordinateAccepted!;
+      assert.equal(experiment.record.method.version, '5'); assert.equal(experiment.result.contacts[0].distanceAngstrom, 5);
+      assert.deepEqual(experiment.result.residues[0].genomic,
+        { codon: 'ATG', segments: [{ start: 1, end: 3, strand: '+' }, { start: 7, end: 8, strand: '+' }] });
+      assert.equal(await session.run(scope, { kind: 'replay-coordinates', content: serializeAnalysisRecord(experiment.record) },
+        { kind: 'saved-experiment', name: 'genomic-coordinate.json' }), true, session.getSnapshot().error ?? '');
+      assert.equal(session.getSnapshot().verified, true);
+      assert.equal(session.getSnapshot().coordinateAccepted!.record.resultId, experiment.record.resultId);
+      session.setScope({ repository: {}, phage: { id: genome.phage.id }, selectedGeneId: 1 });
+      assert.equal(session.getSnapshot().coordinateAccepted, null); assert.equal(session.getSnapshot().coordinates, null);
+    } finally { session.deactivate(); }
+  }, 20000);
+});
+
 const tick = () => new Promise(resolve => setTimeout(resolve, 0));
 async function request(options: ProteinStructureOptions = {}): Promise<ProteinEvidenceRequest> {
   return { kind: 'analyze', reference: await parseProteinReferenceBundle(snapshot), options };

@@ -1925,7 +1925,7 @@ estimate between-run or block-size uncertainty, or detect/correct recombination.
 ### Analyze local protein coordinates
 
 The **Host Interactions → Protein alignment and structural evidence** workbench
-accepts an ordinary mmCIF file plus one protein FASTA. Under **Analyze your own
+accepts an ordinary mmCIF file plus one protein FASTA or the selected genomic CDS. Under **Analyze your own
 mmCIF protein coordinates**, choose the files, declare the label chain, model,
 alternate conformer if needed, and protein position corresponding to polymer
 label position 1. Review the mapping, then compute C-alpha distances and contacts.
@@ -1982,6 +1982,39 @@ partner-chain inputs use version 3, with optional query-alignment evidence.
 The coordinate method does not infer binding affinity, docking energy or host range. See the
 [coordinate workflow and supported input profile](data/protein-references/README.md#analyze-your-own-mmcif-coordinates).
 
+#### Link the selected genomic CDS to a local structure
+
+Select an annotated CDS in a catalog or private genome, open the local mmCIF
+coordinate workbench, and set **Coordinate protein source** to **Selected genomic
+CDS**. Supply the mmCIF file, declare its chain/model/polymer offset, then choose
+**Review mapping** and **Analyze**. A separate protein FASTA is unnecessary: the
+workbench reconstructs the complete selected protein from its retained original
+genomic source. Joined features, reverse strands, circular-origin joins, phase,
+`codon_start` and supported genetic codes use the shared CDS implementation.
+Partial, ambiguous, unsupported or inconsistent translations are unavailable.
+
+Residue rows include the coding-strand codon and its actual genomic segments in
+transcript order, including split codons. **Go to genomic codon** rereads the
+active genome and selected annotation, verifies them against the experiment,
+switches to DNA view and opens the codon's transcript-first base. A changed
+source, repository or selected CDS retires pending navigation. Loading a saved
+experiment does not by itself authorize a jump into another current genome.
+
+Prepared input JSON and complete experiment JSON retain the original GenBank,
+GFF3 or explicit catalog snapshot together with the exact mmCIF, content identity,
+selected CDS and settings. Residue TSV retains genomic provenance and codon
+segments. Replay reimports the source, reconstructs the protein, requires complete
+protein equality and recomputes both geometry and genomic mappings. Optional
+supplied MSA, partner-chain comparisons and heavy-atom surface analysis remain
+available. These genomic-linked experiments use method version 5; standalone
+versions 1–4 keep their identities and replay behavior. Native analysis and replay
+accept the same exported prepared input and experiment JSON.
+
+The combined coordinate input, including the original genomic source, must fit
+4 MiB; experiment JSON is limited to 10 MiB. Inputs are never truncated to fit.
+Sequence correspondence does not establish homology, function, structural
+accuracy, binding affinity or host range.
+
 #### Measure solvent-accessible and buried surface area
 
 Select **Calculate solvent-accessible surface area (SASA)** in the local coordinate
@@ -1989,7 +2022,8 @@ workbench, or add `--surface` to native analysis. This opt-in method uses observ
 canonical heavy atoms, Bondi C/N/O/S radii, and deterministic Shrake–Rupley sphere
 sampling. The default solvent probe radius is 1.4 Å with 960 points per atom.
 The source mmCIF, protein mappings, conformer selection, radius and sampling
-resolution are retained in a version-4 experiment; earlier coordinate records
+resolution are retained in a version-4 experiment, or version 5 when linked to a
+genomic CDS; earlier coordinate records
 retain their identities when surface analysis is omitted.
 
 ```bash

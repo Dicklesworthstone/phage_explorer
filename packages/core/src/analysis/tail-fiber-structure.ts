@@ -16,7 +16,10 @@ import type { PhageFull, GeneInfo } from '../types';
 import { analysisJson, createAnalysisRecord, parseAnalysisRecord, type AnalysisRecord } from '../analysis-result';
 import { parseProteinReferenceBundle, validateProteinAlignmentInput, PROTEIN_ALIGNMENT_LIMITS,
   parseProteinCoordinates, validateProteinCoordinateInput, PROTEIN_COORDINATE_LIMITS,
+  validateProteinCoordinateCds,
   type ProteinReferenceBundle, type ReferenceChain, type ProteinAlignmentInput, type ProteinCoordinateInput, type ParsedProteinCoordinates } from '../protein-reference';
+import { mapCdsResidueRange } from '../phase-portraits';
+import type { CdsReference } from './cds-consequences';
 import { measureExpandedSphereSurface, PROTEIN_HEAVY_RADII, PROTEIN_SURFACE_LIMITS, standardProteinHeavyAtomNames,
   resolveProteinSurfaceOptions, type ProteinSurfaceOptions, type ResolvedProteinSurfaceOptions,
   type ProteinSurfaceResult, type ProteinSurfaceResidue, type ExpandedSurfaceSphere } from './protein-surface';
@@ -463,17 +466,23 @@ export const PARTNER_PROTEIN_COORDINATE_METHOD = { id: PROTEIN_COORDINATE_METHOD
   implementation: 'TypeScript exact supplied query/partner polymer mappings in one mmCIF document/model; shared intra/interchain C-alpha geometry; optional exact query-target MSA diversity' } as const;
 export const PROTEIN_COORDINATE_SURFACE_METHOD = { id: PROTEIN_COORDINATE_METHOD.id, version: '4',
   implementation: 'Mapped same-frame mmCIF C-alpha geometry and optional exact MSA; observed canonical heavy-atom Shrake-Rupley Fibonacci SASA with Bondi radii; explicit query-versus-partner-group buried-area conventions' } as const;
+export const GENOMIC_PROTEIN_COORDINATE_METHOD = { id: PROTEIN_COORDINATE_METHOD.id, version: '5',
+  implementation: 'Exact original genomic-source reimport and shared strand/join/phase/genetic-code CDS reconstruction; complete protein equality; transcript-order genomic codons linked to supplied mmCIF geometry, optional exact MSA and observed-heavy-atom SASA' } as const;
 export function proteinCoordinateMethod(input: ProteinCoordinateInput, options: Pick<ProteinStructureOptions, 'surface'> = {}) {
-  return options.surface !== undefined ? PROTEIN_COORDINATE_SURFACE_METHOD
+  return input.genomicCds ? GENOMIC_PROTEIN_COORDINATE_METHOD : options.surface !== undefined ? PROTEIN_COORDINATE_SURFACE_METHOD
     : input.partners ? PARTNER_PROTEIN_COORDINATE_METHOD : input.alignment ? ALIGNED_PROTEIN_COORDINATE_METHOD : PROTEIN_COORDINATE_METHOD;
 }
 export interface ProteinCoordinateResult {
   protein: { id: string; description: string; length: number };
   structure: ParsedProteinCoordinates['selection'] & { labelAsymId: string; authAsymId: string; proteinStart: number };
   alignment?: { proteinId: string; rows: number; columns: number };
+  genomicCds?: { name: string; accession: string; contentId: string; sequenceSha256: string; format: string;
+    geneId: number; geneName: string; geneticCode: number; codonStart: number };
   partners?: Array<{ protein: ProteinCoordinateResult['protein']; structure: ProteinCoordinateResult['structure'];
     coordinateResidues: number; unmappedResidues: number; compared: boolean; contacts: number | null }>;
-  residues: ProteinStructureResult['residues'];
+  residues: Array<ProteinStructureResult['residues'][number] & {
+    genomic?: { codon: string; segments: CdsReference['segments'] };
+  }>;
   contacts: ProteinStructureResult['contacts'];
   surface?: ProteinSurfaceResult;
   coverage: { proteinResidues: number; coordinateResidues: number; unmappedResidues: number; intrachainContacts: number;
@@ -498,7 +507,9 @@ const PROTEIN_SURFACE_REFERENCES = [
 function proteinCoordinateReferences(input: ProteinCoordinateInput, options: Pick<ProteinStructureOptions, 'surface'> = {}) {
   return [PROTEIN_COORDINATE_REFERENCE, ...(input.alignment ? [PROTEIN_ALIGNMENT_REFERENCE] : []),
     ...(input.partners ? [PARTNER_PROTEIN_COORDINATE_REFERENCE] : []),
-    ...(options.surface !== undefined ? PROTEIN_SURFACE_REFERENCES : [])];
+    ...(options.surface !== undefined ? PROTEIN_SURFACE_REFERENCES : []),
+    ...(input.genomicCds ? [{ id: 'original-genomic-cds-mapping', version: '1',
+      description: 'Exact source reimport and shared CDS reconstruction. INSDC feature-table locations/codon_start: https://www.insdc.org/submitting-standards/feature-table/ . Explicit NCBI translation tables: https://www.ncbi.nlm.nih.gov/Taxonomy/Utils/wprintgc.cgi . Genome coordinates are zero-based half-open segments in transcript order; joined codons retain every segment.' }] : [])];
 }
 const PROTEIN_COORDINATE_LIMITATIONS = [
   'The structure, protein sequence, source attribution and polymer offset are supplied locally. Residue agreement checks that explicit mapping; it does not identify an accession, establish homology or verify a current genomic CDS.',
@@ -614,6 +625,8 @@ export async function createProteinCoordinateExperiment(value: unknown, config: 
   proteinActive(signal);
   proteinJsonBudget(value, PROTEIN_COORDINATE_LIMITS.bytes);
   const input = validateProteinCoordinateInput(value), options = resolveProteinCoordinateOptions(input, config);
+  const genomic = await validateProteinCoordinateCds(input, signal);
+  proteinActive(signal);
   const parsed = parseProteinCoordinates(input, options.surface ? { heavyAtoms: options.contactScope === 'assembly' ? 'all' : 'query' } : {});
   const { chain, selection } = parsed;
   const partners = parsed.partners ?? [];
@@ -637,6 +650,10 @@ export async function createProteinCoordinateExperiment(value: unknown, config: 
     protein: { id: input.protein.id, description: input.protein.description, length: input.protein.sequence.length },
     structure: { ...selection, labelAsymId: chain.labelAsymId, authAsymId: chain.authAsymId, proteinStart: chain.start },
     ...(alignment ? { alignment } : {}),
+    ...(genomic ? { genomicCds: { name: genomic.genome.phage.name, accession: genomic.genome.phage.accession,
+      contentId: genomic.source.contentId, sequenceSha256: genomic.genome.phage.localGenome!.sequenceSha256,
+      format: genomic.genome.phage.localGenome!.format, geneId: genomic.gene.id, geneName: genomic.reference.name,
+      geneticCode: genomic.reference.geneticCode, codonStart: genomic.reference.codonStart } } : {}),
     ...(input.partners ? { partners: partners.map(partner => ({
       protein: { id: partner.protein.id, description: partner.protein.description, length: partner.protein.sequence.length },
       structure: { ...partner.selection, labelAsymId: partner.chain.labelAsymId,
@@ -646,7 +663,10 @@ export async function createProteinCoordinateExperiment(value: unknown, config: 
       compared: options.contactScope === 'assembly', contacts: options.contactScope === 'assembly'
         ? geometry.contacts.filter(contact => contact.kind === 'interchain' && contact.partner.labelAsymId === partner.chain.labelAsymId).length : null,
     })) } : {}),
-    residues: geometry.residues, contacts: geometry.contacts,
+    residues: geometry.residues.map(row => genomic ? { ...row, genomic: {
+      codon: genomic.reference.cds!.slice((row.position - 1) * 3, row.position * 3),
+      segments: mapCdsResidueRange(genomic.reference, row.position - 1, row.position),
+    } } : row), contacts: geometry.contacts,
     ...(options.surface ? { surface: mappedProteinSurface(parsed, options, signal) } : {}),
     coverage: { proteinResidues: input.protein.sequence.length, coordinateResidues: geometry.coordinateResidues,
       unmappedResidues: input.protein.sequence.length - geometry.coordinateResidues, intrachainContacts: geometry.intrachainContacts,
@@ -657,6 +677,11 @@ export async function createProteinCoordinateExperiment(value: unknown, config: 
         insufficientAlignmentResidues: input.protein.sequence.length - entropyResidues, coordinateAndEntropyResidues } : {}) },
     limitations: [...(alignment ? ALIGNED_PROTEIN_COORDINATE_LIMITATIONS : PROTEIN_COORDINATE_LIMITATIONS)],
   };
+  if (genomic) {
+    result.limitations[0] = 'The retained genomic source is reimported and its selected CDS is reconstructed with declared strand, joined locations, phase and genetic code. The complete translated protein must match the coordinate protein. This establishes sequence correspondence, not homology, biological function or structural accuracy.';
+    if (alignment) result.limitations[5] = 'The explicitly selected alignment target matches the complete reconstructed CDS protein after removing alignment gaps. This establishes positional correspondence to the retained genomic source, not independent biological homology.';
+    result.limitations.push('Genomic positions describe the embedded source only. A replay does not verify the genome currently displayed in a frontend. Navigation must recheck the current source before applying these coordinates. Terminal stop codons are retained in the genomic source and are not protein residues.');
+  }
   if (input.partners) {
     result.limitations[2] = 'Distances are Euclidean C-alpha separations in Angstroms in the same supplied mmCIF document and selected model. Missing coordinates and zero-occupancy atoms are unavailable, not interpolated. Only explicitly mapped chains are admitted; biological assembly transforms and symmetry mates are not generated.';
     result.limitations.push(options.contactScope === 'assembly'
@@ -675,7 +700,9 @@ export async function createProteinCoordinateExperiment(value: unknown, config: 
     limitations: result.limitations };
   const recordOptions = { method: proteinCoordinateMethod(input, options),
     inputs: [{ id: 'coordinates', accession: null, source: input.source.kind,
-      description: input.partners
+      description: genomic
+        ? 'Exact original genomic input or catalog snapshot, content-identified record and selected CDS, complete translated protein, original local mmCIF and explicit mappings/settings. Genomic residue coordinates are reconstructed from this retained source; no currently displayed genome is implicitly verified.'
+        : input.partners
         ? 'Exact local mmCIF, query and partner protein sequences with explicit chain mappings in one coordinate frame/model, plus any separately attributed exact query-target MSA. No deposited-complex or genomic identity is implied.'
         : alignment
         ? 'Exact local mmCIF, protein sequence, explicit coordinate selection and offset, plus the separately attributed MSA and exact selected target. No deposited-complex or genomic identity is implied.'
@@ -729,9 +756,15 @@ export function exportProteinCoordinateTsv(record: AnalysisRecord, section: 'res
   const options = resolveProteinCoordinateOptions(input, record.parameters);
   if (proteinCanonical(record.method) !== proteinCanonical(proteinCoordinateMethod(input, options))) throw new Error('Local mmCIF export method differs from its input contract.');
   if (!!options.surface !== !!result.surface) throw new Error('Local mmCIF surface output differs from its method/settings contract.');
+  if (!!input.genomicCds !== !!result.genomicCds || result.residues.some(row => !!input.genomicCds !== !!row.genomic)) {
+    throw new Error('Local mmCIF genomic mappings differ from their source contract.');
+  }
   const comments = ['# method=' + record.method.id + '; version=' + record.method.version + '; result=' + record.resultId + '; inputSha256=' + record.inputs[0].sha256,
     '# protein=' + proteinCanonical(result.protein) + '; selection=' + proteinCanonical(result.structure) + '; options=' + proteinCanonical(record.parameters),
     '# source_attribution=' + proteinCanonical(input.source),
+    ...(result.genomicCds ? ['# genomic_source_input=' + proteinCanonical(input.genomicCds!.input.name),
+      '# genomic_cds=' + proteinCanonical(result.genomicCds),
+      '# Genomic segments are zero-based, half-open and in transcript order. Codons are coding-strand bases; reverse and joined codons are not reduced to a bounding interval. The embedded source is not automatically the current viewer genome.'] : []),
     ...(input.partners ? ['# partner_coverage=' + proteinCanonical(result.partners)] : []),
     ...(input.alignment ? ['# alignment_target=' + proteinCanonical(input.alignment.proteinId) + '; alignment_source_attribution=' + proteinCanonical(input.alignment.input.source),
       '# Alignment columns are one-based; canonical residues contribute to observed counts. Gaps and X/B/Z/J are missing observations; empty entropy is unavailable, not zero.'] : []),
@@ -754,6 +787,11 @@ export function exportProteinCoordinateTsv(record: AnalysisRecord, section: 'res
       row.coordinate?.labelSeqId ?? null, row.coordinate?.authSeqId ?? null, row.coordinate?.insertionCode ?? null,
       row.coordinate?.x ?? null, row.coordinate?.y ?? null, row.coordinate?.z ?? null, row.intrachainNeighbors,
       row.comparedResidues, row.nearestNonlocalDistanceAngstrom]);
+    if (input.genomicCds) {
+      header.push('genomic_codon', 'genomic_segments_0based_half_open_transcript_order');
+      rows.forEach((cells, index) => { cells.push(result.residues[index].genomic?.codon ?? null,
+        result.residues[index].genomic ? proteinCanonical(result.residues[index].genomic!.segments) : null); });
+    }
     if (input.partners) {
       header.push('interchain_neighbors');
       rows.forEach((cells, index) => { cells.push(result.residues[index].interchainNeighbors); });
