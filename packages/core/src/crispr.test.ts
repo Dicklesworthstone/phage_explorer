@@ -59,6 +59,57 @@ const makeGene = (
 });
 
 describe('analyzeCRISPRPressure', () => {
+  test('scores the same complete acidic protein across joined, reverse-strand and shifted CDS annotations', () => {
+    // 60 D residues encoded as GAT. Intronic GCT encodes A and must not count
+    // toward the protein length; the terminal stop is not an amino acid.
+    const cds = 'GAT'.repeat(60) + 'TAA';
+    const joined = 'GAT'.repeat(30) + 'GCT'.repeat(210) + 'GAT'.repeat(30) + 'TAA';
+    const cases = [
+      { sequence: cds, gene: makeGene('acidic protein', 0, cds.length) },
+      { sequence: 'TTA' + 'ATC'.repeat(60), gene: makeGene('acidic protein', 0, cds.length, '-') },
+      { sequence: 'C' + cds, gene: { ...makeGene('acidic protein', 0, cds.length + 1), qualifiers: { codon_start: '2' } } },
+      { sequence: joined, gene: { ...makeGene('acidic protein', 0, joined.length), qualifiers: {
+        _segments: [{ start: 0, end: 90, strand: '+' }, { start: 720, end: 813, strand: '+' }],
+      } } },
+    ];
+    for (const { sequence, gene } of cases) {
+      const result = analyzeCRISPRPressure(sequence, [gene]);
+      expect(result.acrCandidates).toHaveLength(1);
+      expect(result.acrCandidates[0]).toMatchObject({ geneId: gene.id, score: 60, proteinLength: 60 });
+    }
+  });
+
+  test('uses declared alternative codons and never interprets an internal stop as a complete protein', () => {
+    const sequence = 'GAT'.repeat(30) + 'TGA' + 'GAT'.repeat(30) + 'TAA';
+    const standard = makeGene('acidic protein', 0, sequence.length);
+    const recoded = { ...makeGene('acidic protein', 0, sequence.length), qualifiers: { transl_table: '4' } };
+    const result = analyzeCRISPRPressure(sequence, [standard, recoded]);
+    expect(result.acrCandidates.map(candidate => candidate.geneId)).toEqual([recoded.id]);
+    expect(result.acrCandidates[0]).toMatchObject({ proteinLength: 61, geneticCode: 4 });
+  });
+
+  test('excludes noncoding, exceptional, mismatched and ambiguous protein inputs from the Acr shortlist', () => {
+    const sequence = 'GAT'.repeat(60);
+    const complete = makeGene('acidic protein', 0, sequence.length);
+    const genes = [complete,
+      { ...makeGene('acidic protein', 0, sequence.length), type: 'gene' },
+      { ...makeGene('acidic protein', 0, sequence.length), type: 'source' },
+      ...['pseudo', 'pseudogene', 'transl_except', 'exception', 'ribosomal_slippage'].map(key => ({
+        ...makeGene('acidic protein', 0, sequence.length), qualifiers: { [key]: '' },
+      })),
+      { ...makeGene('acidic protein', 0, sequence.length), qualifiers: { translation: 'E'.repeat(60) } },
+    ];
+    expect(analyzeCRISPRPressure(sequence, genes).acrCandidates.map(candidate => candidate.geneId)).toEqual([complete.id]);
+    expect(analyzeCRISPRPressure('NNN' + sequence.slice(3), [complete]).acrCandidates).toEqual([]);
+  });
+
+  test('counts sense residues rather than a terminal stop at the Acr size boundaries', () => {
+    for (const [length, expected] of [[49, 0], [50, 1], [200, 1], [201, 0]]) {
+      const sequence = 'GAT'.repeat(length) + 'TAA';
+      expect(analyzeCRISPRPressure(sequence, [makeGene('acidic protein', 0, sequence.length)]).acrCandidates).toHaveLength(expected);
+    }
+  });
+
   test('does not screen incomplete CDS fragments as complete small acidic proteins', () => {
     const sequence = 'GAT'.repeat(80); // Complete control: 80 aspartate residues.
     const complete = makeGene('hypothetical protein', 0, sequence.length);

@@ -111,7 +111,7 @@ describe('native CRISPR reference workbench', () => {
       assert(lines.every(line => [...line].length <= 80), 'Frame width overflow:\n' + frame);
       assert(frame.includes('[5] Acr')); assert(frame.includes('HEURISTIC ONLY'));
       test.clear(); test.input('o');
-      await waitFor(() => test.output().includes('Imported topology is linear'));
+      await waitFor(() => test.output().includes('Source topology is linear; the source metadata is preserved.'));
     } finally { test.ui.unmount(); usePhageStore.setState(prior); }
   });
 

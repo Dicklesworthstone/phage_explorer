@@ -73,6 +73,7 @@ command palette or a menu.
 | `Alt+k` | Cocktail compatibility matrix | heuristic | Open cocktail compatibility overlay |
 | `Alt+t` | Codon adaptation |  | Open codon adaptation overlay |
 | `Alt+u` | Codon usage bias |  | Open codon usage bias |
+| `Alt+h` | Composition-island evidence |  | Inspect GC candidate regions, exact reference overlap and complete source coverage |
 | `Alt+c` | CRISPR pressure map | heuristic | Open CRISPR analysis |
 | `Alt+e` | Defense arms race | heuristic | Open defense arms race overlay |
 | `b` | DNA bendability |  | Open bendability analysis |
@@ -82,7 +83,6 @@ command palette or a menu.
 | `Alt+Shift+f` | Fold quickview |  | Open fold quickview overlay |
 | `g` | GC skew analysis |  | Open GC skew analysis |
 | `Alt+p` | Genomic signature PCA |  | Open genomic signature PCA |
-| `Alt+h` | HGT provenance tracer |  | Open HGT analysis |
 | `Alt+Shift+h` | Hilbert curve |  | Open Hilbert curve overlay |
 | `Alt+J` | K-mer anomaly cartography |  | Open k-mer anomaly overlay |
 | `Alt+Shift+l` | Latent space atlas |  | Open Pan-Phage Latent Space Atlas |

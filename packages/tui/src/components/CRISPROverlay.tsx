@@ -157,8 +157,8 @@ export function CRISPROverlay({ repository }: { repository: SpacerRepository | n
     const rows: string[] = [];
     if (tab === 'acr') {
       rows.push('HEURISTIC ONLY: small acidic proteins are candidates for follow-up, not verified Acrs.',
-        'Legacy rules: 50–200 translated codons; D/E minus K/R >5; +20 below 100 codons.',
-        'Only complete contiguous, unambiguous CDS spans with default frame and code (1/11).',
+        'Rules: 50–200 sense residues; D/E minus K/R >5; +20 below 100 residues.',
+        'Exact joined CDS, strand, codon_start and declared supported genetic code; terminal stops excluded.',
         'No family assignment, calibrated confidence, inhibition or host-range inference.',
         'Spacer exports contain reference evidence only; this optional shortlist is separate.');
       if (!acr) { rows.push('Press A to score the current genome and its annotations. No spacer library is required.'); return rows; }
@@ -166,7 +166,7 @@ export function CRISPROverlay({ repository }: { repository: SpacerRepository | n
       for (const [reason, count] of Object.entries(acr.skipped)) rows.push(`Excluded ${count}: ${reason}.`);
       for (const [index, candidate] of acr.candidates.entries()) rows.push(
         `${index + 1}. ${candidate.geneName ?? 'unnamed'} (gene ${candidate.geneId}); heuristic score ${candidate.score}.`,
-        `${candidate.strand} [${candidate.start},${candidate.end}); ${candidate.translatedCodons} translated codons; acidic excess >5.`);
+        `${candidate.segments.map(segment => `${segment.strand} [${segment.start},${segment.end})`).join(' → ')}; ${candidate.translatedCodons} residues; code ${candidate.geneticCode}, codon_start ${candidate.codonStart}; acidic excess >5.`);
       if (!acr.eligibleGenes) rows.push('No supported annotated spans were scored; this is not evidence that Acrs are absent.');
       else if (!acr.candidates.length) rows.push('No eligible spans met this size/charge rule; other Acr mechanisms remain unassessed.');
       return rows;

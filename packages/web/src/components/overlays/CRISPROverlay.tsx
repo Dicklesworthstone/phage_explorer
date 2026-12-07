@@ -43,7 +43,7 @@ export function CRISPROverlay({repository,phage}:CRISPROverlayProps):React.React
   const [hostId,setHostId]=useState(''),[mismatches,setMismatches]=useState('0');
   const [topology,setTopology]=useState<SpacerGenome['topology']>('unknown');
   const [page,setPage]=useState(0),[exportError,setExportError]=useState<string|null>(null);
-  const [shortlist,setShortlist]=useState<{scope:object;rows:AcrCandidate[]}|null>(null);
+  const [shortlist,setShortlist]=useState<{scope:object;rows:AcrCandidate[];coverage:CRISPRAnalysisResult['acrCoverage']}|null>(null);
   const [shortlistBusy,setShortlistBusy]=useState(false),[shortlistError,setShortlistError]=useState<string|null>(null);
   const shortlistOwner=useRef<AbortController|null>(null);
   const cancelShortlist=()=>{const old=shortlistOwner.current;shortlistOwner.current=null;old?.abort();setShortlistBusy(false);};
@@ -81,13 +81,13 @@ export function CRISPROverlay({repository,phage}:CRISPROverlayProps):React.React
     setShortlistBusy(true);setShortlistError(null);
     try{
       const selected=await readSpacerGenome(repository,phage,topology,owner.signal);
-      const rows=await new Promise<AcrCandidate[]>((resolve,reject)=>{
+      const result=await new Promise<CRISPRAnalysisResult>((resolve,reject)=>{
         const worker=new Worker(new URL('../../workers/crispr.worker.ts',import.meta.url),{type:'module'}),jobId=crypto.randomUUID();let done=false;
-        const finish=(value?:AcrCandidate[],cause?:Error)=>{if(done)return;done=true;owner.signal.removeEventListener('abort',cancel);worker.terminate();if(cause)reject(cause);else resolve(value!);};
+        const finish=(value?:CRISPRAnalysisResult,cause?:Error)=>{if(done)return;done=true;owner.signal.removeEventListener('abort',cancel);worker.terminate();if(cause)reject(cause);else resolve(value!);};
         const cancel=()=>finish(undefined,new DOMException('Cancelled','AbortError'));owner.signal.addEventListener('abort',cancel,{once:true});
         worker.onmessage=(event:MessageEvent<{jobId?:string;ok:boolean;result?:CRISPRAnalysisResult;error?:string}>)=>{
           if(event.data.jobId!==jobId)return;
-          if(event.data.ok&&Array.isArray(event.data.result?.acrCandidates))finish(event.data.result.acrCandidates);
+          if(event.data.ok&&Array.isArray(event.data.result?.acrCandidates)&&event.data.result?.acrCoverage)finish(event.data.result);
           else finish(undefined,new Error(event.data.error??'Shortlist calculation failed.'));
         };
         worker.onerror=()=>finish(undefined,new Error('Shortlist worker failed.'));
@@ -95,7 +95,7 @@ export function CRISPROverlay({repository,phage}:CRISPROverlayProps):React.React
         try{if(owner.signal.aborted)cancel();else worker.postMessage({jobId,sequence:selected.sequence,genes:phage.genes,host:phage.host??undefined});}
         catch(cause){finish(undefined,cause instanceof Error?cause:new Error(String(cause)));}
       });
-      if(shortlistOwner.current===owner&&!owner.signal.aborted)setShortlist({scope,rows});
+      if(shortlistOwner.current===owner&&!owner.signal.aborted)setShortlist({scope,rows:result.acrCandidates,coverage:result.acrCoverage});
     }catch(cause){if(shortlistOwner.current===owner&&!owner.signal.aborted)setShortlistError(cause instanceof Error?cause.message:String(cause));}
     finally{if(shortlistOwner.current===owner){shortlistOwner.current=null;setShortlistBusy(false);}}
   };
@@ -182,10 +182,14 @@ export function CRISPROverlay({repository,phage}:CRISPROverlayProps):React.React
       </section>}
       <details><summary>Separate sequence-only Acr shortlist</summary>
         <p>The existing size/acidity heuristic remains available. It does not use the imported spacers, validate a protein family, or establish anti-CRISPR activity.
-          Its simple interval-translation path is not validated for joined CDS or alternative translation rules. Curated anti-defense domain annotations remain separate in the defense views.</p>
+          Proteins are reconstructed from complete, unambiguous annotated CDS with joined segments, strand, codon_start and the declared supported genetic code. The 50–200-residue rule excludes a terminal stop. Unsupported or contradictory translations are reported as exclusions. Curated anti-defense domain annotations remain separate in the defense views.</p>
         <button type="button" disabled={waiting||!repository||!phage} onClick={()=>void computeShortlist()}>Compute sequence-only Acr shortlist</button>
         {shortlistBusy&&<p role="status">Computing separate sequence heuristic…</p>}{shortlistError&&<p role="alert">{shortlistError}</p>}
-        {shortlist?.scope===scope&&<><p>{shortlist.rows.length} heuristic candidates; not confirmed anti-CRISPR calls.</p><ul>{shortlist.rows.map(row=><li key={row.geneId}>{row.geneName??row.geneId}: heuristic score {row.score}, category {row.family}</li>)}</ul></>}
+        {shortlist?.scope===scope&&<><p>{shortlist.coverage.eligibleGenes}/{shortlist.coverage.submittedGenes} annotations eligible; {shortlist.rows.length} heuristic candidates; not confirmed anti-CRISPR calls.</p>
+          <ul>{Object.entries(shortlist.coverage.skipped).map(([reason,count])=><li key={reason}>Excluded {count}: {reason}</li>)}</ul>
+          <ul>{shortlist.rows.map(row=><li key={row.geneId}>{row.geneName??row.geneId}: heuristic score {row.score}; {row.proteinLength} residues; code {row.geneticCode}, codon_start {row.codonStart}.
+            {' '}Coding spans (0-based, half-open): {row.segments.map(segment=>`${segment.strand} [${segment.start},${segment.end})`).join(' → ')}</li>)}</ul>
+          {!shortlist.coverage.eligibleGenes&&<p>No supported coding transcripts were scored; this is not evidence that Acrs are absent.</p>}</>}
       </details>
     </section>
   </Overlay>;

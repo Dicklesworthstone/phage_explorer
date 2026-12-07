@@ -48,8 +48,9 @@
  */
 
 import type { GeneInfo } from './types';
-import { translateSequence, reverseComplement } from './codons';
-import { hasPartialFeatureBounds } from './genome-import';
+import { reverseComplement } from './codons';
+import { GENOME_IMPORT_LIMITS, getGeneMapSegments } from './genome-import';
+import { reconstructCdsReference, type CdsReference } from './analysis/cds-consequences';
 
 /** One real CRISPR spacer, with enough provenance for a user to look it up. */
 export interface SpacerRecord {
@@ -89,6 +90,19 @@ export interface AcrCandidate {
   score: number; // 0-100
   family: string;
   confidence: 'low' | 'medium' | 'high';
+  /** Complete sense residues, excluding a terminal stop. */
+  proteinLength: number;
+  geneticCode: number;
+  codonStart: number;
+  /** Exact zero-based, half-open coding spans in transcript order. */
+  segments: CdsReference['segments'];
+}
+
+export interface AcrShortlistResult {
+  submittedGenes: number;
+  eligibleGenes: number;
+  skipped: Record<string, number>;
+  candidates: AcrCandidate[];
 }
 
 export interface CRISPRPressureWindow {
@@ -102,6 +116,7 @@ export interface CRISPRPressureWindow {
 export interface CRISPRAnalysisResult {
   spacerHits: SpacerHit[];
   acrCandidates: AcrCandidate[];
+  acrCoverage: Omit<AcrShortlistResult, 'candidates'>;
   pressureWindows: CRISPRPressureWindow[];
   maxPressure: number;
   /**
@@ -157,19 +172,41 @@ function calculatePressure(hits: SpacerHit[], windowStart: number, windowEnd: nu
   }, 0);
 }
 
-// Heuristic to predict Acr candidates based on size and acidity
-function predictAcrCandidates(genes: GeneInfo[], fullSequence: string): AcrCandidate[] {
+/** Size/charge teaching heuristic over exact, validated coding transcripts.
+ * Shared admission prevents the browser, native UI and core callers from scoring
+ * different proteins. A supported annotation is not evidence of Acr activity.
+ */
+export function analyzeAcrShortlist(genes: readonly GeneInfo[], fullSequence: string): AcrShortlistResult {
+  if (!Array.isArray(genes) || genes.length > GENOME_IMPORT_LIMITS.features) throw new Error('Acr screening accepts at most 50,000 annotated features.');
+  if (typeof fullSequence !== 'string' || fullSequence.length > GENOME_IMPORT_LIMITS.bases
+    || /[^ACGTRYSWKMBDHVNacgtryswkmbdhvn]/.test(fullSequence)) throw new Error('Acr screening requires bounded IUPAC DNA without changed coordinates.');
+  const sequence = fullSequence.toUpperCase();
   const candidates: AcrCandidate[] = [];
+  const skipped: Record<string, number> = {};
+  const ids = new Set<number>();
+  const skip = (reason: string) => { skipped[reason] = (skipped[reason] ?? 0) + 1; };
+  let eligibleGenes = 0;
 
   for (const gene of genes) {
-    if (hasPartialFeatureBounds(gene)) continue;
-    const geneSeq = fullSequence.slice(gene.startPos, gene.endPos);
-    const seqForTranslation = gene.strand === '-' ? reverseComplement(geneSeq) : geneSeq;
-    const protein = translateSequence(seqForTranslation);
+    if (!gene || !Number.isSafeInteger(gene.id) || ids.has(gene.id)) throw new Error('Acr annotations require unique integer gene IDs.');
+    ids.add(gene.id);
+    if (gene.type !== 'CDS') { skip('Non-CDS annotation'); continue; }
+    const parts = getGeneMapSegments(gene);
+    if (parts.length > GENOME_IMPORT_LIMITS.segments) { skip('Too many CDS segments'); continue; }
+    // Bound reconstruction to the only lengths this heuristic can score. One
+    // possible stop and two codon_start bases are included in the admission cap.
+    const bases = parts.reduce((sum, part) => sum + part.end - part.start, 0);
+    if (bases < 150 || bases > 605) { skip('Outside the 50–200-residue size range'); continue; }
+    const transcript = reconstructCdsReference(gene, sequence);
+    if (transcript.reasons.length || !transcript.protein) {
+      skip(transcript.reasons[0] ?? 'No complete unambiguous protein'); continue;
+    }
+    const protein = transcript.protein.replace(/\*$/, '');
     const length = protein.length;
 
     // Acr proteins are typically small (50-200 aa)
     if (length >= 50 && length <= 200) {
+      eligibleGenes++;
       // Calculate acidity (approximate DNA mimicry)
       const acidic = (protein.match(/[DE]/g) || []).length;
       const basic = (protein.match(/[KR]/g) || []).length;
@@ -199,12 +236,17 @@ function predictAcrCandidates(genes: GeneInfo[], fullSequence: string): AcrCandi
           geneName: gene.name || gene.locusTag || 'hypothetical',
           score,
           family,
-          confidence: score > 60 ? 'high' : score > 45 ? 'medium' : 'low'
+          confidence: score > 60 ? 'high' : score > 45 ? 'medium' : 'low',
+          proteinLength: length,
+          geneticCode: transcript.geneticCode,
+          codonStart: transcript.codonStart,
+          segments: transcript.segments,
         });
       }
-    }
+    } else skip('Outside the 50–200-residue size range');
   }
-  return candidates.sort((a, b) => b.score - a.score);
+  return { submittedGenes: genes.length, eligibleGenes, skipped,
+    candidates: candidates.sort((a, b) => b.score - a.score || a.geneId - b.geneId) };
 }
 
 /**
@@ -301,7 +343,7 @@ export function analyzeCRISPRPressure(
 
   // 2. Predict Acr candidates. Independent of spacer data: this is a heuristic
   // over the phage's own genes and stands or falls on its own.
-  const acrCandidates = predictAcrCandidates(genes, seqUpper);
+  const { candidates: acrCandidates, ...acrCoverage } = analyzeAcrShortlist(genes, sequence);
 
   // 3. Compute pressure windows
   const pressureWindows: CRISPRPressureWindow[] = [];
@@ -344,6 +386,7 @@ export function analyzeCRISPRPressure(
   return {
     spacerHits: spacerHits.sort((a, b) => a.position - b.position),
     acrCandidates,
+    acrCoverage,
     pressureWindows,
     maxPressure,
     spacersSearched: usable.length,
