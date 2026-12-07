@@ -184,7 +184,9 @@ export function resolvePhylogenyOptions(input: Partial<PhylogenyOptions> = {}): 
   integer(options.seed, 0, 0xffffffff, 'Seed');
   return options;
 }
-export function parseAlignedDNA(fasta: string): AlignedTaxon[] {
+/** Diversity can use two sampled genomes; tree inference retains its three-taxon default. */
+export function parseAlignedDNA(fasta: string, minimumTaxa: 2 | 3 = 3): AlignedTaxon[] {
+  if (minimumTaxa !== 2 && minimumTaxa !== 3) throw new Error('Aligned DNA requires a minimum of two or three taxa.');
   boundedText(fasta, PHYLOGENY_LIMITS.bytes, 'Alignment');
   const taxa: AlignedTaxon[] = [];
   for (const [index, raw] of fasta.replace(/^\uFEFF/, '').split(/\r\n?|\n/).entries()) {
@@ -205,7 +207,7 @@ export function parseAlignedDNA(fasta: string): AlignedTaxon[] {
       taxon.sequence += sequence;
     }
   }
-  if (taxa.length < 3) throw new Error('Provide at least three aligned DNA taxa.');
+  if (taxa.length < minimumTaxa) throw new Error(minimumTaxa === 3 ? 'Provide at least three aligned DNA taxa.' : 'Provide at least two aligned DNA samples.');
   const length = taxa[0].sequence.length;
   if (!length || taxa.some(taxon => taxon.sequence.length !== length)) throw new Error('All FASTA records must contain the same nonzero number of aligned columns; no alignment is inferred.');
   return taxa.sort((a, b) => compare(a.id, b.id));
