@@ -48,12 +48,8 @@ export async function prepareGeneStartLogo(source: SelectedCdsSource, signal: Ab
   const alignment = buildGeneStartAlignment(sequence, genes, topology);
   const logos = computeSequenceLogo(alignment.windows.map(window => window.sequence), 'dna');
   const columns = logos.map((logo, index) => {
-    const counts: Counts = { A: 0, C: 0, G: 0, T: 0 };
-    for (const window of alignment.windows) {
-      const base = window.sequence[index];
-      if (base === 'A' || base === 'C' || base === 'G' || base === 'T') counts[base]++;
-    }
-    const resolved = bases.reduce((sum, base) => sum + counts[base], 0);
+    const counts: Counts = { A: logo.counts.A, C: logo.counts.C, G: logo.counts.G, T: logo.counts.T };
+    const resolved = logo.resolved;
     return { offset: index - upstream, counts, resolved, unresolved: alignment.windows.length - resolved, logo };
   });
   signal.throwIfAborted();
@@ -80,7 +76,7 @@ export function geneStartLogoTsv(report: GeneStartLogoReport): string {
     ['relative_position', 'resolved_count', 'unresolved_count', 'A_count', 'C_count', 'G_count', 'T_count',
       'information_bits', 'A_bits', 'C_bits', 'G_bits', 'T_bits'],
     ...columns.map(column => [column.offset, column.resolved, column.unresolved, ...bases.map(base => column.counts[base]),
-      column.logo.totalBits, ...bases.map(base => column.logo.letters.find(letter => letter.char === base)?.height ?? 0)]),
+      column.logo.totalBits ?? '', ...bases.map(base => column.logo.totalBits === null ? '' : column.logo.letters.find(letter => letter.char === base)?.height ?? 0)]),
     [], ['# Included windows; anchor is the first coding base, 1-based on the forward genome'],
     ['gene_id', 'name', 'anchor_1based', 'strand', 'genetic_code', 'start_codon', 'wrapped', 'window_5to3'],
     ...alignment.windows.map(window => [window.geneId, window.name, window.anchor + 1, window.strand,
@@ -117,7 +113,7 @@ function reportLines(report: GeneStartLogoReport, tab: number, width: number): s
   if (tab === 1) return wrapLines([
     'Position is relative to the first coding base (0). N is resolved A/C/G/T.',
     'Pos     A     C     G     T     N   Ambig     Bits',
-    ...columns.map(column => `${offsetLabel(column.offset).padStart(3)} ${bases.map(base => String(column.counts[base]).padStart(5)).join(' ')} ${String(column.resolved).padStart(5)} ${String(column.unresolved).padStart(7)} ${column.logo.totalBits.toFixed(6).padStart(9)}`),
+    ...columns.map(column => `${offsetLabel(column.offset).padStart(3)} ${bases.map(base => String(column.counts[base]).padStart(5)).join(' ')} ${String(column.resolved).padStart(5)} ${String(column.unresolved).padStart(7)} ${(column.logo.totalBits?.toFixed(6) ?? 'N/A').padStart(9)}`),
     'Ambiguous bases do not contribute to counts or information. TSV preserves unrounded heights for all four bases.',
   ], width);
   if (tab === 2) return wrapLines([
@@ -148,6 +144,7 @@ function reportLines(report: GeneStartLogoReport, tab: number, width: number): s
     'Context is [-20,+10) relative to each exact annotated initiation site, in coding orientation. Joined CDS use their first transcript part.',
     'Only explicitly circular genomes wrap at the origin. Partial, unsupported and duplicate starts are excluded with reasons.',
     'Information = max(0, 2 - Shannon entropy - 3/(2*ln(2)*N)), using resolved A/C/G/T per column.',
+    'A column without resolved observations has unavailable information (N/A; blank TSV cells), not observed zero information.',
     'This describes initiation-site composition within one genome. It does not measure expression or conservation across genomes.',
     'FASTA contains every accepted oriented window. TSV contains exact counts, information, heights, windows, exclusions and these source fingerprints.',
   ], width);
@@ -158,7 +155,7 @@ function reportLines(report: GeneStartLogoReport, tab: number, width: number): s
  */
 function quantizedStack(column: LogoColumn): string[] {
   const letters = column.letters.map(letter => ({ ...letter, units: Math.floor(letter.height * 4), remainder: letter.height * 4 % 1 }));
-  let missing = Math.round(column.totalBits * 4) - letters.reduce((sum, letter) => sum + letter.units, 0);
+  let missing = Math.round((column.totalBits ?? 0) * 4) - letters.reduce((sum, letter) => sum + letter.units, 0);
   for (const letter of [...letters].sort((a, b) => b.remainder - a.remainder)) {
     if (missing-- <= 0) break;
     letter.units++;

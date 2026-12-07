@@ -8,6 +8,7 @@
 import { getGeneticCode, isSupportedGeneticCode, reverseComplement } from '../codons';
 import { getGeneMapSegments, hasPartialFeatureBounds, parseLocalFeatureLocation } from '../genome-import';
 import type { GeneInfo } from '../types';
+import { analysisJson, createAnalysisRecord, parseAnalysisRecord, type AnalysisRecord } from '../analysis-result';
 
 export const GENE_START_LOGO_WINDOW = { upstream: 20, downstream: 10 } as const;
 export type GeneStartLogoExclusion = 'partial-start' | 'unsupported-annotation' | 'invalid-location' |
@@ -121,7 +122,14 @@ export function buildGeneStartAlignment(genome: string, genes: readonly GeneInfo
 
 export interface LogoColumn {
   position: number;
-  totalBits: number; // R(p) - height of the stack
+  /** Missing observations are distinct from an observed zero-information stack. */
+  totalBits: number | null;
+  entropy: number | null;
+  errorCorrection: number | null;
+  resolved: number;
+  ambiguous: number;
+  gaps: number;
+  counts: Record<string, number>;
   letters: { char: string; height: number }[]; // Sorted by height ascending
 }
 
@@ -144,9 +152,21 @@ export function computeSequenceLogo(
   alignment: string[],
   type: AlphabetType = 'dna'
 ): LogoColumn[] {
-  if (!alignment || alignment.length === 0) return [];
+  if (type !== 'dna' && type !== 'protein') throw new Error('Choose DNA or protein explicitly for sequence-logo computation.');
+  if (!Array.isArray(alignment)) throw new Error('Sequence-logo alignment must be an array of equally sized rows.');
+  if (alignment.length === 0) return [];
 
-  const seqLength = alignment[0].length;
+  const seqLength = alignment[0]?.length;
+  // Gene-start windows may contain more rows than the custom-alignment importer.
+  if (!Number.isSafeInteger(seqLength) || seqLength < 1 || seqLength > 1000 || alignment.length > 50_000 ||
+    alignment.length * seqLength > 2_000_000) throw new Error('Sequence logos support 1–1,000 columns and at most 2,000,000 alignment cells.');
+  const accepted = type === 'dna' ? /^[ACGTURYSWKMBDHVN.\-]+$/i : /^[ACDEFGHIKLMNPQRSTVWYXBZJUO.*\-]+$/i;
+  const normalized = alignment.map((sequence, index) => {
+    if (typeof sequence !== 'string' || sequence.length !== seqLength) throw new Error('Sequence-logo rows must have equal nonzero lengths; row ' + (index + 1) + ' differs.');
+    if (!accepted.test(sequence)) throw new Error('Unsupported ' + type + ' alignment symbol in row ' + (index + 1) + '. No symbols were removed.');
+    const upper = sequence.toUpperCase().replace(/\./g, '-');
+    return type === 'dna' ? upper.replace(/U/g, 'T') : upper;
+  });
   const alphabet = type === 'dna' ? DNA_ALPHABET : PROTEIN_ALPHABET;
   const maxBits = Math.log2(alphabet.length);
 
@@ -154,19 +174,20 @@ export function computeSequenceLogo(
 
   for (let i = 0; i < seqLength; i++) {
     // 1. Count frequencies
-    const counts: Record<string, number> = {};
-    let validChars = 0;
+    const counts: Record<string, number> = Object.fromEntries(alphabet.map(char => [char, 0]));
+    let validChars = 0, gaps = 0;
 
-    for (const seq of alignment) {
-      const char = seq[i]?.toUpperCase();
+    for (const seq of normalized) {
+      const char = seq[i];
       if (alphabet.includes(char)) {
-        counts[char] = (counts[char] || 0) + 1;
+        counts[char]++;
         validChars++;
-      }
+      } else if (char === '-') gaps++;
     }
+    const coverage = { resolved: validChars, gaps, ambiguous: alignment.length - validChars - gaps, counts };
 
     if (validChars === 0) {
-      columns.push({ position: i + 1, totalBits: 0, letters: [] });
+      columns.push({ position: i + 1, totalBits: null, entropy: null, errorCorrection: null, ...coverage, letters: [] });
       continue;
     }
 
@@ -196,15 +217,206 @@ export function computeSequenceLogo(
         char,
         height: freq * infoContent,
       }))
-      .filter(l => l.height > 0.001) // Filter minimal contributions
-      .sort((a, b) => a.height - b.height); // Sort ascending for stacking
+      .filter(l => l.height > 0)
+      .sort((a, b) => a.height - b.height || alphabet.indexOf(a.char) - alphabet.indexOf(b.char));
 
     columns.push({
       position: i + 1,
       totalBits: infoContent,
+      entropy,
+      errorCorrection,
+      ...coverage,
       letters,
     });
   }
 
   return columns;
+}
+
+export const SEQUENCE_LOGO_LIMITS = Object.freeze({ bytes: 2 * 1024 * 1024, rows: 1000, columns: 1000, cells: 1_000_000 });
+export const SEQUENCE_LOGO_METHOD = Object.freeze({ id: 'aligned-sequence-logo', version: '1',
+  implementation: 'Unweighted per-column resolved-symbol frequencies; Shannon entropy; uniform-background information with Schneider-Stephens small-sample correction' });
+export interface SequenceLogoAlignment {
+  format: 'fasta' | 'clustal';
+  rows: Array<{ id: string; description: string; sequence: string }>;
+}
+export interface SequenceLogoRequest {
+  name: string;
+  source: { kind: 'local' | 'catalog' | 'demo'; description: string; reference: string | null };
+  /** Exact original text is retained; formatting transformations are declared. */
+  content: string;
+  alphabet: AlphabetType;
+}
+export interface SequenceLogoWorkResult {
+  request: SequenceLogoRequest;
+  alignment: SequenceLogoAlignment;
+  columns: LogoColumn[];
+  record: AnalysisRecord;
+}
+const LOGO_REFERENCES = [{ id: 'doi:10.1093/nar/18.20.6097', version: '1990',
+  description: 'Schneider and Stephens: sequence logos; information is log2(alphabet size) minus Shannon entropy and (alphabet size - 1)/(2 ln(2) resolved count), clipped at zero.' }];
+const LOGO_LIMITATIONS = [
+  'Only resolved A/C/G/T (DNA) or the twenty canonical amino acids (protein) enter column frequencies. Gaps and ambiguous symbols remain at their original columns and are counted separately; a wholly unresolved column has null information, not zero.',
+  'ASCII letter case and sequence-line whitespace are formatting. Dot is a gap; DNA U is displayed and counted as T. Protein X/B/Z/J/U/O and stop symbols are excluded as unresolved for the declared twenty-letter alphabet. Original source text is retained.',
+  'The background is uniform, sequences have equal weight, and small-sample correction is applied per column using the resolved count. Related or duplicated biological sequences are not reweighted. Source IDs do not prove independent sampling or homology.',
+  'The app consumes an existing alignment without aligning sequences or establishing biological conservation, expression or function. Zero corrected information can reflect few observations as well as variable letters; no confidence interval is estimated.',
+];
+const logoObject = (value: unknown): value is Record<string, unknown> =>
+  !!value && typeof value === 'object' && !Array.isArray(value);
+const logoKeys = (value: object): string => Object.keys(value).sort().join('|');
+const logoSame = (a: unknown, b: unknown): boolean => JSON.stringify(analysisJson(a)) === JSON.stringify(analysisJson(b));
+function logoText(value: unknown, name: string, maximum = 2000): string {
+  if (typeof value !== 'string' || !value.trim() || new TextEncoder().encode(value).length > maximum || /[\u0000-\u001f\u007f-\u009f]/.test(value)) {
+    throw new Error(name + ' requires nonempty text without control characters (at most ' + maximum + ' UTF-8 bytes).');
+  }
+  return value;
+}
+function logoAbort(signal?: AbortSignal): void {
+  if (signal?.aborted) throw new DOMException('Sequence-logo analysis cancelled.', 'AbortError');
+}
+
+/** Strict FASTA and interleaved CLUSTAL/MUSCLE import. Never delete digits,
+ * discard an empty sequence, join a missing block, or merge duplicate IDs.
+ */
+export function parseSequenceLogoAlignment(content: string): SequenceLogoAlignment {
+  if (typeof content !== 'string' || content.length > SEQUENCE_LOGO_LIMITS.bytes ||
+    new TextEncoder().encode(content).length > SEQUENCE_LOGO_LIMITS.bytes) throw new Error('Logo alignments are limited to 2 MiB.');
+  const lines = content.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').split('\n');
+  const first = lines.findIndex(line => line.trim().length > 0);
+  if (first < 0) throw new Error('Supply a nonempty aligned FASTA or CLUSTAL file.');
+  const header = lines[first].trim();
+  const rows: SequenceLogoAlignment['rows'] = [], seen = new Map<string, number>();
+  const add = (id: string, description: string): number => {
+    logoText(id, 'Alignment record ID', 512);
+    if (/\s/.test(id) || seen.has(id)) throw new Error('Alignment record IDs must be unique and cannot contain whitespace.');
+    if (description && /[\u0000-\u001f\u007f-\u009f]/.test(description)) throw new Error('Alignment descriptions cannot contain control characters.');
+    if (rows.length >= SEQUENCE_LOGO_LIMITS.rows) throw new Error('Logo alignments allow at most 1,000 sequences.');
+    seen.set(id, rows.length); rows.push({ id, description, sequence: '' }); return rows.length - 1;
+  };
+  const append = (row: number, chunk: string): void => {
+    if (!chunk || !/^[A-Za-z.*-]+$/.test(chunk)) throw new Error('Alignment contains an unsupported symbol; no digits or punctuation were removed.');
+    rows[row].sequence += chunk;
+    if (rows[row].sequence.length > SEQUENCE_LOGO_LIMITS.columns) throw new Error('Logo alignments allow at most 1,000 columns.');
+  };
+  let format: SequenceLogoAlignment['format'];
+  if (header.startsWith('>')) {
+    format = 'fasta';
+    let current = -1;
+    for (const raw of lines.slice(first)) {
+      const line = raw.trim();
+      if (!line) continue;
+      if (line.startsWith('>')) {
+        if (current >= 0 && !rows[current].sequence) throw new Error('Empty FASTA records are not silently discarded.');
+        const match = /^>(\S+)(?:[ \t]+(.*))?$/.exec(line);
+        if (!match) throw new Error('Every FASTA record requires an identifier after >.');
+        current = add(match[1], match[2] ?? '');
+      } else {
+        if (current < 0) throw new Error('Expected a FASTA header before sequence data.');
+        append(current, line.replace(/[ \t]/g, ''));
+      }
+    }
+  } else if (/^(?:CLUSTAL|MUSCLE)(?:\s|$)/i.test(header)) {
+    format = 'clustal';
+    let block = new Set<string>(), blockWidth = 0, firstBlock = true;
+    const finishBlock = (): void => {
+      if (!block.size) return;
+      if (block.size !== rows.length) throw new Error('Every CLUSTAL block must contain every sequence exactly once.');
+      block = new Set(); blockWidth = 0; firstBlock = false;
+    };
+    for (const raw of lines.slice(first + 1)) {
+      if (!raw.trim()) { finishBlock(); continue; }
+      if (/^[ \t]+[*:. ]+[ \t]*$/.test(raw) || raw.trimStart().startsWith('#')) continue;
+      const match = /^[ \t]*(\S+)[ \t]+([A-Za-z.*-]+)(?:[ \t]+(\d+))?[ \t]*$/.exec(raw);
+      if (!match) throw new Error('Malformed CLUSTAL sequence line.');
+      const [, id, chunk, count] = match;
+      if (block.has(id)) throw new Error('Duplicate sequence ID within a CLUSTAL block.');
+      if (blockWidth && chunk.length !== blockWidth) throw new Error('CLUSTAL block fragments must have equal widths.');
+      if (!firstBlock && !seen.has(id)) throw new Error('A later CLUSTAL block introduces an unknown sequence ID.');
+      const row = seen.get(id) ?? add(id, '');
+      block.add(id); blockWidth = chunk.length; append(row, chunk);
+      if (count !== undefined && Number(count) !== rows[row].sequence.replace(/[.-]/g, '').length) {
+        throw new Error('CLUSTAL residue count differs from the supplied sequence fragments.');
+      }
+    }
+    finishBlock();
+  } else throw new Error('Expected aligned FASTA or CLUSTAL/MUSCLE input.');
+  const width = rows[0]?.sequence.length ?? 0;
+  if (!rows.length || !width || rows.some(row => row.sequence.length !== width)) throw new Error('All aligned rows must have the same nonzero length; empty records and missing blocks are unsupported.');
+  if (rows.length * width > SEQUENCE_LOGO_LIMITS.cells) throw new Error('Logo alignment exceeds 1,000,000 cells.');
+  return { format, rows };
+}
+
+export function validateSequenceLogoRequest(value: unknown): SequenceLogoRequest {
+  if (!logoObject(value) || logoKeys(value) !== 'alphabet|content|name|source' || !logoObject(value.source) ||
+    logoKeys(value.source) !== 'description|kind|reference' || !['local', 'catalog', 'demo'].includes(value.source.kind as string) ||
+    value.alphabet !== 'dna' && value.alphabet !== 'protein') throw new Error('Unsupported sequence-logo input or alphabet.');
+  const request: SequenceLogoRequest = { name: logoText(value.name, 'Alignment name'),
+    source: { kind: value.source.kind as SequenceLogoRequest['source']['kind'], description: logoText(value.source.description, 'Alignment source'),
+      reference: value.source.reference === null ? null : logoText(value.source.reference, 'Alignment reference') },
+    content: value.content as string, alphabet: value.alphabet };
+  const alignment = parseSequenceLogoAlignment(request.content);
+  // Alphabet validation is shared with the exact calculation, before any hash.
+  computeSequenceLogo(alignment.rows.map(row => row.sequence), request.alphabet);
+  return request;
+}
+
+export async function executeSequenceLogoRequest(input: SequenceLogoRequest, signal?: AbortSignal): Promise<SequenceLogoWorkResult> {
+  logoAbort(signal);
+  const request = validateSequenceLogoRequest(input), alignment = parseSequenceLogoAlignment(request.content);
+  const columns = computeSequenceLogo(alignment.rows.map(row => row.sequence), request.alphabet);
+  const coverage = { available: columns.reduce((n, column) => n + column.resolved, 0),
+    total: columns.length * alignment.rows.length, unit: 'records' as const };
+  const field = { label: 'Aligned sequence frequencies, observation coverage and corrected information',
+    value: analysisJson({ alignment, columns }), units: 'bits' as const, coverage, limitations: LOGO_LIMITATIONS };
+  const record = await createAnalysisRecord({ method: SEQUENCE_LOGO_METHOD, inputs: [{ id: 'alignment', accession: null,
+    source: request.source.kind, description: request.source.description, data: analysisJson(request) }],
+    parameters: { alphabet: request.alphabet, background: 'uniform', correction: 'schneider-stephens', missingness: 'exclude-per-column' },
+    seed: null, references: LOGO_REFERENCES, fields: { logo: request.source.kind === 'demo'
+      ? { ...field, kind: 'demo', assumptions: ['Explicit demonstration alignment, not observed biological sampling.'] }
+      : { ...field, kind: 'sequence-score' } } });
+  logoAbort(signal);
+  return { request, alignment, columns, record };
+}
+
+export async function replaySequenceLogoRecord(content: string, signal?: AbortSignal): Promise<SequenceLogoWorkResult> {
+  logoAbort(signal);
+  const saved = await parseAnalysisRecord(content.replace(/^\uFEFF/, ''), { methodId: SEQUENCE_LOGO_METHOD.id, methodVersion: SEQUENCE_LOGO_METHOD.version });
+  if (saved.inputs.length !== 1 || saved.inputs[0].id !== 'alignment') throw new Error('A sequence-logo record requires its exact original alignment input.');
+  const fresh = await executeSequenceLogoRequest(saved.inputs[0].data as unknown as SequenceLogoRequest, signal);
+  if (!logoSame(fresh.record, saved)) throw new Error('Fresh sequence-logo computation differs from the saved result, source or method contract.');
+  return fresh;
+}
+
+/** TSV keeps every alignment column and canonical symbol, including zeros and
+ * unavailable information. Export does not accept unchecked saved outputs.
+ */
+export function exportSequenceLogoTsv(record: AnalysisRecord): string {
+  if (!logoSame(record.method, SEQUENCE_LOGO_METHOD) || record.inputs.length !== 1 || record.inputs[0].id !== 'alignment') {
+    throw new Error('Expected a supported sequence-logo analysis record.');
+  }
+  const request = validateSequenceLogoRequest(record.inputs[0].data), alignment = parseSequenceLogoAlignment(request.content);
+  const columns = computeSequenceLogo(alignment.rows.map(row => row.sequence), request.alphabet);
+  if (!logoSame(record.fields.logo?.value, { alignment, columns })) throw new Error('Sequence-logo columns differ from fresh computation.');
+  const alphabet = request.alphabet === 'dna' ? DNA_ALPHABET : PROTEIN_ALPHABET;
+  const cell = (value: string | number | null): string => {
+    if (value === null) return '';
+    if (typeof value === 'number') return String(value);
+    const safe = /^\s*[=+@-]/.test(value) ? "'" + value : value;
+    return /[\t\r\n"]/.test(safe) ? '"' + safe.replace(/"/g, '""') + '"' : safe;
+  };
+  const rows: Array<Array<string | number | null>> = [
+    ['# method', record.method.id, record.method.version], ['# result_id', record.resultId],
+    ['# source', request.name, request.source.kind, request.source.description, request.source.reference],
+    ['# alphabet', request.alphabet], ['# input_format', alignment.format],
+    ['# missing_information', 'Blank entropy, correction and information means no resolved observations, not zero information.'],
+    ['# textual_cells', 'Formula-like text receives a leading apostrophe for spreadsheet import; exact original text remains in JSON.'],
+    ['position_1based', 'resolved', 'ambiguous', 'gaps', 'total_sequences', 'entropy_bits', 'correction_bits', 'information_bits',
+      ...alphabet.map(char => char + '_count'), ...alphabet.map(char => char + '_bits')],
+    ...columns.map(column => [column.position, column.resolved, column.ambiguous, column.gaps, alignment.rows.length,
+      column.entropy, column.errorCorrection, column.totalBits, ...alphabet.map(char => column.counts[char]),
+      ...alphabet.map(char => column.totalBits === null ? null : column.letters.find(letter => letter.char === char)?.height ?? 0)]),
+    [], ['# Complete input alignment; original file text is embedded in the JSON record'], ['record_id', 'description', 'aligned_sequence'],
+    ...alignment.rows.map(row => [row.id, row.description, row.sequence]),
+  ];
+  return rows.map(row => row.map(cell).join('\t')).join('\n') + '\n';
 }

@@ -39,6 +39,10 @@ export async function replayAnalysisRecord(
   if (saved.method.id.startsWith('simulation-')) {
     const { replaySimulationExperiment } = await import('./simulation-experiment');
     fresh = (await replaySimulationExperiment(content)).record;
+  } else if (saved.method.id === 'aligned-sequence-logo') {
+    const { replaySequenceLogoRecord, exportSequenceLogoTsv } = await import('./analysis/sequence-logo');
+    fresh = (await replaySequenceLogoRecord(content)).record;
+    table = exportSequenceLogoTsv;
   } else if (saved.method.id === 'genbank-codon-reference') {
     const { replayCodonReferenceCorpus } = await import('./analysis/codon-reference-corpus');
     fresh = (await replayCodonReferenceCorpus(content)).record;

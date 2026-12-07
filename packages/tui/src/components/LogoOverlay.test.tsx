@@ -85,10 +85,12 @@ describe('terminal gene-start evidence and complete exports', () => {
       ['duplicate-start', 'partial-start', 'unsupported-code', 'unsupported-initiator', 'split-initiator']);
     const start = report.columns.find(column => column.offset === 0)!;
     assert.deepEqual(start.counts, { A: 3, C: 0, G: 0, T: 0 });
+    assert(start.logo.totalBits !== null);
     assert(Math.abs(start.logo.totalBits - (2 - 3 / (6 * Math.log(2)))) < 1e-12);
     const ambiguous = report.columns.find(column => column.offset === 3)!;
     assert.equal(ambiguous.resolved, 2); assert.equal(ambiguous.unresolved, 1);
     assert.deepEqual(ambiguous.counts, { A: 2, C: 0, G: 0, T: 0 });
+    assert(ambiguous.logo.totalBits !== null);
     assert(Math.abs(ambiguous.logo.totalBits - (2 - 3 / (4 * Math.log(2)))) < 1e-12);
     const fasta = geneStartLogoFasta(report), tsv = geneStartLogoTsv(report);
     assert.deepEqual(fasta.split('\n').filter(line => line && !line.startsWith('>')), [forwardWindow, reverseWindow, originWindow]);
@@ -102,6 +104,20 @@ describe('terminal gene-start evidence and complete exports', () => {
     const edge = await prepareGeneStartLogo(unknown, new AbortController().signal);
     assert.equal(edge.alignment.windows.length, 2);
     assert(edge.alignment.excluded.some(gene => gene.name === 'origin_start' && gene.reason === 'genome-edge'));
+  });
+
+  it('keeps missing genomic-context columns distinct from observed zero information in terminal exports', async () => {
+    const sequence = 'N'.repeat(20) + 'ATGAAATAA' + 'C'.repeat(31);
+    const imported = await importLocalGenomes({ name: 'missing-context.gb', text:
+      'LOCUS       MISSING 60 bp DNA linear\nFEATURES             Location/Qualifiers\n     CDS             21..29\nORIGIN\n        1 ' + sequence + '\n//\n' });
+    const phage = imported.genomes[0].phage;
+    const report = await prepareGeneStartLogo({ owner: {}, sequence, phage }, new AbortController().signal);
+    assert.equal(report.alignment.windows.length, 1);
+    assert.equal(report.columns[0].resolved, 0); assert.equal(report.columns[0].logo.totalBits, null);
+    assert.equal(report.columns[20].resolved, 1); assert.equal(report.columns[20].logo.totalBits, 0);
+    const rows = geneStartLogoTsv(report).split('\n');
+    assert.equal(rows.find(row => row.startsWith('-20\t')), '-20\t0\t1\t0\t0\t0\t0\t\t\t\t\t');
+    assert.equal(rows.find(row => row.startsWith('0\t1\t')), '0\t1\t0\t1\t0\t0\t0\t0\t0\t0\t0\t0');
   });
 
   it('imports a real file, discovers the novice palette and menu, resizes, inspects windows and saves complete new files', async () => {

@@ -702,8 +702,23 @@ genetic codes. They display each -20 to +9 genomic window in coding orientation,
 its source gene and every exclusion reason. Joined and reverse-strand starts
 retain annotation order; edge windows wrap only for explicitly circular records.
 Partial starts, unsupported initiators and split noncontiguous initiation codons
-are excluded. Browser custom alignments accept IUPAC DNA and are bounded to 2 MiB,
-1,000 sequences and 1,000 columns.
+are excluded. Browser custom alignments accept aligned DNA or protein FASTA and
+CLUSTAL/MUSCLE, bounded to 2 MiB, 1,000 sequences and 1,000 columns. Record IDs,
+gaps and unresolved observations retain their original alignment positions;
+malformed or incomplete alignments are rejected. The observation table includes
+every column's counts, resolved denominator, entropy, correction and information.
+Columns without resolved observations are unavailable, distinct from observed
+zero information.
+
+**Custom alignment exports:** Choose **Export replayable logo JSON** to retain
+the original source text, record identities, selected alphabet and complete
+calculation. Reopen that JSON in the logo overlay or research workspace, or use
+`bun run workflow replay-experiment --input sequence-logo.json --output verified-logo.tsv --format tsv`.
+Saved logos also work as captured steps in research workflows. Replay recomputes
+every column and checks the complete record. **Export complete logo TSV** includes
+all columns and alignment rows, including missing values. These calculations use
+equal sequence weights and a uniform background; they do not establish homology,
+independent biological sampling or functional conservation.
 
 **Terminal gene-start logos:** Open the command palette (`:` or `Ctrl+P`) and
 choose **Gene-start sequence logo and exports**, or choose **Gene-start Sequence

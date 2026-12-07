@@ -9,8 +9,10 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { AlphabetType, PhageFull } from '@phage-explorer/core';
-import { resolveGenomeTopology, buildGeneStartAlignment, computeSequenceLogo, GENE_START_LOGO_WINDOW, GENE_START_LOGO_EXCLUSION_LABELS } from '@phage-explorer/core';
-import type { GeneStartLogoAlignment, LogoColumn } from '@phage-explorer/core';
+import { resolveGenomeTopology, buildGeneStartAlignment, computeSequenceLogo, GENE_START_LOGO_WINDOW, GENE_START_LOGO_EXCLUSION_LABELS,
+  parseSequenceLogoAlignment, executeSequenceLogoRequest, replaySequenceLogoRecord, exportSequenceLogoTsv, serializeAnalysisRecord,
+  SEQUENCE_LOGO_LIMITS } from '@phage-explorer/core';
+import type { GeneStartLogoAlignment, LogoColumn, SequenceLogoRequest } from '@phage-explorer/core';
 import type { PhageRepository } from '../../db';
 import { useTheme } from '../../hooks/useTheme';
 import { Overlay } from './Overlay';
@@ -25,9 +27,7 @@ const UPSTREAM_BP = GENE_START_LOGO_WINDOW.upstream;
 const DOWNSTREAM_BP = GENE_START_LOGO_WINDOW.downstream;
 const WINDOW_BP = UPSTREAM_BP + DOWNSTREAM_BP;
 const STACK_HEIGHT_PX = 120;
-const MAX_ALIGNMENT_BYTES = 2 * 1024 * 1024;
-const MAX_ALIGNMENT_SEQUENCES = 1000;
-const MAX_ALIGNMENT_COLUMNS = 1000;
+const MAX_ALIGNMENT_BYTES = SEQUENCE_LOGO_LIMITS.bytes;
 
 type LogoSourceMode = 'gene-start' | 'custom';
 type AlphabetMode = 'auto' | AlphabetType;
@@ -47,116 +47,9 @@ function normalizeAlignmentText(raw: string): string {
   return raw.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
 }
 
-function parseFastaAlignment(rawText: string): string[] {
-  const text = normalizeAlignmentText(rawText);
-  const lines = text.split('\n');
-
-  const sequences: string[] = [];
-  let current: string[] = [];
-  let sawHeader = false;
-
-  const flush = (): void => {
-    if (!sawHeader) return;
-    const joined = current.join('');
-    if (joined.length > 0) {
-      sequences.push(joined);
-    }
-    current = [];
-  };
-
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    if (trimmed.startsWith('>')) {
-      sawHeader = true;
-      flush();
-      continue;
-    }
-    if (!sawHeader) {
-      throw new Error('Expected FASTA input starting with a header line beginning with ">".');
-    }
-    const cleaned = trimmed
-      .replace(/\s+/g, '')
-      .replace(/[0-9]/g, '')
-      .replace(/\./g, '-');
-    if (cleaned) current.push(cleaned);
-  }
-
-  flush();
-
-  if (sequences.length === 0) {
-    throw new Error('No sequences found. Paste/upload an aligned FASTA (">" headers + sequence lines).');
-  }
-
-  const expectedLen = sequences[0].length;
-  if (expectedLen === 0) {
-    throw new Error('First sequence is empty.');
-  }
-
-  const bad = sequences.find((seq) => seq.length !== expectedLen);
-  if (bad) {
-    const lengths = sequences.slice(0, 12).map((s) => s.length);
-    throw new Error(`All sequences must be the same length (aligned). Example lengths: ${lengths.join(', ')}.`);
-  }
-
-  return sequences;
-}
-
-function parseClustalAlignment(rawText: string): string[] {
-  const text = normalizeAlignmentText(rawText);
-  const lines = text.split('\n');
-
-  const firstNonEmpty = lines.find((l) => l.trim().length > 0) ?? '';
-  const header = firstNonEmpty.trim().toUpperCase();
-  if (!header.startsWith('CLUSTAL') && !header.startsWith('MUSCLE')) {
-    throw new Error('Expected CLUSTAL input starting with a "CLUSTAL" (or "MUSCLE") header line.');
-  }
-
-  const byId = new Map<string, string[]>();
-
-  for (const line of lines.slice(lines.indexOf(firstNonEmpty) + 1)) {
-    if (!line.trim()) continue;
-    if (line.trim().startsWith('#')) continue;
-    if (/^\s/.test(line)) continue; // consensus line
-
-    const parts = line.trim().split(/\s+/);
-    if (parts.length < 2) continue;
-    const id = parts[0];
-    const chunk = parts[1].replace(/\./g, '-');
-    if (!byId.has(id)) byId.set(id, []);
-    byId.get(id)?.push(chunk);
-  }
-
-  const sequences = [...byId.values()].map((chunks) => chunks.join(''));
-  if (sequences.length === 0) {
-    throw new Error('No sequences found in CLUSTAL alignment.');
-  }
-
-  const expectedLen = sequences[0].length;
-  const bad = sequences.find((seq) => seq.length !== expectedLen);
-  if (bad) {
-    const lengths = sequences.slice(0, 12).map((s) => s.length);
-    throw new Error(`All sequences must be the same length (aligned). Example lengths: ${lengths.join(', ')}.`);
-  }
-
-  return sequences;
-}
-
 function parseAlignment(rawText: string): { alignment: string[]; format: AlignmentFormat } {
-  if (rawText.length > MAX_ALIGNMENT_BYTES || new TextEncoder().encode(rawText).length > MAX_ALIGNMENT_BYTES) {
-    throw new Error('Logo alignments are limited to 2 MiB. Select a smaller aligned region.');
-  }
-  const trimmed = normalizeAlignmentText(rawText).trim();
-  if (!trimmed) {
-    throw new Error('Paste/upload an aligned FASTA (or CLUSTAL) first.');
-  }
-  const format = trimmed.startsWith('>') ? 'fasta' : /^(CLUSTAL|MUSCLE)/i.test(trimmed) ? 'clustal' : null;
-  if (!format) throw new Error('Unrecognized format. Paste/upload an aligned FASTA (">" headers) or CLUSTAL alignment.');
-  const alignment = format === 'fasta' ? parseFastaAlignment(trimmed) : parseClustalAlignment(trimmed);
-  if (alignment.length > MAX_ALIGNMENT_SEQUENCES || alignment[0].length > MAX_ALIGNMENT_COLUMNS) {
-    throw new Error('Logo alignments are limited to 1,000 sequences and 1,000 columns. Select a smaller aligned region.');
-  }
-  return { alignment, format };
+  const parsed = parseSequenceLogoAlignment(rawText);
+  return { alignment: parsed.rows.map(row => row.sequence), format: parsed.format };
 }
 
 function isProbablyDna(alignment: string[]): boolean {
@@ -181,14 +74,6 @@ function isAlphabetAmbiguous(alignment: string[]): boolean {
     }
   }
   return true;
-}
-
-function normalizeAlignmentForAlphabet(alignment: string[], alphabet: AlphabetType): string[] {
-  if (alignment.length === 0) return alignment;
-  if (alphabet === 'dna') {
-    return alignment.map((seq) => seq.toUpperCase().replace(/\./g, '-').replace(/U/g, 'T'));
-  }
-  return alignment.map((seq) => seq.toUpperCase().replace(/\./g, '-'));
 }
 
 export function GeneStartLogoCoverage({ result }: { result: GeneStartLogoAlignment }): React.ReactElement {
@@ -217,6 +102,26 @@ export function GeneStartLogoCoverage({ result }: { result: GeneStartLogoAlignme
   </section>;
 }
 
+export function SequenceLogoCoverage({ columns, sequenceCount }: { columns: LogoColumn[]; sequenceCount: number }): React.ReactElement {
+  const absent = columns.filter(column => column.resolved === 0).length;
+  return <section aria-label="Sequence-logo observation coverage">
+    <p>{columns.length} alignment columns; {sequenceCount} equally weighted sequences; {absent} columns without resolved observations.
+      Missing information is shown as unavailable. An observed zero can result from the small-sample correction.</p>
+    <details>
+      <summary>Inspect every column's counts and information</summary>
+      <div style={{ overflowX: 'auto', maxHeight: 320 }}><table>
+        <thead><tr><th>Column</th><th>Resolved</th><th>Ambiguous</th><th>Gaps</th><th>Counts</th><th>Entropy (bits)</th><th>Correction (bits)</th><th>Information (bits)</th></tr></thead>
+        <tbody>{columns.map(column => <tr key={column.position}>
+          <td>{column.position}</td><td>{column.resolved}/{sequenceCount}</td><td>{column.ambiguous}</td><td>{column.gaps}</td>
+          <td>{Object.entries(column.counts).map(([base, count]) => `${base}:${count}`).join(' ')}</td>
+          <td>{column.entropy?.toFixed(6) ?? 'Unavailable'}</td><td>{column.errorCorrection?.toFixed(6) ?? 'Unavailable'}</td>
+          <td>{column.totalBits?.toFixed(6) ?? 'Unavailable'}</td>
+        </tr>)}</tbody>
+      </table></div>
+    </details>
+  </section>;
+}
+
 export function LogoOverlay({ repository, currentPhage }: LogoOverlayProps): React.ReactElement | null {
   const { theme } = useTheme();
   const colors = theme.colors;
@@ -240,12 +145,23 @@ export function LogoOverlay({ repository, currentPhage }: LogoOverlayProps): Rea
   const [customError, setCustomError] = useState<string | null>(null);
   const [customAlignment, setCustomAlignment] = useState<string[]>([]);
   const [customFormat, setCustomFormat] = useState<AlignmentFormat | null>(null);
+  const [customInput, setCustomInput] = useState<Omit<SequenceLogoRequest, 'alphabet'> | null>(null);
   const [alphabetMode, setAlphabetMode] = useState<AlphabetMode>('auto');
+  const [exportNotice, setExportNotice] = useState<string | null>(null);
+  const [exporting, setExporting] = useState(false);
   const customReader = useRef<FileReader | null>(null);
   const customGeneration = useRef(0);
   useEffect(() => () => { customGeneration.current++; customReader.current?.abort(); }, []);
+  const retireCustomWork = useCallback(() => {
+    customGeneration.current++;
+    customReader.current?.abort(); customReader.current = null;
+    setCustomStatus('idle'); setExporting(false); setExportNotice(null);
+  }, []);
 
   const overlayOpen = isOpen('logo');
+  const overlayActive = useRef(overlayOpen);
+  overlayActive.current = overlayOpen;
+  useEffect(() => { if (!overlayOpen) retireCustomWork(); }, [overlayOpen, retireCustomWork]);
 
   useEffect(() => {
     if (!overlayOpen || mode !== 'gene-start') return;
@@ -276,14 +192,33 @@ export function LogoOverlay({ repository, currentPhage }: LogoOverlayProps): Rea
   }, [currentPhage, mode, overlayOpen, repository]);
 
   const applyCustom = useCallback((nextText: string, sourceLabel: string | null): void => {
+    const generation = ++customGeneration.current;
     setCustomStatus('parsing');
+    setExporting(false);
     setCustomError(null);
+    setCustomInput(null); setExportNotice(null); setCustomAlignment([]); setCustomFormat(null);
+
+    if (normalizeAlignmentText(nextText).trimStart().startsWith('{')) {
+      void replaySequenceLogoRecord(nextText).then(result => {
+        if (generation !== customGeneration.current || !overlayActive.current) return;
+        const { alphabet, ...input } = result.request;
+        setCustomInput(input); setCustomDraft(input.content); setCustomSourceLabel(input.name);
+        setAlphabetMode(alphabet); setCustomAlignment(result.alignment.rows.map(row => row.sequence));
+        setCustomFormat(result.alignment.format); setCustomStatus('idle'); setExportNotice('Saved alignment recomputed and verified.');
+      }).catch(cause => {
+        if (generation !== customGeneration.current || !overlayActive.current) return;
+        setCustomError(cause instanceof Error ? cause.message : String(cause)); setCustomStatus('idle');
+      });
+      return;
+    }
 
     try {
       const { alignment: parsed, format } = parseAlignment(nextText);
       setCustomAlignment(parsed);
       setCustomFormat(format);
       setCustomSourceLabel(sourceLabel);
+      setCustomInput({ name: sourceLabel ?? 'Pasted alignment', content: nextText,
+        source: { kind: 'local', description: sourceLabel ?? 'Pasted alignment', reference: null } });
     } catch (e) {
       const msg = e instanceof Error ? e.message : 'Failed to parse alignment';
       setCustomError(msg);
@@ -299,10 +234,12 @@ export function LogoOverlay({ repository, currentPhage }: LogoOverlayProps): Rea
       if (!file) return;
       const generation = ++customGeneration.current;
       customReader.current?.abort();
-      setCustomAlignment([]); setCustomFormat(null); setCustomError(null); setCustomSourceLabel(null); setCustomDraft('');
-      if (file.size > MAX_ALIGNMENT_BYTES) {
+      setExporting(false);
+      setCustomAlignment([]); setCustomFormat(null); setCustomInput(null); setCustomError(null); setCustomSourceLabel(null); setCustomDraft(''); setExportNotice(null);
+      const maximum = file.name.toLowerCase().endsWith('.json') ? 10 * 1024 * 1024 : MAX_ALIGNMENT_BYTES;
+      if (file.size > maximum) {
         setCustomStatus('idle');
-        setCustomError('Logo alignments are limited to 2 MiB. Select a smaller aligned region.');
+        setCustomError('Logo alignments are limited to 2 MiB; saved analysis JSON is limited to 10 MiB.');
         return;
       }
       const reader = new FileReader();
@@ -336,14 +273,37 @@ export function LogoOverlay({ repository, currentPhage }: LogoOverlayProps): Rea
   }, [alphabetMode, customAlignment, mode]);
 
   const activeAlignment = useMemo(() => {
-    if (mode === 'custom') return normalizeAlignmentForAlphabet(customAlignment, logoAlphabet);
+    if (mode === 'custom') return customAlignment;
     return alignment;
-  }, [alignment, customAlignment, logoAlphabet, mode]);
+  }, [alignment, customAlignment, mode]);
 
-  const logoData = useMemo<LogoColumn[]>(() => {
-    if (activeAlignment.length === 0) return [];
-    return computeSequenceLogo(activeAlignment, logoAlphabet);
+  const computedLogo = useMemo((): { data: LogoColumn[]; error: string | null } => {
+    try { return { data: computeSequenceLogo(activeAlignment, logoAlphabet), error: null }; }
+    catch (cause) { return { data: [], error: cause instanceof Error ? cause.message : String(cause) }; }
   }, [activeAlignment, logoAlphabet]);
+  const logoData = computedLogo.data;
+  const customRequest = useMemo<SequenceLogoRequest | null>(() => customInput && !computedLogo.error
+    ? { ...customInput, alphabet: logoAlphabet } : null, [customInput, logoAlphabet, computedLogo.error]);
+  const liveInput = useRef({ request: customRequest, mode, open: overlayOpen });
+  liveInput.current = { request: customRequest, mode, open: overlayOpen };
+  const exportCustom = async (format: 'json' | 'tsv'): Promise<void> => {
+    if (!customRequest || exporting) return;
+    const accepted = customRequest, generation = customGeneration.current;
+    const stillCurrent = (): boolean => generation === customGeneration.current &&
+      liveInput.current.request === accepted && liveInput.current.mode === 'custom' && liveInput.current.open;
+    setExporting(true); setExportNotice(null);
+    try {
+      const result = await executeSequenceLogoRequest(accepted);
+      if (!stillCurrent()) return;
+      const content = format === 'json' ? serializeAnalysisRecord(result.record) : exportSequenceLogoTsv(result.record);
+      const url = URL.createObjectURL(new Blob([content], { type: format === 'json' ? 'application/json' : 'text/tab-separated-values' }));
+      const link = document.createElement('a'); link.href = url; link.download = `sequence-logo.${format}`; link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 0);
+      setExportNotice('Exported complete alignment identities, column observations and method context.');
+    } catch (cause) {
+      if (stillCurrent()) setExportNotice(cause instanceof Error ? cause.message : String(cause));
+    } finally { if (stillCurrent()) setExporting(false); }
+  };
 
   if (!overlayOpen) {
     return null;
@@ -369,7 +329,7 @@ export function LogoOverlay({ repository, currentPhage }: LogoOverlayProps): Rea
           >
             <button
               type="button"
-              onClick={() => setMode('gene-start')}
+              onClick={() => { retireCustomWork(); setMode('gene-start'); }}
               style={{
                 padding: '0.25rem 0.65rem',
                 border: 'none',
@@ -384,7 +344,7 @@ export function LogoOverlay({ repository, currentPhage }: LogoOverlayProps): Rea
             </button>
             <button
               type="button"
-              onClick={() => setMode('custom')}
+              onClick={() => { retireCustomWork(); setMode('custom'); }}
               style={{
                 padding: '0.25rem 0.65rem',
                 border: 'none',
@@ -404,7 +364,7 @@ export function LogoOverlay({ repository, currentPhage }: LogoOverlayProps): Rea
               Alphabet
               <select
                 value={alphabetMode}
-                onChange={(e) => setAlphabetMode(e.target.value as AlphabetMode)}
+                onChange={(e) => { retireCustomWork(); setAlphabetMode(e.target.value as AlphabetMode); }}
                 style={{
                   background: colors.backgroundAlt,
                   color: colors.text,
@@ -426,7 +386,7 @@ export function LogoOverlay({ repository, currentPhage }: LogoOverlayProps): Rea
             </span>
           ) : (
             <span style={{ color: colors.textMuted, fontSize: '0.95rem' }}>
-              Paste or upload an aligned FASTA (or CLUSTAL) to inspect symbol frequencies and information content.
+                Import aligned FASTA/CLUSTAL or a saved logo JSON to inspect and reproduce symbol frequencies and information content.
             </span>
           )}
         </div>
@@ -458,9 +418,9 @@ export function LogoOverlay({ repository, currentPhage }: LogoOverlayProps): Rea
           )}
         </div>
 
-        {mode === 'gene-start' && error && (
-          <div style={{ color: colors.error, fontSize: '0.95rem' }}>
-            {error}
+        {mode === 'gene-start' && (error || computedLogo.error) && (
+          <div role="alert" style={{ color: colors.error, fontSize: '0.95rem' }}>
+            {error || computedLogo.error}
           </div>
         )}
 
@@ -493,7 +453,8 @@ export function LogoOverlay({ repository, currentPhage }: LogoOverlayProps): Rea
                 Upload
                 <input
                   type="file"
-                  accept=".fa,.fasta,.faa,.aln,.clustal,.txt"
+                  accept=".fa,.fasta,.faa,.aln,.clustal,.txt,.json"
+                  aria-label="Upload alignment or saved logo JSON"
                   onChange={(e) => onUploadFile(e.target.files?.[0] ?? null)}
                 />
               </label>
@@ -516,12 +477,13 @@ export function LogoOverlay({ repository, currentPhage }: LogoOverlayProps): Rea
               <button
                 type="button"
                 onClick={() => {
-                  customGeneration.current++; customReader.current?.abort(); setCustomStatus('idle');
+                  retireCustomWork();
                   setCustomDraft('');
                   setCustomSourceLabel(null);
                   setCustomError(null);
                   setCustomAlignment([]);
                   setCustomFormat(null);
+                  setCustomInput(null); setExportNotice(null);
                 }}
                 style={{
                   padding: '0.35rem 0.75rem',
@@ -548,8 +510,9 @@ export function LogoOverlay({ repository, currentPhage }: LogoOverlayProps): Rea
               value={customDraft}
               maxLength={MAX_ALIGNMENT_BYTES}
               onChange={(e) => {
-                customGeneration.current++; customReader.current?.abort(); setCustomStatus('idle');
+                retireCustomWork();
                 setCustomDraft(e.target.value); setCustomSourceLabel(null); setCustomAlignment([]); setCustomFormat(null); setCustomError(null);
+                setCustomInput(null); setExportNotice(null);
               }}
               placeholder={'>seq1\nACGT...\n>seq2\nACGT...\n\n(or CLUSTAL format)'}
               aria-describedby={!customError && customAlignment.length === 0 ? 'logo-custom-alignment-hint' : undefined}
@@ -574,19 +537,27 @@ export function LogoOverlay({ repository, currentPhage }: LogoOverlayProps): Rea
             )}
 
             {customError && (
-              <div style={{ color: colors.error, fontSize: '0.9rem' }}>
+              <div role="alert" style={{ color: colors.error, fontSize: '0.9rem' }}>
                 {customError}
               </div>
             )}
+            {computedLogo.error && <p role="alert" style={{ color: colors.error }}>{computedLogo.error}</p>}
 
             {!customError && customAlignment.length === 0 && (
               <div id="logo-custom-alignment-hint" style={{ color: colors.textMuted, fontSize: '0.9rem' }}>
-                Paste/upload an aligned FASTA (or CLUSTAL). All sequences must be the same length; gaps (e.g. '-' or '.') are OK.
+                Supply equally sized aligned rows with distinct record IDs. Gaps ('-' or '.') are retained; empty records, malformed blocks and sequence digits are rejected.
                 {' '}Limits: 2 MiB, 1,000 sequences and 1,000 columns.
               </div>
             )}
           </div>
         )}
+
+        {mode === 'custom' && customRequest && logoData.length > 0 && <section aria-label="Reproducible logo export">
+          <button type="button" disabled={exporting} onClick={() => { void exportCustom('json'); }}>Export replayable logo JSON</button>{' '}
+          <button type="button" disabled={exporting} onClick={() => { void exportCustom('tsv'); }}>Export complete logo TSV</button>
+          <p>JSON embeds the original file, record identities, explicit alphabet and method. Loading it recomputes every column before accepting saved results.</p>
+        </section>}
+        {mode === 'custom' && exportNotice && <p role="status">{exportNotice}</p>}
 
         {mode === 'custom' && !customError && customAlignment.length === 0 && (
           <div style={{ color: colors.textMuted, fontSize: '0.95rem' }}>
@@ -601,8 +572,9 @@ export function LogoOverlay({ repository, currentPhage }: LogoOverlayProps): Rea
         )}
 
         {mode === 'gene-start' && geneStarts && <GeneStartLogoCoverage result={geneStarts} />}
+        {logoData.length > 0 && <SequenceLogoCoverage columns={logoData} sequenceCount={activeAlignment.length} />}
 
-        {(mode === 'gene-start' ? !error : !customError) && activeAlignment.length > 0 && (
+        {(mode === 'gene-start' ? !error : !customError) && !computedLogo.error && activeAlignment.length > 0 && (
           <div
             style={{
               border: `1px solid ${colors.borderLight}`,
@@ -639,7 +611,7 @@ export function LogoOverlay({ repository, currentPhage }: LogoOverlayProps): Rea
                     }}
                   >
                     <div style={{ fontSize: '0.75rem', color: colors.textMuted }}>
-                      {col.totalBits.toFixed(1)}
+                      {col.totalBits?.toFixed(1) ?? 'N/A'}
                     </div>
                     <div
                       style={{
@@ -652,7 +624,7 @@ export function LogoOverlay({ repository, currentPhage }: LogoOverlayProps): Rea
                         outline: isStartCodon ? `2px solid ${colors.info}` : undefined,
                         outlineOffset: -2,
                       }}
-                      aria-label={`Position ${label}`}
+                      aria-label={`Position ${label}: ${col.resolved} resolved, ${col.ambiguous} ambiguous, ${col.gaps} gaps; ${col.totalBits === null ? 'information unavailable' : col.totalBits + ' bits'}`}
                     >
                       {letters.map((l) => {
                         const h = (l.height / maxBits) * STACK_HEIGHT_PX;
@@ -663,7 +635,9 @@ export function LogoOverlay({ repository, currentPhage }: LogoOverlayProps): Rea
                           <div
                             key={l.char}
                             style={{
-                              height: Math.max(2, h),
+                              height: h,
+                              flexShrink: 0,
+                              overflow: 'hidden',
                               display: 'flex',
                               alignItems: 'center',
                               justifyContent: 'center',
@@ -692,7 +666,8 @@ export function LogoOverlay({ repository, currentPhage }: LogoOverlayProps): Rea
 
         <div style={{ color: colors.textMuted, fontSize: '0.9rem' }}>
           Tip: Sequence logos visualize information content (bits) per position across aligned sequences.
-          {' '}Unresolved symbols and gaps are excluded per column; the small-sample correction can give zero-height stacks when observations are few.
+          {' '}Unresolved symbols and gaps are counted but excluded from each column's frequencies. Empty columns have unavailable information; the small-sample correction can give observed zero-height stacks.
+          {' '}Dots are gaps and DNA U is counted as T; protein X/B/Z/J/U/O and stops are unresolved under the twenty-letter model. Related sequences have equal weight, so the logo does not establish independent sampling or functional conservation.
         </div>
       </div>
     </Overlay>
