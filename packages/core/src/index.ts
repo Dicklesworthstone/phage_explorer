@@ -101,6 +101,7 @@ export * from './analysis/abundance-comparison';
 // Phylodynamic Trajectory analysis
 export * from './analysis/phylodynamics';
 export * from './analysis/alignment-diversity';
+export * from './analysis/population-differentiation';
 
 // Environmental & Geospatial Provenance
 export * from './analysis/environmental-provenance';
@@ -114,6 +115,7 @@ export * from './analysis/lysogeny-circuit';
 
 // Auxiliary Metabolic Gene (AMG) Flux Potential Analyzer
 export * from './analysis/amg-flux';
+export * from './analysis/host-gene-knockout';
 
 // Phage-Host Codon/Codon-Pair Adaptation Lens
 export * from './analysis/codon-pair-adaptation';
@@ -141,6 +143,7 @@ export * from './analysis/growth-profile';
 // Host-Phage Protein Interaction & Effector Docking Map
 export * from './analysis/host-interactions';
 export * from './analysis/host-interaction-evidence';
+export * from './analysis/equilibrium-binding';
 
 // Reproducible illustrative resistance-evolution experiments
 export * from './analysis/resistance-evolution';

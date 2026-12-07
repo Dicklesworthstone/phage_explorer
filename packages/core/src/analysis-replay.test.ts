@@ -13,6 +13,7 @@ import { createRegionComparisonExperiment, type RegionComparisonResult } from '.
 import { createSkylineExperiment, type SkylineResult } from './analysis/coalescent-skyline';
 import { DEFAULT_GROWTH_CONDITIONS, resolveGrowthOptions, type GrowthDataset, type GrowthFitResult } from './analysis/growth-inference';
 import { profileGrowthDataset, type GrowthProfileResult } from './analysis/growth-profile';
+import type { BindingFit } from './analysis/equilibrium-binding';
 
 // These imports stay relative to production modules. No comparison barrel,
 // external package or existing test file is needed to exercise this boundary.
@@ -521,7 +522,8 @@ describe('standalone annotated-genome, host and environmental replay', () => {
         }, alter: record => { (record.fields.baseline.value as unknown as typeof result.baseline).objective = 3; } };
     }
 
-    const { analyzeHostGeneKnockouts, createHostGeneRecord } = await import('./analysis/host-gene-knockout');
+    const { analyzeHostGeneKnockouts, createHostGeneRecord, analyzeHostGeneInteractions,
+      createHostGeneInteractionRecord, exportHostGeneInteractionsTsv } = await import('./analysis/host-gene-knockout');
     const knockout = analyzeHostGeneKnockouts(model, { genes: ['a'], reference: 'Synthetic deletion of one required subunit' });
     fixtures['host gene knockout'] = { record: await createHostGeneRecord(model, knockout),
       check: record => {
@@ -530,6 +532,43 @@ describe('standalone annotated-genome, host and environmental replay', () => {
         assert.deepEqual(value.runs[0].disabled.map(row => row.reactionId), ['R']);
         close(value.runs[0].objectiveDelta!, -2);
       }, alter: record => { (record.fields.experiment.value as unknown as typeof knockout).runs[0].scenario.objective = 1; } };
+
+    const interactions = analyzeHostGeneInteractions(model, { genes: ['a', 'b'], reference: 'Both required subunits of the explicit synthetic route', lossThreshold: .01 });
+    const interactionRecord = await createHostGeneInteractionRecord(model, interactions);
+    fixtures['host gene interactions'] = { record: interactionRecord, table: exportHostGeneInteractionsTsv(interactionRecord),
+      check: record => {
+        const value = record.fields.experiment.value as unknown as typeof interactions;
+        close(value.scenarios[0].scenario.objective!, 2); close(value.pairs[0].relativeObjective!, 0);
+        close(value.pairs[0].interaction!, 0); assert.equal(value.pairs[0].syntheticLoss, false);
+        assert.equal(value.work.uniqueScenarios, 2);
+      }, alter: record => { (record.fields.experiment.value as unknown as typeof interactions).pairs[0].interaction = -1; } };
+
+    const { createPopulationDifferentiationExperiment, exportPopulationDifferentiationTsv } = await import('./analysis/population-differentiation');
+    const population = await createPopulationDifferentiationExperiment({
+      format: 'phage-explorer-population-differentiation', version: 1, name: 'Two explicit synthetic populations',
+      source: { kind: 'demo', reference: 'Direct allele-pair counts', version: '1', license: 'CC0' },
+      alignment: { fasta: '>a1\nAAA\n>a2\nCAA\n>b1\nACA\n>b2\nCCA\n', homologous: true,
+        method: 'Literal shared synthetic columns', reference: 'Direct arithmetic' },
+      sampling: { unit: 'haploid-genomes', description: 'Two separately named observations per population' },
+      populations: [{ id: 'a', description: 'Synthetic group A', samples: ['a1', 'a2'] },
+        { id: 'b', description: 'Synthetic group B', samples: ['b1', 'b2'] }],
+    }, { windowColumns: 1 });
+    fixtures['population differentiation'] = { record: population.record, table: exportPopulationDifferentiationTsv(population),
+      check: record => {
+        const value = record.fields.differentiation.value as unknown as typeof population.result;
+        close(value.overall.fst.value!, 1 / 3); close(value.overall.dxy!, .5);
+        assert.deepEqual(value.windows.map(window => window.fst.value), [-1, 1, null]);
+      }, alter: record => { (record.fields.differentiation.value as unknown as typeof population.result).overall.fst.value = .99; } };
+
+    const { createBindingRecord, createBindingTemplate, exportBindingTsv } = await import('./analysis/equilibrium-binding');
+    const binding = await createBindingRecord(JSON.stringify(createBindingTemplate()));
+    fixtures['measured equilibrium binding'] = { record: binding, table: exportBindingTsv(binding),
+      check: record => {
+        const value = record.fields.fit.value as unknown as BindingFit;
+        assert.equal(value.status, 'estimated'); close(value.kdNm!, 5, 1e-7);
+        close(value.bestWithinBounds.background, 3, 1e-8); close(value.bestWithinBounds.amplitude, 7, 1e-8);
+        assert.equal(value.support.intervals[0].lowerStatus, 'crossed'); assert.equal(value.support.intervals[0].upperStatus, 'crossed');
+      }, alter: record => { (record.fields.fit.value as unknown as BindingFit).kdNm = 50; } };
 
     const { validateHostAnnotationInput, mapHostAnnotations, analyzeHostAnnotationScenario,
       createHostAnnotationRecord } = await import('./analysis/host-annotation-mapping');
@@ -596,7 +635,8 @@ describe('standalone annotated-genome, host and environmental replay', () => {
   let prepared: Promise<Record<string, Fixture>> | undefined;
   const fixtures = () => prepared ??= makeFixtures();
   for (const name of ['annotated CDS exports', 'coding consequences v1', 'coding consequences v2', 'host flux v1', 'host flux v2',
-    'host gene knockout', 'annotation-linked host flux', 'environmental observations', 'deposited protein interaction', 'seeded resistance simulation']) {
+    'host gene knockout', 'host gene interactions', 'population differentiation', 'measured equilibrium binding',
+    'annotation-linked host flux', 'environmental observations', 'deposited protein interaction', 'seeded resistance simulation']) {
     it('recomputes ' + name + ' and exports only its supported complete projections', async () => {
       const fixture = (await fixtures())[name], canonical = serializeAnalysisRecord(fixture.record);
       const submitted = '\uFEFF \r\n' + canonical + '\r\n ';
@@ -618,7 +658,7 @@ describe('standalone annotated-genome, host and environmental replay', () => {
       await assert.rejects(replayAnalysisRecord(forged));
       changed.method.version = 'unsupported-version';
       await assert.rejects(replayAnalysisRecord(serializeAnalysisRecord(await rehash(changed))));
-      await assert.rejects(replayAnalysisRecord(JSON.stringify({ ...fixture.record, unverifiedClaim: 'Extra uncomputed result' })), /complete record|differs/);
+      await assert.rejects(replayAnalysisRecord(JSON.stringify({ ...fixture.record, unverifiedClaim: 'Extra uncomputed result' })), /complete record|differ/);
     }, 30000);
   }
 });

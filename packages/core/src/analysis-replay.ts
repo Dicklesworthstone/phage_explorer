@@ -70,6 +70,10 @@ export async function replayAnalysisRecord(
   } else if (saved.method.id === 'host-gene-knockout') {
     const { replayHostGeneRecord } = await import('./analysis/host-gene-knockout');
     fresh = (await replayHostGeneRecord(content)).record;
+  } else if (saved.method.id === 'host-gene-interactions') {
+    const { replayHostGeneInteractionRecord, exportHostGeneInteractionsTsv } = await import('./analysis/host-gene-knockout');
+    fresh = (await replayHostGeneInteractionRecord(content)).record;
+    table = exportHostGeneInteractionsTsv;
   } else if (saved.method.id === 'host-annotation-flux') {
     const { replayHostAnnotationRecord } = await import('./analysis/host-annotation-mapping');
     fresh = (await replayHostAnnotationRecord(content)).record;
@@ -82,6 +86,10 @@ export async function replayAnalysisRecord(
     const { replayDepositedHostInteractionRecord, exportDepositedHostInteractionTsv } = await import('./analysis/host-interaction-evidence');
     fresh = (await replayDepositedHostInteractionRecord(content)).record;
     table = exportDepositedHostInteractionTsv;
+  } else if (saved.method.id === 'equilibrium-binding') {
+    const { replayBindingRecord, exportBindingTsv } = await import('./analysis/equilibrium-binding');
+    fresh = await replayBindingRecord(content);
+    table = exportBindingTsv;
   } else if (saved.method.id === 'resistance-cocktail-simulation') {
     const { replayResistanceExperimentRecord, exportResistanceExperimentTsv } = await import('./analysis/resistance-evolution');
     fresh = (await replayResistanceExperimentRecord(content)).record;
@@ -182,6 +190,11 @@ export async function replayAnalysisRecord(
     const experiment = await replayAlignmentDiversityExperiment(content);
     fresh = experiment.record;
     table = () => exportAlignmentDiversityTsv(experiment);
+  } else if (saved.method.id === 'aligned-dna-population-differentiation') {
+    const { replayPopulationDifferentiationExperiment, exportPopulationDifferentiationTsv } = await import('./analysis/population-differentiation');
+    const experiment = await replayPopulationDifferentiationExperiment(content);
+    fresh = experiment.record;
+    table = () => exportPopulationDifferentiationTsv(experiment);
   } else if (saved.method.id === 'aligned-codon-dnds') {
     const { replayCodonSelectionRecord } = await import('./analysis/codon-selection');
     fresh = (await replayCodonSelectionRecord(content)).record;
