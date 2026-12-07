@@ -2041,10 +2041,10 @@ therefore be replaced by a documented constrained estimate before an explicit
 rooting decision and downstream ancestral or dated-tree analysis.
 
 ```bash
-phage-explorer phylogeny infer --input aligned.fa --alignment provided \
-  --name "Research cohort" --reference "Alignment source and homology evidence" \
+phage-explorer phylogeny infer --alignment aligned.fa \
+  --name "Research cohort" --source "Alignment source and homology evidence" \
   --distance jc69 --branch-lengths nonnegative-least-squares --output fitted.json
-phage-explorer phylogeny verify --experiment fitted.json
+phage-explorer phylogeny replay --experiment fitted.json
 phage-explorer phylogeny export --experiment fitted.json \
   --format branches-tsv --output original-and-fitted-branches.tsv
 ```

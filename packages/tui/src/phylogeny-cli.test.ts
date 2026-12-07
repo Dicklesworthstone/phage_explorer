@@ -86,6 +86,24 @@ test('strict parser requires explicit input/source/output and forbids replay ove
     ['infer', '--seed', '-1'], ['infer', '--seed', '0x10'], ['inspect', '--alignment', 'a', '--alignment', 'b'],
     ['export', '--experiment', 'x', '--format', 'xml', '--output', 'y']]) assert.throws(() => parsePhylogenyCommand(args));
 });
+test('public inference grammar accepts explicit branch fitting without changing signed NJ defaults', () => {
+  const direct = ['infer', '--alignment', 'aligned.fa', '--source', 'Submitted homology', '--output', 'tree.json'];
+  const pangenome = ['infer-pangenome', '--experiment', 'parent.json', '--column-policy', 'reference-backbone-complete',
+    '--source', 'Submitted backbone homology', '--output', 'tree.json'];
+  for (const args of [direct, pangenome]) {
+    const original = parsePhylogenyCommand(args), fitted = parsePhylogenyCommand([...args, '--branch-lengths', 'nonnegative-least-squares']);
+    assert.ok((original.type === 'infer' || original.type === 'infer-pangenome')
+      && (fitted.type === 'infer' || fitted.type === 'infer-pangenome'));
+    assert.equal(original.options.branchLengths, undefined);
+    assert.equal(fitted.options.branchLengths, 'nonnegative-least-squares');
+    assert.deepEqual(parsePhylogenyCommand([...args, '--branch-lengths', 'nj']), original);
+    assert.throws(() => parsePhylogenyCommand([...args, '--branch-lengths', 'clip']), /branch-lengths/);
+    assert.throws(() => parsePhylogenyCommand([...args, '--branch-lengths', 'nj', '--branch-lengths', 'nj']), /repeated/);
+  }
+  assert.throws(() => parsePhylogenyCommand(['replay', '--experiment', 'saved.json', '--branch-lengths', 'nonnegative-least-squares']), /Unsupported/);
+  assert.deepEqual(parsePhylogenyCommand(['export', '--experiment', 'saved.json', '--format', 'branches-tsv', '--output', 'branches.tsv']),
+    { type: 'export', experiment: 'saved.json', format: 'branches-tsv', output: 'branches.tsv' });
+});
 test('inspect needs no catalog and never prints private alignment bases', async () => {
   const f = await fixture(), result = await run(['inspect', '--alignment', f.input]);
   assert.equal(result.code, 0); assert.equal(result.stderr, '');
@@ -284,6 +302,95 @@ test('negative NJ branches cannot be laundered into a rooted downstream tree', a
   const rejected = await run(args); assert.equal(rejected.code, 1); assert.match(rejected.stderr, /nonnegative original/);
   await assert.rejects(stat(output), { code: 'ENOENT' });
 });
+test('actual launcher carries explicit branch fitting through rooting, ancestry, dating and evidence exports', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'phage-public-fit-'));
+  const original = '>A original description\r\nAAAAAAAA\r\n>B\r\nAAAAAAAC\r\n>C\r\nAAAAAACC\r\n';
+  await writeFile(join(dir, 'aligned.fa'), original, { flag: 'wx' });
+  const command = (...args: string[]) => {
+    const result = launch(['phylogeny', ...args], dir);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stderr, '');
+    return JSON.parse(result.stdout);
+  };
+  const infer = ['infer', '--alignment', 'aligned.fa', '--source', 'Synthetic nested substitutions; supplied alignment',
+    '--name', 'Branch fitting regression fixture', '--demo', '--distance', 'jc69'];
+  const signed = command(...infer, '--output', 'signed.json');
+  command(...infer, '--branch-lengths', 'nj', '--output', 'explicit-nj.json');
+  assert.equal(signed.negativeEdges, 1);
+  assert.equal(await readFile(join(dir, 'explicit-nj.json'), 'utf8'), await readFile(join(dir, 'signed.json'), 'utf8'));
+  const fitted = command(...infer, '--branch-lengths', 'nonnegative-least-squares', '--output', 'fitted.json');
+  assert.equal(fitted.method.version, '7.0.0'); assert.equal(fitted.negativeEdges, 0);
+  assert.equal(fitted.branchFit.originalNegativeEdges, 1); assert.ok(fitted.branchFit.residualRMSE > 0);
+  assert.ok(fitted.branchFit.certificate.normalizedDualViolation <= fitted.branchFit.certificate.tolerance);
+  const saved = await readFile(join(dir, 'fitted.json'), 'utf8');
+  const browser = await executeAlignedPhylogenyRequest({ kind: 'replay', content: saved });
+  assert.equal(browser.record.resultId, fitted.resultId); assert.equal(browser.source.fasta, original);
+  assert.equal(browser.options.branchLengths, 'nonnegative-least-squares');
+  command('replay', '--experiment', 'fitted.json', '--output', 'verified.json');
+  assert.equal(await readFile(join(dir, 'verified.json'), 'utf8'), saved);
+  command('export', '--experiment', 'fitted.json', '--format', 'newick', '--output', 'fitted.nwk');
+  assert.equal(await readFile(join(dir, 'fitted.nwk'), 'utf8'), '[&U]' + browser.result.newick + '\n');
+  const rooted = command('root', '--experiment', 'fitted.json', '--outgroup', 'A', '--fraction', '0.5',
+    '--rooting-evidence', 'Synthetic date-independent half-edge root', '--date-independent', '--output', 'rooted.json');
+  assert.equal(rooted.method.version, '7.0.0'); assert.equal(rooted.branchFit.originalNegativeEdges, 1);
+  assert.equal(command('replay', '--experiment', 'rooted.json').resultId, rooted.resultId);
+  const ancestors = command('ancestral', '--experiment', 'rooted.json', '--license', 'CC0 synthetic fixture', '--output', 'ancestors.json');
+  const restoredAncestors = await replayRootedAncestralExperiment(await readFile(join(dir, 'ancestors.json'), 'utf8'));
+  assert.equal(restoredAncestors.record.resultId, ancestors.resultId);
+  assert.match(restoredAncestors.input.tree.method, /nonnegative least-squares/);
+  await writeFile(join(dir, 'dates.tsv'), 'sampleId\tcollectionDate\tdateSource\nA\t2020.0\tSynthetic notebook\nB\t2021.0\tSynthetic notebook\nC\t2022.0\tSynthetic notebook\n', { flag: 'wx' });
+  const temporal = command('temporal', '--experiment', 'rooted.json', '--dates', 'dates.tsv', '--name', 'Synthetic dated cohort',
+    '--source', 'Analytic dates independent of alignment and root choices', '--license', 'CC0 synthetic fixture',
+    '--date-independent', '--demo-dates', '--permutations', '19', '--seed', '0', '--output', 'temporal.json');
+  const dated = command('date', '--experiment', 'temporal.json', '--output', 'dated.json');
+  // Independent three-tip normal equations: pendant t=(dAB+dAC)/3,
+  // constrained clock rate 4t/7, and root date 2019.375 at this explicit root.
+  const t = (-.75 * Math.log(5 / 6) - .75 * Math.log(2 / 3)) / 3;
+  assert.equal(dated.status, 'fitted'); assert.ok(Math.abs(dated.rate - 4 * t / 7) < 1e-8);
+  assert.ok(Math.abs(dated.rootDate - 2019.375) < 1e-7);
+  command('replay', '--experiment', 'dated.json', '--output', 'dated-copy.json');
+  assert.equal(await readFile(join(dir, 'dated-copy.json'), 'utf8'), await readFile(join(dir, 'dated.json'), 'utf8'));
+  for (const [name, summary] of [['fitted', fitted], ['rooted', rooted], ['ancestors', ancestors], ['temporal', temporal], ['dated', dated]] as const) {
+    command('export', '--experiment', `${name}.json`, '--format', 'branches-tsv', '--output', `${name}.tsv`);
+    const branches = await readFile(join(dir, `${name}.tsv`), 'utf8');
+    assert.ok(branches.includes(`# result_id\t${fitted.resultId}\n`));
+    assert.ok(branches.includes('# branch_lengths\tnonnegative-least-squares\n'));
+    if (name === 'rooted') assert.ok(branches.includes(`# rooted_result_id\t${rooted.resultId}\n`));
+    if (name === 'ancestors' || name === 'temporal' || name === 'dated') assert.ok(branches.includes(`# selected_result_id\t${summary.resultId}\n`));
+    const b = branches.split('\n').filter(line => !line.startsWith('#')).map(line => line.split('\t'))
+      .find(row => row[2] === '"B"' || row[3] === '"B"')!;
+    assert.ok(Number(b[4]) < 0); assert.equal(Number(b[5]), 0);
+  }
+  command('export', '--experiment', 'dated.json', '--format', 'alignment-fasta', '--output', 'restored.fa');
+  assert.equal(await readFile(join(dir, 'restored.fa'), 'utf8'), original);
+  if (process.platform !== 'win32') assert.equal((await stat(join(dir, 'fitted.json'))).mode & 0o777, 0o600);
+}, 30000);
+
+test('actual launcher forwards pangenome branch fitting and replays its original parent and accepted branches', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'phage-public-pangenome-fit-'));
+  const input: PangenomeInput = { format: 'phage-explorer-pangenome', version: 1, source: 'demo', name: 'Synthetic backbone fixture',
+    sequences: ['AAAAAAAA', 'AAAAAAAC', 'AAAAAACC'].map((sequence, i) => ({ id: ['A', 'B', 'C'][i], description: '', sequence })) };
+  const graph = buildAlignmentPangenome(input, { alignment: 'provided', referenceId: 'A', terminalGaps: 'missing' });
+  const original = '\ufeff' + serializeAnalysisRecord(await createAlignmentPangenomeRecord(input, graph)).replace(/\n/g, '\r\n');
+  await writeFile(join(dir, 'parent.json'), original, { flag: 'wx' });
+  const created = launch(['phylogeny', 'infer-pangenome', '--experiment', 'parent.json', '--column-policy', 'reference-backbone-complete',
+    '--source', 'Synthetic reference backbone homology', '--distance', 'jc69', '--branch-lengths', 'nonnegative-least-squares',
+    '--output', 'fitted.json'], dir);
+  assert.equal(created.status, 0, created.stderr);
+  const summary = JSON.parse(created.stdout), saved = await readFile(join(dir, 'fitted.json'), 'utf8');
+  assert.equal(summary.method.version, '8.0.0'); assert.equal(summary.branchFit.originalNegativeEdges, 1);
+  const accepted = await executeAlignedPhylogenyRequest({ kind: 'replay', content: saved });
+  assert.equal(accepted.record.resultId, summary.resultId); assert.equal(accepted.options.branchLengths, 'nonnegative-least-squares');
+  const replayed = launch(['phylogeny', 'replay', '--experiment', 'fitted.json', '--output', 'verified.json'], dir);
+  assert.equal(replayed.status, 0, replayed.stderr);
+  assert.equal(await readFile(join(dir, 'verified.json'), 'utf8'), saved);
+  for (const [format, output] of [['pangenome-experiment', 'original.json'], ['branches-tsv', 'branches.tsv']]) {
+    const exported = launch(['phylogeny', 'export', '--experiment', 'fitted.json', '--format', format, '--output', output], dir);
+    assert.equal(exported.status, 0, exported.stderr);
+  }
+  assert.equal(await readFile(join(dir, 'original.json'), 'utf8'), original);
+  assert.match(await readFile(join(dir, 'branches.tsv'), 'utf8'), /# branch_lengths\tnonnegative-least-squares\n/);
+}, 20000);
 test('rooted replay and export reject tampering before creating a verified copy', async () => {
   const f = await fixture(); assert.equal((await run(f.args)).code, 0);
   const output = join(f.dir, 'rooted.json'); assert.equal((await run(rootArgs(f.output, output))).code, 0);

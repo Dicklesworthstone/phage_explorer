@@ -20,11 +20,11 @@ export const PHYLOGENY_HELP = `Aligned DNA neighbor joining (offline, unrooted)
 bun scripts/phylogeny.ts inspect --alignment aligned.fasta
 bun scripts/phylogeny.ts infer --alignment aligned.fasta --source CITATION --output experiment.json
   [--name NAME] [--distance p-distance|jc69|k80|tn93] [--bootstrap 0|20..200] [--seed UINT32] [--demo]
-  [--exclude-regions 0:10,25:30] [--bootstrap-block-size 1]
+  [--exclude-regions 0:10,25:30] [--bootstrap-block-size 1] [--branch-lengths nj|nonnegative-least-squares]
 bun scripts/phylogeny.ts infer-pangenome --experiment pangenome.json
   --column-policy reference-backbone-complete --source HOMOLOGY_PROVENANCE --output experiment.json
   [--name NAME] [--distance p-distance|jc69|k80|tn93] [--bootstrap 0|20..200] [--seed UINT32] [--timeout-ms 300000]
-  [--exclude-regions 0:10,25:30] [--bootstrap-block-size 1]
+  [--exclude-regions 0:10,25:30] [--bootstrap-block-size 1] [--branch-lengths nj|nonnegative-least-squares]
 bun scripts/phylogeny.ts root --experiment experiment.json --outgroup A,B --fraction 0.25
   --rooting-evidence 'Outgroup and branch-placement rationale' --date-independent --output rooted.json
 bun scripts/phylogeny.ts ancestral --experiment rooted.json --license ALIGNMENT_LICENSE
@@ -40,14 +40,24 @@ bun scripts/phylogeny.ts skyline --experiment fitted-dating.json --output skylin
   [--events-per-group 1..127] [--support-deviance 0.01..100] [--timeout-ms 300000]
 bun scripts/phylogeny.ts replay --experiment experiment.json [--output verified.json]
 bun scripts/phylogeny.ts export --experiment experiment.json --format FORMAT --output NEW_FILE
-  FORMAT: newick|distances|distances-tsv|splits|splits-tsv|dated-newick|alignment-fasta|ancestral-fasta|pangenome-experiment|skyline-tsv|dating-experiment
+  FORMAT: newick|distances|distances-tsv|splits|splits-tsv|branches-tsv|dated-newick|alignment-fasta|ancestral-fasta|pangenome-experiment|skyline-tsv|dating-experiment
   distances-tsv and splits-tsv include provenance and sampling metadata; splits is JSON.
+  branches-tsv compares original signed NJ lengths with accepted lengths and fit diagnostics.
 
 Input must already be aligned DNA: 3–64 unique taxa, equal nonzero lengths,
 up to 500000 sites and 2 MiB UTF-8 across the entire FASTA. The computation budget
 still applies. Gaps and ambiguity exclude the entire column
 from every pair. All retained columns, including invariant ones, are resampled.
 Inference defaults: observed p-distance, complete deletion, bootstrap 0, seed 1.
+--branch-lengths nj (default) retains signed NJ lengths and existing experiment identities.
+nonnegative-least-squares explicitly fits nonnegative lengths on the fixed NJ topology,
+minimizing unweighted squared errors between observed pair distances and tree paths.
+This is a constrained estimate, not clipping: original signed lengths, original/fitted
+residuals and a numerical optimality certificate remain in JSON and branches-tsv.
+Each estimable bootstrap replicate fits its own NJ topology under the same constraint.
+Budget exhaustion or numerical nonconvergence fails instead of accepting a partial fit.
+Zero-length edges remain unresolved; fitting does not establish the topology, root,
+branch uncertainty or clock. Constrained residuals can exceed the original NJ residuals.
 --bootstrap-block-size 1 (default) preserves the IID site bootstrap. Larger values
 request circular blocks within consecutive retained ORIGINAL alignment-column runs,
 with 20–200 replicates. Each run keeps its observed length; blocks wrap within that
@@ -83,7 +93,7 @@ alignment-fasta exports the derived backbone for this input; pangenome-experimen
 recovers the exact original JSON, including sequences and excluded insertions.
 
 The inferred tree is unrooted: its Newick serialization root is not an ancestor
-or date. Negative NJ limbs are retained, not repaired silently. Bootstrap
+or date. Signed NJ limbs are retained unless fitting is explicitly requested. Bootstrap
 proportions refer to positive-length unrooted splits, not rooted clade labels.
 Homology and submitted provenance are not independently verified. --demo marks
 synthetic input; never label demonstration data as a measured reference.
@@ -93,7 +103,9 @@ is strictly between 0 and 1, measured from the outgroup-side endpoint; there is
 no midpoint default. --date-independent asserts that neither decision used
 collection dates. Both the outgroup and the placement need supplied rationale.
 At least two ingroup taxa must remain. The outgroup must be separated by one
-positive-length edge; any negative original limb is rejected, never clipped.
+positive-length edge; any negative accepted limb is rejected, never clipped.
+An explicitly fitted parent can be rooted only on a numerically resolved positive
+edge. Rooting preserves that parent's accepted lengths and original fit evidence.
 Rooting retains every taxon and pairwise tree path. It does not estimate or
 validate a biological root or molecular clock. Original split support gives
 no root support. The original alignment and settings remain in rooted.json.
@@ -151,13 +163,13 @@ export type PhylogenyCommand = { type: 'help' }
   | { type: 'date'; experiment: string; output: string; options: DatingOptions }
   | { type: 'skyline'; experiment: string; output: string; options: SkylineOptions; timeoutMs: number }
   | { type: 'replay'; experiment: string; output?: string }
-  | { type: 'export'; experiment: string; output: string; format: 'newick' | 'distances' | 'distances-tsv' | 'splits' | 'splits-tsv' | 'dated-newick' | 'alignment-fasta' | 'ancestral-fasta' | 'pangenome-experiment' | 'skyline-tsv' | 'dating-experiment' };
+  | { type: 'export'; experiment: string; output: string; format: 'newick' | 'distances' | 'distances-tsv' | 'splits' | 'splits-tsv' | 'branches-tsv' | 'dated-newick' | 'alignment-fasta' | 'ancestral-fasta' | 'pangenome-experiment' | 'skyline-tsv' | 'dating-experiment' };
 export function parsePhylogenyCommand(args: readonly string[]): PhylogenyCommand {
   if (args.length === 1 && ['help', '--help', '-h'].includes(args[0])) return { type: 'help' };
   const [type, ...rest] = args;
   if (!['inspect', 'infer', 'infer-pangenome', 'root', 'ancestral', 'temporal', 'date', 'skyline', 'replay', 'export'].includes(type)) throw new Error('Choose inspect, infer, infer-pangenome, root, ancestral, temporal, date, skyline, replay or export; use --help for usage.');
-  const allowed = type === 'infer' ? ['--alignment', '--output', '--source', '--name', '--distance', '--bootstrap', '--bootstrap-block-size', '--seed', '--demo', '--exclude-regions']
-    : type === 'infer-pangenome' ? ['--experiment', '--column-policy', '--output', '--source', '--name', '--distance', '--bootstrap', '--bootstrap-block-size', '--seed', '--timeout-ms', '--exclude-regions']
+  const allowed = type === 'infer' ? ['--alignment', '--output', '--source', '--name', '--distance', '--bootstrap', '--bootstrap-block-size', '--branch-lengths', '--seed', '--demo', '--exclude-regions']
+    : type === 'infer-pangenome' ? ['--experiment', '--column-policy', '--output', '--source', '--name', '--distance', '--bootstrap', '--bootstrap-block-size', '--branch-lengths', '--seed', '--timeout-ms', '--exclude-regions']
     : type === 'root' ? ['--experiment', '--output', '--outgroup', '--fraction', '--rooting-evidence', '--date-independent']
     : type === 'ancestral' ? ['--experiment', '--output', '--license', '--options', '--timeout-ms']
     : type === 'temporal' ? ['--experiment', '--dates', '--output', '--name', '--source', '--reference', '--license', '--date-independent', '--demo-dates', '--permutations', '--seed', '--scheme', '--exclude']
@@ -243,9 +255,9 @@ export function parsePhylogenyCommand(args: readonly string[]): PhylogenyCommand
   if (type === 'replay') return { type, experiment: required('--experiment'), ...(values.has('--output') ? { output: values.get('--output')! } : {}) };
   if (type === 'export') {
     const format = required('--format');
-    if (format !== 'newick' && format !== 'distances' && format !== 'distances-tsv' && format !== 'splits' && format !== 'splits-tsv' && format !== 'dated-newick'
+    if (format !== 'newick' && format !== 'distances' && format !== 'distances-tsv' && format !== 'splits' && format !== 'splits-tsv' && format !== 'branches-tsv' && format !== 'dated-newick'
       && format !== 'alignment-fasta' && format !== 'ancestral-fasta' && format !== 'pangenome-experiment'
-      && format !== 'skyline-tsv' && format !== 'dating-experiment') throw new Error('Export format must be newick, distances, distances-tsv, splits, splits-tsv, dated-newick, alignment-fasta, ancestral-fasta, pangenome-experiment, skyline-tsv or dating-experiment.');
+      && format !== 'skyline-tsv' && format !== 'dating-experiment') throw new Error('Export format must be newick, distances, distances-tsv, splits, splits-tsv, branches-tsv, dated-newick, alignment-fasta, ancestral-fasta, pangenome-experiment, skyline-tsv or dating-experiment.');
     return { type, experiment: required('--experiment'), output: required('--output'), format };
   }
   const number = (key: string, fallback: number): number => {
@@ -254,9 +266,11 @@ export function parsePhylogenyCommand(args: readonly string[]): PhylogenyCommand
     if (!/^\d+$/.test(value)) throw new Error(`${key} requires a nonnegative decimal integer.`);
     return Number(value);
   };
+  const branchLengths = values.get('--branch-lengths') ?? 'nj';
+  if (branchLengths !== 'nj' && branchLengths !== 'nonnegative-least-squares') throw new Error('--branch-lengths must be nj or nonnegative-least-squares.');
   const options = resolvePhylogenyOptions({ distance: (values.get('--distance') ?? 'p-distance') as PhylogenyOptions['distance'],
     deletion: 'complete', bootstrap: number('--bootstrap', 0), seed: number('--seed', 1),
-    bootstrapBlockSize: number('--bootstrap-block-size', 1),
+    bootstrapBlockSize: number('--bootstrap-block-size', 1), branchLengths,
     excludedRegions: parsePhylogenyExcludedRegions(values.get('--exclude-regions') ?? '') });
   if (type === 'infer-pangenome') {
     if (required('--column-policy') !== 'reference-backbone-complete') throw new Error('--column-policy must be reference-backbone-complete; independent insertion homology is not inferred.');
@@ -306,6 +320,10 @@ function summary(experiment: ReplayablePhylogeny, verified: boolean): Record<str
   return { resultId: experiment.record.resultId, method: experiment.record.method, verified, source: { name: source.name, kind: source.kind }, options,
     taxa: result.taxa, alignmentSites: result.alignmentSites, usedSites: result.usedSites, variableSites: result.variableSites,
     excludedColumns: result.excludedColumns.length, negativeEdges: result.negativeEdges, bootstrap: result.bootstrap,
+    ...(result.branchFit ? { branchFit: { method: result.branchFit.method, pairs: result.branchFit.pairs,
+      originalNegativeEdges: result.branchFit.originalNegativeEdges, originalResidualRMSE: result.branchFit.originalResidualRMSE,
+      residualRMSE: result.branchFit.residualRMSE, iterations: result.branchFit.iterations,
+      bootstrapFits: result.branchFit.bootstrapFits, certificate: result.branchFit.certificate } } : {}),
     ...(result.blockResampling ? { blockResampling: result.blockResampling } : {}),
     distanceResidualRMSE: result.distanceResidualRMSE, warnings: 'unrooted' in experiment ? [...result.warnings, ...experiment.result.warnings] : result.warnings,
     ...('unrooted' in experiment ? { sourceResultId: experiment.result.sourceResultId, rooting: experiment.result.rooting,
@@ -343,6 +361,7 @@ export async function executePhylogenyCommand(command: Exclude<PhylogenyCommand,
       '--column-policy', 'reference-backbone-complete', '--name', command.name ?? basename(command.experiment),
       '--reference', command.source, '--distance', command.options.distance, '--bootstrap', String(command.options.bootstrap),
       ...(command.options.bootstrapBlockSize ? ['--bootstrap-block-size', String(command.options.bootstrapBlockSize)] : []),
+      ...(command.options.branchLengths ? ['--branch-lengths', command.options.branchLengths] : []),
       '--seed', String(command.options.seed), '--output', command.output, '--timeout-ms', String(command.timeoutMs),
       ...(command.options.excludedRegions ? ['--exclude-regions', command.options.excludedRegions.map(region => `${region.start}:${region.end}`).join(',')] : [])]);
     if (typeof result === 'string') throw new Error('Pangenome phylogeny worker returned no result summary.');
@@ -388,8 +407,8 @@ export async function executePhylogenyCommand(command: Exclude<PhylogenyCommand,
   if (method && typeof method === 'object' && 'id' in method
       && (method.id === ROOTED_ANCESTRAL_METHOD.id || method.id === 'conditional-coalescent-skyline')
     || command.type === 'export' && (command.format === 'ancestral-fasta' || command.format === 'alignment-fasta' || command.format === 'pangenome-experiment'
-      || command.format === 'distances-tsv' || command.format === 'splits-tsv' || command.format === 'skyline-tsv' || command.format === 'dating-experiment')
-    || method && typeof method === 'object' && 'id' in method && 'version' in method && ['2.0.0', '3.0.0', '4.0.0', '5.0.0', '6.0.0'].includes(String(method.version))
+      || command.format === 'distances-tsv' || command.format === 'splits-tsv' || command.format === 'branches-tsv' || command.format === 'skyline-tsv' || command.format === 'dating-experiment')
+    || method && typeof method === 'object' && 'id' in method && 'version' in method && ['2.0.0', '3.0.0', '4.0.0', '5.0.0', '6.0.0', '7.0.0', '8.0.0'].includes(String(method.version))
       && (method.id === 'aligned-dna-neighbor-joining' || method.id === ROOTED_PHYLOGENY_METHOD.id)) {
     const { executePhylogenyTask } = await import('../packages/tui/src/headless-phylogeny');
     const result = await executePhylogenyTask(command.type === 'replay' ? { type: 'verify', content: savedContent }
