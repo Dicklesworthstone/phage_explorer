@@ -572,7 +572,7 @@ export function ResearchWorkflowView({ session, genomes, onReturn, onReviewGenom
   const { stdout } = useStdout();
   const { colors } = usePhageStore(state => state.currentTheme);
   const state = useSyncExternalStore(session.subscribe, session.getSnapshot, session.getSnapshot);
-  const [mode, setMode] = useState<'browse' | 'open' | 'archive' | 'analysis' | 'new' | 'fork' | 'step' | 'plan' | 'tape'
+  const [mode, setMode] = useState<'browse' | 'open' | 'archive' | 'analysis' | 'new' | 'fork' | 'step' | 'plan' | 'tape' | 'extend-inputs'
     | 'experiment-original' | 'experiment-json' | 'experiment-tsv' | 'experiment-fasta'>('browse');
   // Ink may retire an input listener after the next screen has rendered. A
   // retired filename form must not consume that screen's shortcut or submit.
@@ -584,6 +584,8 @@ export function ResearchWorkflowView({ session, genomes, onReturn, onReviewGenom
   const [selection, setSelection] = useState(0), [line, setLine] = useState(0);
   const [repetitions, setRepetitions] = useState(1);
   const [formError, setFormError] = useState<string | null>(null);
+  const [extensionInput, setExtensionInput] = useState<{ bundle: string; count: number } | null>(null);
+  const [extensionCollisions, setExtensionCollisions] = useState(false);
   const [rows, setRows] = useState(readTerminalSize(stdout).rows || 24);
   const mounted = useRef(true);
   useEffect(() => {
@@ -694,6 +696,13 @@ export function ResearchWorkflowView({ session, genomes, onReturn, onReviewGenom
       return;
     }
     if (mode === 'step') return; // The owned editor handles all of its input.
+    if (mode === 'extend-inputs') {
+      if (key.escape) { setMode('browse'); setExtensionInput(null); setFormError(null); }
+      else if (input.toLowerCase() === 'a') setExtensionCollisions(value => !value);
+      else if (key.return && extensionInput) perform(() => session.extendDraftInputs(extensionInput.bundle, extensionCollisions),
+        () => { setMode('browse'); setExtensionInput(null); setPane('draft'); setSelection(0); setLine(0); });
+      return;
+    }
     if (mode !== 'browse') {
       if (key.escape) { setMode('browse'); setFormError(null); }
       return; // TextInput owns every character, including shortcut letters.
@@ -726,6 +735,15 @@ export function ResearchWorkflowView({ session, genomes, onReturn, onReviewGenom
     if (action === 'n') { chooseFile('new'); return; }
     if (action === 'f' && document) { chooseFile('fork'); return; }
     if (action === 'd' && draft) { setPane('draft'); setSelection(0); setLine(0); return; }
+    if (action === 'l' && draft) {
+      try {
+        const imported = genomes.getSnapshot();
+        if (!imported.localCount || imported.busy) throw new Error('Import or capture genomes in the local genome workspace before extending this plan.');
+        setExtensionInput({ bundle: genomes.exportBundle(), count: imported.localCount });
+        setExtensionCollisions(false); setFormError(null); setMode('extend-inputs');
+      } catch (cause) { setFormError(terminalGenomeLabel(cause instanceof Error ? cause.message : String(cause))); }
+      return;
+    }
     if (action === 'i' && draft) {
       if (!draft.sources.length) { setFormError('This draft has no captured genomes. Open an experiment with O, then A adds it to the draft.'); return; }
       setEditing(null); setFormError(null); setMode('step'); return;
@@ -794,6 +812,13 @@ export function ResearchWorkflowView({ session, genomes, onReturn, onReviewGenom
       <Text wrap="truncate-end">Reviewed: {terminalGenomeLabel(state.pendingDraft.name)} · {state.pendingDraft.sourceCount} captured genomes · {state.pendingDraft.stepCount} steps</Text>
       <Text>Only the editable draft will change. Accepted recordings and results remain available.</Text>
       <Text>[Y] Replace draft · [N] or Esc keeps the current draft</Text>
+    </> : mode === 'extend-inputs' && extensionInput ? <>
+      <Text bold>Add imported genomes to editable plan</Text>
+      <Text>{extensionInput.count} imported genomes captured for addition to {draft?.sources.length ?? 0} existing plan inputs.</Text>
+      <Text>Exact duplicates are skipped. Existing sources, commands and previous results remain unchanged.</Text>
+      <Text>[A] Keep distinct inputs with matching accessions: {extensionCollisions ? 'yes' : 'no'}</Text>
+      <Text>Enter validates and adds the captured inputs. Edit analysis steps to use new genomes, then compute a new baseline.</Text>
+      <Text>Esc returns without adding inputs.</Text>
     </> : mode === 'step' && draft ? <ResearchStepEditor draft={draft} initial={editing === null ? null : draft.plan.commands[editing]} rows={rows} describeRNA={session.describeRNA}
       onCancel={() => setMode('browse')} onSave={step => { session.setStep(step, editing); setMode('browse'); setPane('draft');
         setSelection(editing ?? draft.plan.commands.length); setLine(0); }} /> : mode !== 'browse' ? <>
@@ -853,6 +878,7 @@ export function ResearchWorkflowView({ session, genomes, onReturn, onReviewGenom
           </Text>;
         })}
         <Text>[I] Add · [E] Edit · [X] Remove step · [ / ] Reorder · Enter reviews parameters</Text>
+        <Text>[L] Add imported genomes to editable plan</Text>
         <Text>[C] Compute and record a NEW baseline · [P] Export declarative plan</Text>
       </> : pane === 'steps' ? <>
         <Text bold>Recorded steps — {document?.inspection.canReplay ? 'supported for terminal replay' : steps.length ? 'review unsupported actions below' : 'no workflow loaded'}</Text>

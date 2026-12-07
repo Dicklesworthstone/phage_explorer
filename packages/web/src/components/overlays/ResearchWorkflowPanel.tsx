@@ -290,6 +290,7 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
   const [archiveExecution, setArchiveExecution] = useState('');
   const [archiveSaveSource, setArchiveSaveSource] = useState<'' | 'loaded' | 'verified'>('');
   const [planReview, setPlanReview] = useState<ReviewedResearchPlan | null>(null);
+  const [extendCollisions, setExtendCollisions] = useState(false);
   const [planReplacement, setPlanReplacement] = useState<ReviewedResearchPlan | null>(null);
   const [planName, setPlanName] = useState('');
   const [planStepEdit, setPlanStepEdit] = useState<{ index: number | null; actionId: string; parametersText: string } | null>(null);
@@ -682,14 +683,16 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
       if (inputOperation.current === controller) { inputOperation.current = null; setInputBusy(false); }
     }
   };
-  const changePlan = async (request: Extract<ResearchWorkerRequest, { type: 'plan-review' | 'plan-edit' | 'plan-fork' }>, replacement = false) => {
+  const changePlan = async (request: Extract<ResearchWorkerRequest, { type: 'plan-review' | 'plan-edit' | 'plan-fork' | 'plan-add-genomes' }>, replacement = false) => {
     if (planLocked) return;
     inputOperation.current?.abort(); const controller = new AbortController(); inputOperation.current = controller;
     setInputBusy(true); setError(null); setPlanNotice('Validating the complete proposed draft and its captured inputs…');
     try {
       const reviewed = await runResearchWorker(request, controller.signal);
       if (inputOperation.current !== controller || controller.signal.aborted) return;
-      reviewPlanResponse(reviewed, request.type === 'plan-fork'
+      reviewPlanResponse(reviewed, request.type === 'plan-add-genomes' && reviewed.type === 'plan-reviewed' && reviewed.inputExtension
+        ? `Added ${reviewed.inputExtension.added} captured genomes; ${reviewed.inputExtension.duplicates} already captured. Existing commands keep their original sources. Edit or add a step to use the new genomes, then compute a new baseline. Previous outputs remain available.`
+        : request.type === 'plan-fork'
         ? 'Editable copy prepared with exact inputs and requested settings. Recorded expectations were omitted; the original recording and results remain available.'
         : 'Draft validated. No commands ran. Compute it to create a new baseline, or export it to continue later.', replacement);
     } catch (cause) {
@@ -730,6 +733,16 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
       format: 'phage-explorer-command-plan', version: 1, name: 'Private analysis plan',
       context: { bundle: genomes.length ? exportLocalGenomeBundle(genomes) : null }, commands: [],
     }) }, true));
+  };
+  const extendPlanInputs = () => {
+    if (planLocked || planDirty || !planReview || !genomes.length || inputOperation.current
+      || workflow.commands.getSnapshot().mode !== 'idle') return;
+    try {
+      // Capture the accepted sources and collision decision in this click.
+      // Later imports cannot relabel the request or silently join its cohort.
+      const bundle = exportLocalGenomeBundle(genomes);
+      void changePlan({ type: 'plan-add-genomes', content: planReview.content, bundle, allowAccessionCollisions: extendCollisions });
+    } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
   };
   const preparePlanGenomes = async () => {
     if (planLocked || planDirty || !planReview || inputOperation.current
@@ -953,6 +966,15 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
         <ul aria-label="Command plan genomes">{planReview.review.genomes.map(source => <li key={source.contentId}>
           {source.accession} · {source.bases} bases · {source.mappedFeatures} mapped features · <code style={{ overflowWrap: 'anywhere' }}>{source.contentId}</code>
         </li>)}</ul>
+        <section aria-label="Extend captured plan inputs">
+          <h5>Add samples or references to this plan</h5>
+          <p>Append currently imported genomes to the editable plan. Exact duplicates are skipped; old sources and commands keep their content IDs.
+            Edit or add analysis steps to include the new genomes. Existing computed results remain associated with their original plan.</p>
+          <label><input type="checkbox" checked={extendCollisions} disabled={planLocked || planDirty}
+            onChange={event => setExtendCollisions(event.target.checked)} /> Keep distinct plan inputs when accessions match. Existing sources are never replaced.</label>{' '}
+          <button type="button" disabled={planLocked || planDirty || !genomes.length} onClick={extendPlanInputs}>Add imported genomes to editable plan</button>
+          <p>{genomes.length} imported genomes available to append. Import or capture additional genomes above before extending this plan.</p>
+        </section>
         <button type="button" disabled={planLocked || planDirty || !planReview.review.genomes.length} onClick={() => { void preparePlanGenomes(); }}>
           Prepare plan genomes for import
         </button>

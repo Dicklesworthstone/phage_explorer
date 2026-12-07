@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto';
 import { parseCommandTape, serializeCommandPlan, commandValuesEqual, COMMAND_LIMITS,
   type CommandPlan, type RecordedCommand } from '../../core/src/command-session';
 import { analysisJson, parseAnalysisRecord, serializeAnalysisRecord, type AnalysisRecord } from '../../core/src/analysis-result';
+import { extendResearchPlanInputs } from '../../core/src/research-plan-inputs';
 import type { GeneInfo, PhageFull } from '../../core/src/types';
 import type { LocalGenome } from '../../core/src/genome-import';
 import { ALIGNMENT_GRAPH_LIMITS } from '../../core/src/analysis/alignment-pangenome';
@@ -236,6 +237,26 @@ export class TerminalResearchSession {
     if (!this.state.draft) throw new Error('Create a named workflow draft first.');
     return this.state.draft;
   }
+  /** Explicitly append accepted inputs to an unexecuted draft. The old commands,
+   * initial view, recorded baseline and complete results retain their ownership.
+   */
+  extendDraftInputs = async (bundle: string, allowAccessionCollisions = false): Promise<boolean> => {
+    const draft = this.editableDraft(), content = serializeCommandPlan(draft.plan);
+    const operation = this.begin('drafting'), signal = operation.controller.signal;
+    try {
+      const extension = await extendResearchPlanInputs(content, bundle, {
+        allowAccessionCollisions, signal, parseBundle: this.parseBundle,
+      });
+      check(signal);
+      const prepared = await this.prepareDraft(serializeCommandPlan(extension.plan), signal, draft.initialView);
+      check(signal);
+      if (!this.current(operation) || this.state.draft !== draft) return false;
+      this.publishDraft(prepared, `Added ${extension.added} captured genomes; ${extension.duplicates} already captured. `
+        + 'Existing commands keep their original sources. Edit or add a step to use the new genomes, then compute a new baseline. Previous recordings and results remain available.');
+      return true;
+    } catch (cause) { this.failed(operation, cause); return false; }
+    finally { this.finish(operation); }
+  };
   private draftGenome(contentId: string, genomes = this.draftGenomes): LocalGenome {
     const source = genomes.find(genome => genome.phage.localGenome?.contentId === contentId);
     if (!source) throw new Error('Select a genome from this draft\'s captured input bundle.');

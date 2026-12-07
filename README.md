@@ -2350,7 +2350,7 @@ workflow editor and native workflow commands.
 3. Rename the plan, edit, duplicate, remove or reorder its steps as needed. The
    JSON step editor remains available for exact parameter edits. Every accepted
    change validates the complete plan against the command adapters and its
-   original captured genome bundle. Every selected source must belong to that
+   current captured genome bundle. Every selected source must belong to that
    bundle, including comparison genomes and nested annotation/phylogeny inputs.
    Apply or discard an unfinished edit before continuing. Replacing an existing
    draft requires reviewing the proposed replacement in the panel.
@@ -2366,6 +2366,17 @@ workflow editor and native workflow commands.
    by genome-bound steps, and choose **Replay and verify loaded complete results**.
    Experiment-only plans with `context.bundle: null` can run and replay directly.
    This recomputes the recorded outputs through the existing browser workflow.
+
+To extend a saved plan with another sample or reference, import the additional
+genomes into the explorer and choose **Add imported genomes to editable plan**.
+The terminal draft editor offers the same action with **L**; use **A** to choose
+whether distinct genomes may retain matching accessions, then Enter to add them.
+Exact duplicates are skipped. Matching accessions with different content require
+an explicit choice, and existing genomes are never replaced. The complete merged
+original sources are reparsed and bounded before the revised plan is accepted.
+Edit the appropriate step to use the newly available content IDs, then compute a
+new baseline. Adding inputs alone does not alter earlier commands, recordings or
+the complete results that those commands previously produced.
 
 Plans are limited to 10 MiB and 128 commands; complete-result archives are limited
 to 32 MiB. Empty command lists can be saved as drafts and need a command before

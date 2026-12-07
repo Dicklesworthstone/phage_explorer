@@ -72,6 +72,41 @@ function terminal(session: TerminalResearchSession, genomes: TerminalGenomeSessi
     resize: (rows: number) => { stdout.rows = rows; stdout.emit('resize'); } };
 }
 describe('Ink research workflow workspace', () => {
+  it('extends a reopened workflow through its visible input controls and explicitly resolves an accession collision', async () => {
+    const f = await fixture(), session = new TerminalResearchSession();
+    assert(await session.load(f.file)); assert(await session.replay());
+    assert(await session.forkDraft('Continue existing private work'));
+    const original = session.getSnapshot();
+    const extra = await importLocalGenomes({ name: 'additional sample.fa',
+      text: '>' + f.imported.genomes[0].phage.accession + '\nGGGGAAAACCCC\n' });
+    const genomes = new TerminalGenomeSession(null, [...f.imported.genomes, ...extra.genomes]);
+    const test = terminal(session, genomes, () => assert.fail('The input extension owns these controls'),
+      () => assert.fail('Extending a plan must not restore or change the explorer'));
+    const press = async (key: string, expected: string) => {
+      const start = test.output().length; test.input(key);
+      try { await waitFor(() => test.output().slice(start).includes(expected)); }
+      catch (cause) { throw new Error('Expected plan-input stage: ' + expected + '. Last rendering: ' + test.output().slice(-1800), { cause }); }
+    };
+    try {
+      await waitFor(test.ready);
+      await press('d', '[L] Add imported genomes to editable plan');
+      await press('l', 'Add imported genomes to editable plan');
+      await press('\r', 'already belongs to a different captured genome.');
+      await waitFor(() => session.getSnapshot().busy === null);
+      assert.match(session.getSnapshot().error ?? '', /Explicitly allow keeping distinct records/);
+      assert.strictEqual(session.getSnapshot().draft, original.draft);
+      await press('a', 'matching accessions: yes');
+      await press('\r', 'Added 1 captured genomes');
+      await waitFor(() => session.getSnapshot().busy === null);
+      assert.equal(session.getSnapshot().draft!.sources.length, 2);
+      assert.deepEqual(session.getSnapshot().draft!.plan.commands, original.draft!.plan.commands);
+      assert.strictEqual(session.getSnapshot().document, original.document);
+      assert.strictEqual(session.getSnapshot().completedRun, original.completedRun);
+      assert.equal(genomes.getSnapshot().review, null);
+      assert.equal(genomes.getSnapshot().localCount, 2);
+    } finally { test.ui.unmount(); session.cancel(); await genomes.close(); }
+  }, 30000);
+
   it('authors and verifies an experiment-only workflow using the real keyboard workspace with no imported genomes', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'phage-ink-captured-workflow-'));
     const record = await createRestrictionDigestRecord('GAATTCAA', { enzymes: ['EcoRI'], topology: 'circular' },
