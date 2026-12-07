@@ -68,7 +68,9 @@ export async function prepareRootedTemporalDataset(content: string, supplied: Ro
     source: { kind: rooted.unrooted.source.kind === 'demo' || metadata.kind === 'demo' ? 'demo' : 'local',
       description: metadata.description, reference: metadata.reference, license: metadata.license },
     tree: { newick: rooted.result.newick, units: 'substitutions/site', inferredWithoutDates: true,
-      method: `${distance.toUpperCase()} neighbor joining ${rooted.unrooted.record.method.version}; fixed branches, no clock calibration`,
+      method: `${distance.toUpperCase()} neighbor joining ${rooted.unrooted.record.method.version}; ${rooted.unrooted.result.branchFit
+        ? 'explicit unweighted nonnegative least-squares branches on the fixed NJ topology; original signed lengths and optimality certificate retained in the parent; no collection dates used or clock calibration'
+        : 'fixed branches, no clock calibration'}`,
       rooting: `User-specified outgroup hypothesis ${rootedResultId}; ${rooted.result.rooting.outgroup.length} outgroup tips; fraction ${rooted.result.rooting.fractionFromOutgroup} from the outgroup endpoint. Full decision retained in the parent record.`,
       alignmentProvenance: `Original alignment and provenance retained in parent ${rootedResultId}; unrooted inference ${unrootedResultId}. Date-independence of input selection is user-declared, not independently verified.` }, samples });
   active(signal);

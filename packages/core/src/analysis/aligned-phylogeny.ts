@@ -10,6 +10,7 @@
  * neither import path independently establishes biological homology.
  */
 import { analysisJson, createAnalysisRecord, parseAnalysisRecord, type AnalysisRecord } from '../analysis-result';
+import { fitNonnegativeTreeBranches, type PhylogenyBranchFit } from './phylogeny-branch-fit';
 
 export const ALIGNED_PHYLOGENY_METHOD = { id: 'aligned-dna-neighbor-joining', version: '1.0.0', implementation: 'typescript' } as const;
 export const PANGENOME_PHYLOGENY_METHOD = { id: ALIGNED_PHYLOGENY_METHOD.id, version: '2.0.0',
@@ -22,6 +23,10 @@ export const BLOCK_ALIGNED_PHYLOGENY_METHOD = { id: ALIGNED_PHYLOGENY_METHOD.id,
   implementation: 'typescript; stratified circular block bootstrap within consecutive retained source-alignment runs; complete deletion and neighbor joining' } as const;
 export const BLOCK_PANGENOME_PHYLOGENY_METHOD = { id: ALIGNED_PHYLOGENY_METHOD.id, version: '6.0.0',
   implementation: 'typescript; freshly reconstructed pangenome reference backbone; stratified circular block bootstrap within consecutive retained original alignment runs; neighbor joining' } as const;
+export const FITTED_ALIGNED_PHYLOGENY_METHOD = { id: ALIGNED_PHYLOGENY_METHOD.id, version: '7.0.0',
+  implementation: 'typescript; neighbor-joining topology with explicit unweighted nonnegative least-squares branch fitting and a numerical KKT certificate; every bootstrap tree is refitted' } as const;
+export const FITTED_PANGENOME_PHYLOGENY_METHOD = { ...FITTED_ALIGNED_PHYLOGENY_METHOD, version: '8.0.0',
+  implementation: 'typescript; freshly reconstructed pangenome reference backbone; neighbor-joining topology with explicit unweighted nonnegative least-squares branch fitting and a numerical KKT certificate; every bootstrap tree is refitted' } as const;
 export const PHYLOGENY_LIMITS = { bytes: 2 * 1024 * 1024, taxa: 64, sites: 500000, bootstrap: 200, work: 100000000, excludedRegions: 256 } as const;
 export interface AlignedTaxon { id: string; sequence: string }
 export interface PhylogenySource { name: string; fasta: string; kind: 'local' | 'demo'; reference: string }
@@ -33,8 +38,11 @@ export interface PhylogenyOptions {
   excludedRegions?: PhylogenyExcludedRegion[];
   /** Omitted/1 means the original IID site bootstrap. Larger blocks require bootstrap replicates. */
   bootstrapBlockSize?: number;
+  /** Omitted/nj preserves the original signed NJ estimator and exact saved identities. */
+  branchLengths?: 'nj' | 'nonnegative-least-squares';
 }
 export function phylogenyMethod(options: PhylogenyOptions, pangenome = false) {
+  if (options.branchLengths === 'nonnegative-least-squares') return pangenome ? FITTED_PANGENOME_PHYLOGENY_METHOD : FITTED_ALIGNED_PHYLOGENY_METHOD;
   if (options.bootstrapBlockSize) return pangenome ? BLOCK_PANGENOME_PHYLOGENY_METHOD : BLOCK_ALIGNED_PHYLOGENY_METHOD;
   return options.excludedRegions?.length
     ? pangenome ? MASKED_PANGENOME_PHYLOGENY_METHOD : MASKED_ALIGNED_PHYLOGENY_METHOD
@@ -80,6 +88,8 @@ export interface AlignedPhylogenyResult {
     missingComposition?: number };
   /** Present only for explicitly requested blocks; legacy IID results retain their exact shape. */
   blockResampling?: PhylogenyBlockResampling;
+  /** Present only for an explicit constrained refit. Original signed lengths are retained. */
+  branchFit?: PhylogenyBranchFit & { bootstrapFits: number };
   negativeEdges: number; zeroEdges: number; distanceResidualRMSE: number; warnings: string[];
 }
 export interface PangenomePhylogenySource { name: string; experiment: string; reference: string }
@@ -157,11 +167,13 @@ function intervalsFor(columns: number[]): PhylogenyExcludedRegion[] {
   return intervals;
 }
 export function resolvePhylogenyOptions(input: Partial<PhylogenyOptions> = {}): PhylogenyOptions {
-  if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).some(key => !['distance', 'deletion', 'bootstrap', 'seed', 'excludedRegions', 'bootstrapBlockSize'].includes(key))) throw new Error('Unsupported phylogeny options.');
-  const { excludedRegions: requested, bootstrapBlockSize, ...base } = input, regions = excludedRegions(requested);
+  if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).some(key => !['distance', 'deletion', 'bootstrap', 'seed', 'excludedRegions', 'bootstrapBlockSize', 'branchLengths'].includes(key))) throw new Error('Unsupported phylogeny options.');
+  const { excludedRegions: requested, bootstrapBlockSize, branchLengths, ...base } = input, regions = excludedRegions(requested);
   if (bootstrapBlockSize !== undefined) integer(bootstrapBlockSize, 1, PHYLOGENY_LIMITS.sites, 'Bootstrap block size');
+  if (branchLengths !== undefined && branchLengths !== 'nj' && branchLengths !== 'nonnegative-least-squares') throw new Error('Choose nj or nonnegative-least-squares branch lengths.');
   const options = { distance: 'p-distance', deletion: 'complete', bootstrap: 0, seed: 1, ...base,
     ...(regions.length ? { excludedRegions: regions } : {}),
+    ...(branchLengths === 'nonnegative-least-squares' ? { branchLengths } : {}),
     ...(bootstrapBlockSize !== undefined && bootstrapBlockSize > 1 ? { bootstrapBlockSize } : {}) } as PhylogenyOptions;
   if (options.distance !== 'p-distance' && options.distance !== 'jc69' && options.distance !== 'k80'
     && options.distance !== 'tn93') throw new Error('Choose p-distance, jc69, k80 or tn93.');
@@ -473,7 +485,15 @@ function inferPhylogenyColumns(fasta: string, supplied: Partial<PhylogenyOptions
   if (work > PHYLOGENY_LIMITS.work) throw new Error('Requested alignment/bootstrap exceeds the computation budget; reduce taxa, sites or bootstrap count explicitly.');
   const k80Comparisons = options.distance === 'k80' ? [] as K80PairComparison[] : undefined;
   const tn93Comparisons = options.distance === 'tn93' ? [] as TN93PairComparison[] : undefined;
-  const ids = taxa.map(taxon => taxon.id), distances = distanceMatrix(taxa, patterns, usedSites, options, multiplicities, k80Comparisons, tn93Comparisons), tree = neighborJoining(ids, distances);
+  let chargedWork = work;
+  const chargeFit = (operations: number): void => {
+    abort(signal); chargedWork += operations;
+    if (chargedWork > PHYLOGENY_LIMITS.work) throw new Error('Requested branch fitting and bootstrap exceed the computation budget; reduce taxa, sites or bootstrap count explicitly.');
+  };
+  const ids = taxa.map(taxon => taxon.id), distances = distanceMatrix(taxa, patterns, usedSites, options, multiplicities, k80Comparisons, tn93Comparisons);
+  const originalTree = neighborJoining(ids, distances);
+  const fitted = options.branchLengths === 'nonnegative-least-squares' ? fitNonnegativeTreeBranches(originalTree, ids, distances, chargeFit) : null;
+  const tree = fitted?.tree ?? originalTree;
   const epsilonFor = (matrix: number[][]) => Number.EPSILON * 256 * Math.max(...matrix.flat());
   const epsilon = epsilonFor(distances), splits = treeSplits(tree, epsilon), counts = new Map(splits.map(split => [JSON.stringify(split.side), 0]));
   const random = randomFor(options.seed), weights = new Uint32Array(patterns.length); let completed = 0, saturated = 0, missingComposition = 0;
@@ -499,7 +519,9 @@ function inferPhylogenyColumns(fasta: string, supplied: Partial<PhylogenyOptions
     }
     try {
       const bootDistances = distanceMatrix(taxa, patterns, usedSites, options, weights);
-      const found = treeSplits(neighborJoining(ids, bootDistances), epsilonFor(bootDistances));
+      const bootTree = neighborJoining(ids, bootDistances);
+      const found = treeSplits(options.branchLengths === 'nonnegative-least-squares'
+        ? fitNonnegativeTreeBranches(bootTree, ids, bootDistances, chargeFit).tree : bootTree, epsilonFor(bootDistances));
       for (const split of found) { const key = JSON.stringify(split.side); if (counts.has(key)) counts.set(key, counts.get(key)! + 1); }
       completed++;
     } catch (error) {
@@ -533,6 +555,10 @@ function inferPhylogenyColumns(fasta: string, supplied: Partial<PhylogenyOptions
   if (excludedColumns.length) warnings.push(`${excludedColumns.length} columns were excluded (0-based positions are retained in the result).`);
   if (!variableSites) warnings.push('No variable usable sites: all taxa are unresolved; zero-length binary resolutions have no supported splits.');
   if (tree.tiedSteps) warnings.push('NJ encountered equal minimum criteria. Deterministic tie-breaking is not independent evidence of a resolved topology.');
+  if (fitted) warnings.push(
+    'Branch lengths were explicitly refitted by unweighted nonnegative least squares on the fixed NJ topology, using every observed taxon-pair distance with equal weight. Original signed NJ lengths, both residuals and a numerical KKT certificate are retained. This does not validate the distance model, search alternative topologies or estimate branch uncertainty.',
+    'The same constrained branch fit is applied independently to every estimable bootstrap replicate before counting positive-length splits. A failed optimization or work budget stops inference; it is not omitted from the support denominator. Zero-length branches remain unresolved and cannot identify a root placement.',
+    'Nonnegative fitting changes patristic distances and can increase residual error relative to the unconstrained signed NJ tree. Equal pair weights do not model correlated distance errors or infer their covariance. The numerical certificate establishes constrained optimization only, not evolutionary truth, statistical confidence or clock adequacy.');
   if (negativeEdges) warnings.push('Negative NJ branch lengths are preserved and reported, not clipped. This tree is not suitable for tools requiring nonnegative branch lengths.');
   if (saturated) warnings.push(`${saturated} bootstrap samples had saturated ${options.distance === 'tn93' ? 'TN93' : options.distance === 'k80' ? 'K80' : 'JC69'} distances. All split supports are withheld rather than conditioning on successful samples.`);
   if (missingComposition) warnings.push(`${missingComposition} bootstrap samples had nonidentical TN93 pairs missing at least one nucleotide. All split supports are withheld rather than conditioning on samples with estimable composition.`);
@@ -542,6 +568,7 @@ function inferPhylogenyColumns(fasta: string, supplied: Partial<PhylogenyOptions
     bootstrap: { requested: options.bootstrap, completed, saturated, supportAvailable,
       ...(options.distance === 'tn93' ? { missingComposition } : {}) }, negativeEdges, zeroEdges, distanceResidualRMSE: treeResidual(tree, distances), warnings,
     ...(blockResampling ? { blockResampling } : {}),
+    ...(fitted ? { branchFit: { ...fitted.fit, bootstrapFits: completed } } : {}),
     ...(k80Comparisons ? { k80Comparisons } : {}),
     ...(tn93Comparisons ? { tn93Comparisons } : {}),
     ...(options.excludedRegions ? { columnSelection: { excludedRegions: options.excludedRegions, userExcludedColumns,
@@ -564,6 +591,9 @@ async function createPhylogenyExperiment(input: PhylogenySource, supplied: Parti
     parameters: analysisJson(options) as AnalysisRecord['parameters'], seed: options.seed,
     references: [{ id: '10.1093/oxfordjournals.molbev.a040454', version: '1987', description: 'Saitou and Nei: neighbor joining' },
       { id: '10.1111/j.1558-5646.1985.tb00420.x', version: '1985', description: 'Felsenstein: site bootstrap for phylogenies' },
+      ...(options.branchLengths === 'nonnegative-least-squares' ? [{ id: '10.1093/sysbio/46.1.101', version: '1997',
+        description: 'Felsenstein: least-squares tree-distance objective, Eq. 1. This implementation fixes NJ topology and equal pair weights, using a bounded active-set nonnegative solver with a freshly evaluated KKT certificate; it is not FITCH topology search or its weighting.' },
+        { id: '10.1137/1.9781611971217', version: '1995', description: 'Lawson and Hanson: nonnegative least-squares active-set method family. This implementation solves passive normal systems on a bounded tree-path design, with independent residual checks; it is not the published NNLS implementation.' }] : []),
       ...(options.bootstrapBlockSize ? [{ id: 'https://phylipweb.github.io/phylip/doc/seqboot.html', version: '3.69',
         description: 'Seqboot circular block resampling; this implementation additionally stratifies by consecutive retained original-column runs, fixes each run length and truncates its last block. It does not claim identical Seqboot sampling or automatic block-size selection.' }] : []),
       ...(options.distance === 'k80' ? [{ id: '10.1007/BF01731581', version: '1980', description: 'Kimura: two-parameter distance, Eq. 10; transition and transversion fractions over the retained homologous sites' }] : []),
@@ -649,13 +679,16 @@ export async function replayAlignedPhylogenyExperiment(content: string, signal?:
   // Select only a supported format before hashing potentially incompatible inputs;
   // the full parser still verifies its schema, method and every content checksum.
   const version = (JSON.parse(content) as { method?: { version?: unknown } } | null)?.method?.version;
-  if (typeof version !== 'string' || !['1.0.0', '2.0.0', '3.0.0', '4.0.0', '5.0.0', '6.0.0'].includes(version)) throw new Error('Saved aligned-phylogeny method version is incompatible.');
+  if (typeof version !== 'string' || !['1.0.0', '2.0.0', '3.0.0', '4.0.0', '5.0.0', '6.0.0', '7.0.0', '8.0.0'].includes(version)) throw new Error('Saved aligned-phylogeny method version is incompatible.');
   const saved = await parseAnalysisRecord(content, { methodId: ALIGNED_PHYLOGENY_METHOD.id, methodVersion: version });
-  const blocked = saved.method.version === '5.0.0' || saved.method.version === '6.0.0';
+  const fitted = saved.method.version === '7.0.0' || saved.method.version === '8.0.0';
+  const blocked = saved.method.version === '5.0.0' || saved.method.version === '6.0.0'
+    || fitted && Object.hasOwn(saved.parameters, 'bootstrapBlockSize');
   const masked = saved.method.version === '3.0.0' || saved.method.version === '4.0.0'
-    || blocked && Object.hasOwn(saved.parameters, 'excludedRegions');
-  const linked = saved.method.version === '2.0.0' || saved.method.version === '4.0.0' || saved.method.version === '6.0.0';
-  const explicitOptions = ['bootstrap', 'deletion', 'distance', 'seed', ...(masked ? ['excludedRegions'] : []), ...(blocked ? ['bootstrapBlockSize'] : [])];
+    || (blocked || fitted) && Object.hasOwn(saved.parameters, 'excludedRegions');
+  const linked = saved.method.version === '2.0.0' || saved.method.version === '4.0.0' || saved.method.version === '6.0.0' || saved.method.version === '8.0.0';
+  const explicitOptions = ['bootstrap', 'deletion', 'distance', 'seed', ...(masked ? ['excludedRegions'] : []), ...(blocked ? ['bootstrapBlockSize'] : []), ...(fitted ? ['branchLengths'] : [])];
+  if (fitted && saved.parameters.branchLengths !== 'nonnegative-least-squares') throw new Error('Refitted phylogeny replay requires the explicit nonnegative least-squares estimator.');
   abort(signal);
   if (linked) {
     if (saved.inputs.length !== 1 || saved.inputs[0].id !== 'pangenome'

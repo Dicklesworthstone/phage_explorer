@@ -89,6 +89,9 @@ function placeRoot(unrooted: AlignedPhylogenyExperiment, rooting: OutgroupRootin
   if (cut < 0) throw new Error('The selected outgroup is not separated from the ingroup by one tree edge; no topology is rearranged.');
   const length = original.edges[cut].length;
   if (length <= 0) throw new Error('The separating edge has zero length; it cannot identify a root placement.');
+  if (unrooted.result.branchFit && length <= Number.EPSILON * 256 * Math.max(...unrooted.result.distances.flat())) {
+    throw new Error('The refitted separating edge is numerically zero; it cannot identify a root placement.');
+  }
   const outLength = length * rooting.fractionFromOutgroup, inLength = length - outLength;
   if (outLength <= 0 || inLength <= 0) throw new Error('Root placement is not representable at this numeric precision.');
   const root = original.nodes.length;
@@ -115,6 +118,7 @@ function placeRoot(unrooted: AlignedPhylogenyExperiment, rooting: OutgroupRootin
       'Rooting does not validate a clock, infer dates, estimate populations or establish biological ancestry. Downstream inferences are conditional on the supplied root.',
       ...(unrooted.options.excludedRegions ? ['The exact user-supplied alignment-region exclusions remain part of the parent tree. Root placement does not restore excluded observations or validate the selection rationale.'] : []),
       ...(unrooted.options.bootstrapBlockSize ? ['Original stratified circular-block resampling, source-column runs and chosen block size remain part of the parent inference. Their proportions support unrooted splits only; neither root placement nor recombination is validated.'] : []),
+      ...(unrooted.result.branchFit ? ['The accepted parent uses an explicit nonnegative least-squares branch fit on its fixed NJ topology. Rooting preserves those fitted paths. The original signed NJ lengths, distance residuals and optimization certificate remain in the parent; neither fit quality nor nonnegativity validates this root.'] : []),
       ...(unrooted.pangenome ? ['The original pangenome is retained and freshly reconstructed on replay. Only its reference backbone is projected into phylogeny; independent insertion columns are excluded before complete deletion. Reference/alignment uncertainty and biological homology are not established by this root.'] : []),
     ] };
 }
@@ -122,7 +126,10 @@ async function bindRoot(unrooted: AlignedPhylogenyExperiment, rooting: OutgroupR
   active(signal);
   const result = placeRoot(unrooted, rooting);
   const masked = !!unrooted.options.excludedRegions?.length;
-  const method = unrooted.options.bootstrapBlockSize ? { ...ROOTED_PHYLOGENY_METHOD, version: unrooted.pangenome ? '6.0.0' : '5.0.0',
+  const method = unrooted.options.branchLengths === 'nonnegative-least-squares'
+    ? { ...ROOTED_PHYLOGENY_METHOD, version: unrooted.pangenome ? '8.0.0' : '7.0.0',
+      implementation: 'typescript; explicit root preserving the accepted nonnegative least-squares paths and complete original NJ branch-fitting evidence' }
+    : unrooted.options.bootstrapBlockSize ? { ...ROOTED_PHYLOGENY_METHOD, version: unrooted.pangenome ? '6.0.0' : '5.0.0',
     implementation: 'typescript; explicit root retaining stratified circular block-bootstrap parameters and the complete original-column inference chain' }
     : masked ? { ...ROOTED_PHYLOGENY_METHOD, version: unrooted.pangenome ? '4.0.0' : '3.0.0',
     implementation: 'typescript; explicit root retaining the original source-alignment region exclusions and complete inference chain' }
@@ -148,23 +155,28 @@ export async function rootAlignedPhylogenyExperiment(content: string, supplied: 
 export async function replayRootedPhylogenyExperiment(content: string, signal?: AbortSignal): Promise<RootedPhylogenyExperiment> {
   active(signal);
   const saved = await parseAnalysisRecord(content, { methodId: ROOTED_PHYLOGENY_METHOD.id });
-  const linked = saved.method.version === '2.0.0' || saved.method.version === '4.0.0' || saved.method.version === '6.0.0';
-  const blocked = saved.method.version === '5.0.0' || saved.method.version === '6.0.0';
+  const linked = saved.method.version === '2.0.0' || saved.method.version === '4.0.0' || saved.method.version === '6.0.0' || saved.method.version === '8.0.0';
+  const fitted = saved.method.version === '7.0.0' || saved.method.version === '8.0.0';
   const suppliedOptions = saved.parameters.phylogeny;
+  const blocked = saved.method.version === '5.0.0' || saved.method.version === '6.0.0'
+    || fitted && suppliedOptions !== null && typeof suppliedOptions === 'object' && Object.hasOwn(suppliedOptions, 'bootstrapBlockSize');
   const masked = saved.method.version === '3.0.0' || saved.method.version === '4.0.0'
-    || blocked && suppliedOptions !== null && typeof suppliedOptions === 'object' && Object.hasOwn(suppliedOptions, 'excludedRegions');
-  if (!['1.0.0', '2.0.0', '3.0.0', '4.0.0', '5.0.0', '6.0.0'].includes(saved.method.version)) throw new Error('Analysis method/version is incompatible.');
+    || (blocked || fitted) && suppliedOptions !== null && typeof suppliedOptions === 'object' && Object.hasOwn(suppliedOptions, 'excludedRegions');
+  if (!['1.0.0', '2.0.0', '3.0.0', '4.0.0', '5.0.0', '6.0.0', '7.0.0', '8.0.0'].includes(saved.method.version)) throw new Error('Analysis method/version is incompatible.');
   if (saved.inputs.length !== 1 || saved.inputs[0].id !== (linked ? 'unrootedPhylogeny' : 'alignment') || Object.keys(saved.parameters).sort().join('|') !== 'phylogeny|rooting') {
     throw new Error('Rooted replay requires the original alignment, phylogeny settings and explicit rooting decision.');
   }
   const options = saved.parameters.phylogeny;
   if (!options || typeof options !== 'object' || Array.isArray(options)
     || Object.keys(options).sort().join('|') !== ['bootstrap', 'deletion', 'distance', 'seed', ...(masked ? ['excludedRegions'] : []),
-      ...(blocked ? ['bootstrapBlockSize'] : [])].sort().join('|')) {
+      ...(blocked ? ['bootstrapBlockSize'] : []), ...(fitted ? ['branchLengths'] : [])].sort().join('|')) {
     throw new Error('Rooted replay requires every original phylogeny option.');
   }
   if (masked && !resolvePhylogenyOptions(options as unknown as PhylogenyOptions).excludedRegions?.length) {
     throw new Error('Masked rooted replay requires the original nonempty region exclusions.');
+  }
+  if (fitted && (options as Record<string, unknown>).branchLengths !== 'nonnegative-least-squares') {
+    throw new Error('Refitted rooted replay requires the explicit nonnegative least-squares estimator.');
   }
   const rooting = resolveOutgroupRooting(saved.parameters.rooting as unknown as OutgroupRooting);
   const unrooted = linked
@@ -224,7 +236,9 @@ export async function prepareRootedAncestralDataset(content: string, license: st
     source: { kind: source.kind, description: `Conditional reconstruction from verified rooted phylogeny ${rootedResultId}.`,
       reference: singleLine(source.reference), license: license.trim() },
     tree: { newick: rooted.result.newick, units: 'substitutions/site',
-      method: `${options.distance.toUpperCase()} neighbor joining ${rooted.unrooted.record.method.version}; original substitution-length branches, not a dated/clock-fitted tree.`,
+      method: `${options.distance.toUpperCase()} neighbor joining ${rooted.unrooted.record.method.version}; ${rooted.unrooted.result.branchFit
+        ? 'explicit unweighted nonnegative least-squares branches on the fixed NJ topology; original signed lengths and optimality certificate retained in the parent. No collection dates used.'
+        : 'original substitution-length branches, not a dated/clock-fitted tree.'}`,
       rooting: `User-specified root ${rootedResultId}; ${rooted.result.rooting.outgroup.length} outgroup tips; fraction ${rooted.result.rooting.fractionFromOutgroup} from outgroup endpoint. Full choice and evidence retained in the parent.` },
     alignment: { fasta: parseAlignedDNA(source.fasta).map(row => `>${row.id}\n${row.sequence}`).join('\n') + '\n', homologous: true,
       method: rooted.unrooted.pangenome

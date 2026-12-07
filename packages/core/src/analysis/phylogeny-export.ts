@@ -1,7 +1,7 @@
 /** Interoperable views of a computed phylogeny. Replay untrusted records before exporting. */
 import type { AlignedPhylogenyExperiment } from './aligned-phylogeny';
 
-export const PHYLOGENY_EXPORT_FORMATS = ['newick', 'distances-tsv', 'splits-tsv', 'alignment-fasta', 'pangenome-experiment'] as const;
+export const PHYLOGENY_EXPORT_FORMATS = ['newick', 'distances-tsv', 'splits-tsv', 'branches-tsv', 'alignment-fasta', 'pangenome-experiment'] as const;
 export type PhylogenyExportFormat = typeof PHYLOGENY_EXPORT_FORMATS[number];
 
 /** Use the same unrooted bipartition from either side of an edge. */
@@ -47,6 +47,7 @@ export function exportPhylogeny(experiment: AlignedPhylogenyExperiment, format: 
   }
   const { result, options, record } = experiment;
   const metadata = `# method\t${record.method.id}\n# method_version\t${record.method.version}\n# result_id\t${record.resultId}\n# distance_method\t${options.distance}\n# used_sites\t${result.usedSites}\n`
+    + (result.branchFit ? `# branch_lengths\tnonnegative-least-squares\n# branch_fit_weighting\tequal observed taxon-pair weights; fixed NJ topology\n# original_nj_rmse\t${result.branchFit.originalResidualRMSE}\n# fitted_rmse\t${result.branchFit.residualRMSE}\n# original_nj_sse\t${result.branchFit.originalSumSquaredResiduals}\n# fitted_sse\t${result.branchFit.sumSquaredResiduals}\n# fit_iterations\t${result.branchFit.iterations}\n# fit_certificate_json\t${JSON.stringify(result.branchFit.certificate)}\n# bootstrap_branch_fits\t${result.branchFit.bootstrapFits}\n` : '')
     + (result.blockResampling ? `# bootstrap_resampling\tstratified-circular-block\n# bootstrap_block_size\t${result.blockResampling.requestedBlockSize}\n# bootstrap_run_coordinates\toriginal-source-alignment; zero-based; end-exclusive\n# bootstrap_runs_json\t${JSON.stringify(result.blockResampling.runs)}\n# bootstrap_fixed_sites\t${result.blockResampling.fixedSites}\n# bootstrap_blocks_per_replicate\t${result.blockResampling.blocksPerReplicate}\n# bootstrap_truncated_blocks_per_replicate\t${result.blockResampling.truncatedBlocksPerReplicate}\n` : '')
     + (options.distance === 'tn93' ? `# tn93_frequency_policy\tpairwise pooled over retained columns; re-estimated per bootstrap\n# bootstrap_missing_composition\t${result.bootstrap.missingComposition ?? 0}\n` : '')
     + (experiment.pangenome ? `# pangenome_result_id\t${experiment.pangenome.parentResultId}\n# column_policy\t${experiment.pangenome.columnPolicy}\n# pangenome_alignment_sites\t${experiment.pangenome.alignmentColumns}\n# reference_backbone_sites\t${experiment.pangenome.backboneColumns.length}\n# excluded_reference_gap_sites\t${experiment.pangenome.excludedReferenceGapColumns.length}\n` : '');
@@ -60,6 +61,15 @@ export function exportPhylogeny(experiment: AlignedPhylogenyExperiment, format: 
     return metadata + selection + [header, ...result.splits.map(split => [JSON.stringify(split.side), JSON.stringify(split.other), split.length,
       split.bootstrapCount ?? '', result.bootstrap.requested, result.bootstrap.completed, result.bootstrap.saturated,
       split.support ?? ''].join('\t'))].join('\n') + '\n';
+  }
+  if (format === 'branches-tsv') {
+    const header = 'first_node\tsecond_node\tfirst_taxon_json\tsecond_taxon_json\toriginal_nj_length\taccepted_length\tlength_change';
+    return metadata + selection + '# node_ids\tUnrooted display-node IDs; not ancestral identities. Zero-length branches remain unresolved.\n'
+      + [header, ...result.tree.edges.map((edge, i) => {
+        const original = result.branchFit?.originalEdges[i].length ?? edge.length;
+        return [edge.a, edge.b, JSON.stringify(result.tree.nodes[edge.a].label), JSON.stringify(result.tree.nodes[edge.b].label),
+          original, edge.length, edge.length - original].join('\t');
+      })].join('\n') + '\n';
   }
   throw new Error('Unsupported phylogeny export format.');
 }
