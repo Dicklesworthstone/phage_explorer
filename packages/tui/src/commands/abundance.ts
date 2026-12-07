@@ -10,12 +10,15 @@ import {
   resolveAbundanceOptions, abundanceAnalysisMethod, validateAbundanceDataset, type AbundanceDataset, type AbundanceOptions,
 } from '../../../core/src/analysis/abundance';
 import { serializeAnalysisRecord, parseAnalysisRecord, type AnalysisRecord } from '../../../core/src/analysis-result';
+import { ABUNDANCE_COMPARISON_METHOD, analyzeAbundanceComparison, createAbundanceComparisonRecord,
+  replayAbundanceComparison, resolveAbundanceComparisonOptions } from '../../../core/src/analysis/abundance-comparison';
 
 export const ABUNDANCE_COMMAND_HELP = `Abundance analysis (local files only; no catalog or network required)
 
   phage-explorer abundance view [INPUT]
   phage-explorer abundance inspect INPUT [--metadata FILE] [--output NEW_FILE]
   phage-explorer abundance analyze INPUT [--metadata FILE] [--params FILE] [--output NEW_FILE]
+  phage-explorer abundance compare INPUT [--metadata FILE] [--params FILE] [--output NEW_FILE]
   phage-explorer abundance replay SAVED_ANALYSIS [--output NEW_FILE]
 
 view opens an interactive terminal workspace (requires a TTY).
@@ -31,6 +34,12 @@ This declares within-block exchangeability, not covariate adjustment or a model
 for time order. It does not generally validate repeated-measures inference.
 Omit permutationBlock (or set it to null) for unrestricted pairings.
 inspect emits a validated dataset; analyze emits a portable analysis record.
+compare computes sample-relative Bray–Curtis and Hellinger distances for 2–200
+complete nonempty samples. Optional params {"groupField":"habitat"} add a one-way
+Hellinger PERMANOVA, with at least two samples per group. Add permutationBlock,
+permutations (19–999) and seed as needed. This is a group-label test, separate
+from analyze's taxon-pair correlations. Missing group/block metadata is rejected.
+Group dispersion can affect PERMANOVA; the result is not a causal ecological effect.
 replay recomputes a saved browser/terminal result and rejects differing evidence.
 JSON goes to stdout unless --output names a NEW file. Existing files are never
 replaced. Use '-' for one input stream (INPUT, --metadata or --params).
@@ -38,7 +47,7 @@ Progress/errors go to stderr. Ctrl-C cancels computation before output publicati
 CLR associations and NMF factors are exploratory, not ecological interactions.
 `;
 
-export type AbundanceOperation = 'inspect' | 'analyze' | 'replay';
+export type AbundanceOperation = 'inspect' | 'analyze' | 'compare' | 'replay';
 export interface AbundanceCommand {
   operation: AbundanceOperation;
   input: string;
@@ -73,8 +82,8 @@ export function parseAbundanceCommand(args: string[]): AbundanceCommand | null {
   } });
   if (values.help || args.length === 0) return null;
   const [operation, input] = positionals;
-  if (positionals.length !== 2 || !['inspect', 'analyze', 'replay'].includes(operation)) {
-    throw new Error('Expected abundance inspect|analyze|replay INPUT. See abundance --help.');
+  if (positionals.length !== 2 || !['inspect', 'analyze', 'compare', 'replay'].includes(operation)) {
+    throw new Error('Expected abundance inspect|analyze|compare|replay INPUT. See abundance --help.');
   }
   if (!input.trim() || [values.metadata, values.params, values.output].some(value => value !== undefined && !value.trim())) {
     throw new Error('File paths must not be empty.');
@@ -82,7 +91,7 @@ export function parseAbundanceCommand(args: string[]): AbundanceCommand | null {
   if (operation === 'replay' && (values.metadata !== undefined || values.params !== undefined)) {
     throw new Error('Replay cannot override saved metadata or parameters. Analyze a dataset to start a changed experiment.');
   }
-  if (operation === 'inspect' && values.params !== undefined) throw new Error('inspect does not run an analysis; --params requires analyze.');
+  if (operation === 'inspect' && values.params !== undefined) throw new Error('inspect does not run an analysis; --params requires analyze or compare.');
   if ([input, values.metadata, values.params].filter(value => value === '-').length > 1) {
     throw new Error('Only one input may read from stdin (-).');
   }
@@ -98,7 +107,7 @@ function requireText(value: unknown, limit: number, context: string): asserts va
 
 /** Worker boundary. Deliberate replay never accepts a stored output without recomputation. */
 export async function executeAbundanceJob(job: AbundanceJob, progress: (phase: AbundanceProgress) => void = () => {}): Promise<AbundanceJobResult> {
-  if (!job || !['inspect', 'analyze', 'replay', 'open'].includes(job.operation) || !job.input || typeof job.input.name !== 'string') {
+  if (!job || !['inspect', 'analyze', 'compare', 'replay', 'open'].includes(job.operation) || !job.input || typeof job.input.name !== 'string') {
     throw new Error('Unsupported abundance job.');
   }
   requireText(job.input.text, job.operation === 'replay' || job.operation === 'open' ? RECORD_LIMIT : INPUT_LIMIT, 'Input');
@@ -111,7 +120,10 @@ export async function executeAbundanceJob(job: AbundanceJob, progress: (phase: A
   if (job.operation === 'replay') {
     if (job.metadata !== undefined || job.parameters !== undefined) throw new Error('Replay does not accept input overrides.');
     progress('verifying-replay');
-    const replay = await replayAbundanceAnalysis(job.input.text.replace(/^\uFEFF/, ''));
+    const text = job.input.text.replace(/^\uFEFF/, '');
+    const saved = await parseAnalysisRecord(text);
+    const replay = saved.method.id === ABUNDANCE_COMPARISON_METHOD.id
+      ? await replayAbundanceComparison(text) : await replayAbundanceAnalysis(text);
     return { content: serializeAnalysisRecord(replay.record), identity: replay.record.resultId, verified: true };
   }
   progress('validating-inputs');
@@ -124,14 +136,20 @@ export async function executeAbundanceJob(job: AbundanceJob, progress: (phase: A
     if (job.parameters !== undefined) throw new Error('Inspection does not accept analysis parameters.');
     return { content: serializeAbundanceDataset(dataset), identity: null, verified: false };
   }
-  let parameters: Partial<AbundanceOptions> = {};
+  let parameters: Record<string, unknown> = {};
   if (job.parameters !== undefined) {
     requireText(job.parameters, PARAMETER_LIMIT, 'Parameters');
     const parsed: unknown = JSON.parse(job.parameters.replace(/^\uFEFF/, ''));
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Analysis parameters must be a JSON object.');
-    parameters = parsed as Partial<AbundanceOptions>;
+    parameters = parsed as Record<string, unknown>;
   }
   progress('computing');
+  if (job.operation === 'compare') {
+    const comparison = analyzeAbundanceComparison(dataset, resolveAbundanceComparisonOptions(parameters));
+    progress('binding-result');
+    const record = await createAbundanceComparisonRecord(dataset, comparison);
+    return { content: serializeAnalysisRecord(record), identity: record.resultId, verified: false };
+  }
   const analysis = analyzeAbundanceDataset(dataset, parameters);
   progress('binding-result');
   const record: AnalysisRecord = await createAbundanceAnalysisRecord(dataset, analysis);
@@ -392,9 +410,15 @@ export class AbundanceWorkspace {
       const dataset = parseAbundanceDataset(result.content);
       return { accepted: { dataset, record: null }, options: resolveAbundanceOptions(dataset), notice: 'Dataset loaded. Press Enter to analyze.' };
     }
-    const record = await parseAnalysisRecord(result.content, { methodId: 'abundance-clr-nmf' });
+    const record = await parseAnalysisRecord(result.content);
     if (record.resultId !== result.identity) throw new Error('Worker result identity differs from its record.');
     const dataset = validateAbundanceDataset(record.inputs[0].data);
+    if (record.method.id === ABUNDANCE_COMPARISON_METHOD.id) {
+      if (record.method.version !== ABUNDANCE_COMPARISON_METHOD.version) throw new Error('Unsupported community comparison method version.');
+      return { accepted: { dataset, record }, options: resolveAbundanceOptions(dataset),
+        notice: result.verified ? 'Verified community comparison: freshly recomputed evidence matches.' : 'Community comparison complete. Press 4 to inspect distances and the group test.' };
+    }
+    if (record.method.id !== 'abundance-clr-nmf') throw new Error('Unsupported abundance analysis method.');
     const options = resolveAbundanceOptions(dataset, record.parameters as Partial<AbundanceOptions>);
     if (record.method.version !== abundanceAnalysisMethod(dataset, options).version) throw new Error('Abundance method version does not match its dataset and pairing design.');
     return { accepted: { dataset, record }, options,
@@ -440,6 +464,18 @@ export class AbundanceWorkspace {
       parameters: JSON.stringify(options) };
     return this.task(async (signal, report) => {
       const result = await this.execute(job, signal, report);
+      checkAbort(signal);
+      return this.accepted(result);
+    });
+  };
+  compare = (parameters: string): Promise<void> => {
+    const prior = this.snapshot.accepted;
+    if (!prior) { this.publish({ error: 'Load a dataset before comparing communities.' }); return Promise.resolve(); }
+    return this.task(async (signal, report) => {
+      requireText(parameters, PARAMETER_LIMIT, 'Community comparison parameters');
+      const options = resolveAbundanceComparisonOptions(JSON.parse(parameters));
+      const result = await this.execute({ operation: 'compare', input: { name: prior.dataset.name, text: serializeAbundanceDataset(prior.dataset) },
+        parameters: JSON.stringify(options) }, signal, report);
       checkAbort(signal);
       return this.accepted(result);
     });

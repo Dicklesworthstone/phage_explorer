@@ -5,12 +5,14 @@ import TextInput from 'ink-text-input';
 import { TerminalSizeGate, useOverlayWidth, readTerminalSize, MIN_COLUMNS, MIN_ROWS } from './terminal-size';
 import { AbundanceWorkspace, abundanceTerminalLabel } from '../commands/abundance';
 import { describeAbundanceMissingness, type AbundanceAnalysis, type AbundanceAssociation } from '../../../core/src/analysis/abundance';
+import { ABUNDANCE_COMPARISON_METHOD, type AbundanceComparisonResult } from '../../../core/src/analysis/abundance-comparison';
 
-type Prompt = 'open' | 'metadata' | 'parameters' | 'export dataset' | 'export analysis';
-const PROMPT_KEYS = new Map<string, Prompt>([['o', 'open'], ['m', 'metadata'], ['p', 'parameters'], ['e', 'export analysis'], ['d', 'export dataset']]);
+type Prompt = 'open' | 'metadata' | 'parameters' | 'comparison' | 'export dataset' | 'export analysis';
+const PROMPT_KEYS = new Map<string, Prompt>([['o', 'open'], ['m', 'metadata'], ['p', 'parameters'], ['g', 'comparison'], ['e', 'export analysis'], ['d', 'export dataset']]);
 const PROMPTS: Record<Prompt, string> = {
   open: 'Dataset or saved-analysis file', metadata: 'Sample metadata file', parameters: 'Parameter JSON (partial object allowed)',
   'export dataset': 'New dataset export file', 'export analysis': 'New analysis export file',
+  comparison: 'Community parameters JSON: {} for distances, or {"groupField":"habitat","permutationBlock":null,"seed":42}',
 };
 
 export function AbundanceView({ workspace, initialPath }: { workspace: AbundanceWorkspace; initialPath?: string }): React.ReactElement {
@@ -20,14 +22,15 @@ export function AbundanceView({ workspace, initialPath }: { workspace: Abundance
   const [input, setInput] = useState('');
   const [page, setPage] = useState(0);
   const [taxon, setTaxon] = useState(0);
-  const [tab, setTab] = useState<'pairs' | 'profiles' | 'coverage'>('pairs');
+  const [tab, setTab] = useState<'pairs' | 'profiles' | 'coverage' | 'comparison'>('pairs');
   const { exit } = useApp(), { stdout } = useStdout();
   const width = useOverlayWidth(110);
   const pageSize = Math.max(2, Math.min(12, (readTerminalSize(stdout).rows ?? 24) - 17));
   const record = accepted?.record;
-  const pairs = (record?.fields.associations.value ?? []) as unknown as AbundanceAssociation[];
-  const factors = record?.fields.factors.value as unknown as { profiles: AbundanceAnalysis['profiles']; nmf: AbundanceAnalysis['nmfResult'] } | undefined;
-  const coverage = record?.fields.coverage.value as unknown as { taxa: string[]; samples: string[]; diagnostics: AbundanceAnalysis['diagnostics'] } | undefined;
+  const pairs = (record?.fields.associations?.value ?? []) as unknown as AbundanceAssociation[];
+  const factors = record?.fields.factors?.value as unknown as { profiles: AbundanceAnalysis['profiles']; nmf: AbundanceAnalysis['nmfResult'] } | undefined;
+  const coverage = record?.fields.coverage?.value as unknown as { taxa: string[]; samples: string[]; diagnostics: AbundanceAnalysis['diagnostics'] } | undefined;
+  const comparison = record?.method.id === ABUNDANCE_COMPARISON_METHOD.id ? record.fields.comparison.value as unknown as AbundanceComparisonResult : null;
   const profile = factors?.profiles[taxon];
   const permutationDesign = coverage?.diagnostics.permutationDesign;
   const observations = accepted ? describeAbundanceMissingness(accepted.dataset) : null;
@@ -53,7 +56,32 @@ export function AbundanceView({ workspace, initialPath }: { workspace: Abundance
     ...observations.observedZeroTaxa.map(id => 'Taxon with only observed zeros: ' + id),
     ...observations.excludedCompleteSamples.map(id => 'Complete but empty sample excluded: ' + id),
   ] : [];
-  const pageCount = Math.max(1, Math.ceil((tab === 'coverage' ? sourceLines.length : pairs.length) / pageSize));
+  const number = (value: number | null) => value === null ? 'unavailable' : value.toPrecision(6);
+  const comparisonLines = comparison ? [
+    `Sample-relative composition: ${comparison.samples.length} samples, ${comparison.taxa.length} taxa; no imputation or pseudocount.`,
+    `Hellinger PERMANOVA: ${comparison.test.status}. ${comparison.test.reason ?? ''}`,
+    `Grouping=${comparison.options.groupField ?? 'none'}; block=${comparison.options.permutationBlock ?? 'unrestricted'}; seed=${comparison.options.seed}`,
+    `SS total=${number(comparison.test.totalSS)}; within=${number(comparison.test.withinSS)}; between=${number(comparison.test.betweenSS)}`,
+    `df between=${comparison.test.betweenDf ?? 'unavailable'}; within=${comparison.test.withinDf ?? 'unavailable'}`,
+    `Pseudo-F=${number(comparison.test.pseudoF)}; R2=${number(comparison.test.rSquared)}; p=${number(comparison.test.pvalue)}`,
+    ...(comparison.permutation ? [`${comparison.permutation.mode}: ${comparison.permutation.used} evaluated / ${comparison.permutation.assignmentsPossible} possible distinct label assignments.`] : []),
+    'Group dispersion can affect inference. Centroid distances are descriptive, not a PERMDISP test.',
+    ...comparison.groups.map(group => `Group ${JSON.stringify(group.value)}: n=${group.samples.length}; mean centroid distance=${number(group.meanDistanceToCentroid)}`),
+    ...comparison.assignments.map(row => `${row.sample}: group=${JSON.stringify(row.group)}; block=${JSON.stringify(row.block)}; centroid distance=${number(row.distanceToCentroid)}`),
+    ...comparison.exclusions.samples.map(row => `Excluded ${row.id}: ${row.reason}`),
+    ...comparison.warnings,
+    'Sample pairs: Bray-Curtis(relative) and Hellinger. Full matrices are in the saved record.',
+  ] : [];
+  const comparisonLength = comparisonLines.length + (comparison ? comparison.samples.length * (comparison.samples.length - 1) / 2 : 0);
+  const comparisonLine = (index: number): string => {
+    if (index < comparisonLines.length) return comparisonLines[index];
+    if (!comparison) return '';
+    let pair = index - comparisonLines.length, i = 0;
+    while (pair >= comparison.samples.length - i - 1) { pair -= comparison.samples.length - i - 1; i++; }
+    const j = i + 1 + pair;
+    return `${comparison.samples[i]} / ${comparison.samples[j]}: Bray-Curtis=${number(comparison.distances.brayCurtis[i][j])}; Hellinger=${number(comparison.distances.hellinger[i][j])}`;
+  };
+  const pageCount = Math.max(1, Math.ceil((tab === 'coverage' ? sourceLines.length : tab === 'comparison' ? comparisonLength : pairs.length) / pageSize));
   const currentPage = Math.min(page, pageCount - 1);
   const safe = abundanceTerminalLabel;
 
@@ -62,7 +90,7 @@ export function AbundanceView({ workspace, initialPath }: { workspace: Abundance
     if (initialPath && !workspace.getSnapshot().accepted) void workspace.load(initialPath);
     return workspace.deactivate;
   }, [workspace, initialPath]);
-  useEffect(() => { setPage(0); setTaxon(0); }, [accepted]);
+  useEffect(() => { setPage(0); setTaxon(0); setTab(accepted?.record?.method.id === ABUNDANCE_COMPARISON_METHOD.id ? 'comparison' : 'pairs'); }, [accepted]);
   useEffect(() => { setPage(0); }, [tab]);
   useInput((key, info) => {
     if (publishing) return; // Do not truncate an already-authorized export.
@@ -83,6 +111,7 @@ export function AbundanceView({ workspace, initialPath }: { workspace: Abundance
     if (key === '1') setTab('pairs');
     if (key === '2') setTab('profiles');
     if (key === '3') setTab('coverage');
+    if (key === '4') setTab('comparison');
     if (info.rightArrow || key === 'l') setPage(Math.min(currentPage + 1, pageCount - 1));
     if (info.leftArrow || key === 'h') setPage(Math.max(0, currentPage - 1));
     if (info.downArrow || key === 'j') setTaxon(Math.min(taxon + 1, (factors?.profiles.length ?? 1) - 1));
@@ -93,11 +122,12 @@ export function AbundanceView({ workspace, initialPath }: { workspace: Abundance
     setPrompt(null); setInput('');
     if (!action) return;
     if (action === 'parameters') workspace.setParameters(value);
+    else if (action === 'comparison') void workspace.compare(value);
     else if (action === 'open') void workspace.load(value);
     else if (action === 'metadata') void workspace.attachMetadata(value);
     else void workspace.save(value, action === 'export dataset' ? 'dataset' : 'analysis');
   };
-  const changed = record && options && (Object.entries(options).some(([key, value]) => record.parameters[key] !== value) ||
+  const changed = !comparison && record && options && (Object.entries(options).some(([key, value]) => record.parameters[key] !== value) ||
     Object.keys(record.parameters).some(key => !Object.hasOwn(options, key)));
   const title = useMemo(() => accepted ? safe(accepted.dataset.name) : 'No dataset loaded', [accepted]);
 
@@ -108,14 +138,14 @@ export function AbundanceView({ workspace, initialPath }: { workspace: Abundance
     <Text wrap="truncate-end" color={error ? 'red' : busy ? 'yellow' : undefined}>{safe(error ?? (busy ? phase : notice ?? 'Ready'))}</Text>
     <Text wrap="truncate-end">{record ? `Accepted result: ${record.resultId}` : 'No accepted analysis yet.'}</Text>
     <Text wrap="truncate-end">{options ? `Draft: seed=${options.seed}, pseudocount=${options.pseudocount}, factors=${options.numNiches}, permutations=${options.permutations}, block=${safe(options.permutationBlock ?? 'unrestricted')}` : 'Parameters become available after loading.'}</Text>
-    <Text color={changed ? 'yellow' : undefined}>{changed ? 'Unsubmitted parameter edits. Exports still contain the previous accepted result.' : 'Exploratory CLR associations and NMF factors, not ecological interactions.'}</Text>
+    <Text color={changed ? 'yellow' : undefined}>{changed ? 'Unsubmitted parameter edits. Exports still contain the previous accepted result.' : comparison ? 'Accepted community comparison. CLR parameter draft above is separate; exports retain this comparison.' : 'Exploratory CLR associations and NMF factors, not ecological interactions.'}</Text>
     {prompt ? <Box flexDirection="column"><Text>{PROMPTS[prompt]} (Enter accepts, Esc cancels)</Text>
       <TextInput value={input} onChange={value => setInput(safe(value).slice(0, 8192))} onSubmit={submit} />
     </Box> : <>
-      <Text>[o] Open/verify  [m] Metadata  [p] Parameters  [Enter/a] Analyze</Text>
+      <Text>[o] Open/verify  [m] Metadata  [p] CLR parameters  [Enter/a] CLR/NMF  [g] Compare communities</Text>
       <Text>[e] Export result  [d] Export dataset  [c] Cancel  [q] Quit</Text>
     </>}
-    <Text>[1] Pair statistics  [2] Taxon factors/habitats  [3] Source/coverage</Text>
+    <Text>[1] Pair statistics  [2] Taxon factors/habitats  [3] Source/coverage  [4] Communities</Text>
     {tab === 'pairs' ? <>
       <Text>Pairs {pairs.length ? currentPage + 1 : 0}/{pairs.length ? pageCount : 0} · ←/→ or h/l</Text>
       {pairs.slice(currentPage * pageSize, (currentPage + 1) * pageSize).map((pair, i) => <Text key={i} wrap="truncate-end">
@@ -129,6 +159,11 @@ export function AbundanceView({ workspace, initialPath }: { workspace: Abundance
       {profile?.habitats.slice(0, pageSize).map(h => <Text key={h.habitat} wrap="truncate-end">{safe(h.habitat)} · n={h.samples} · mean={(100 * h.meanRelativeAbundance).toFixed(4)}%</Text>)}
       {!!profile && profile.habitats.length === 0 && <Text>No matching habitat metadata.</Text>}
       {!!profile && profile.habitats.length > pageSize && <Text>More habitat groups are available in the complete exported record.</Text>}
+    </> : tab === 'comparison' ? <>
+      <Text>Community comparison {currentPage + 1}/{pageCount} · ←/→ or h/l</Text>
+      {Array.from({ length: Math.max(0, Math.min(pageSize, comparisonLength - currentPage * pageSize)) }, (_, i) =>
+        <Text key={i} wrap="truncate-end">{safe(comparisonLine(currentPage * pageSize + i))}</Text>)}
+      {!comparison && <Text>Press g to compare communities or open a saved community comparison.</Text>}
     </> : <>
       <Text>Source/coverage {currentPage + 1}/{pageCount} · ←/→ or h/l</Text>
       {sourceLines.slice(currentPage * pageSize, (currentPage + 1) * pageSize).map((line, i) =>

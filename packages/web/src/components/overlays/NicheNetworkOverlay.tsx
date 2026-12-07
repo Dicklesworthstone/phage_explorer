@@ -13,6 +13,7 @@ import { AbundanceSession } from '../../workers/AbundanceSession';
 import type { AbundanceRequest } from '../../workers/abundance-runtime';
 import { SavedResearchPanel } from './SavedResearchPanel';
 import { replaySavedResearch } from '../../db/research-storage';
+import { AbundanceComparisonPanel } from './AbundanceComparisonPanel';
 
 type NumericOption = Exclude<keyof AbundanceOptions, 'includeNegative' | 'permutationBlock'>;
 type Draft = Record<NumericOption, string> & { includeNegative: boolean; permutationBlock: string };
@@ -134,7 +135,7 @@ export function NicheNetworkOverlay(): React.ReactElement | null {
     } catch (cause) { setFileError(cause instanceof Error ? cause.message : 'Could not export abundance data.'); }
   };
 
-  return <Overlay id="nicheNetwork" title="ABUNDANCE ASSOCIATIONS & NICHE FACTORS" size="xl"
+  return <Overlay id="nicheNetwork" title="COMMUNITY COMPARISONS, ASSOCIATIONS & NICHE FACTORS" size="xl"
     provenanceBadge={<span data-testid="abundance-header-source" style={{ fontSize: '.75rem', color: colors.textDim }}
       title="Input provenance applies to the accepted dataset. Statistical associations are not measured ecological interactions.">
       {!accepted ? 'No input data' : accepted.dataset.source.kind === 'demo' ? 'Synthetic example' : 'User-supplied local data'}
@@ -233,6 +234,7 @@ export function NicheNetworkOverlay(): React.ReactElement | null {
           <input type="file" accept=".csv,.tsv,.json,text/csv,text/tab-separated-values,application/json" disabled={loading}
             onChange={event => { const file = event.currentTarget.files?.[0]; event.currentTarget.value = ''; loadFile(file, true); }} />
         </label>
+        <AbundanceComparisonPanel accepted={accepted} disabled={loading} run={session.run} />
         {draft && <form onSubmit={event => { event.preventDefault(); setFileError(null);
           void session.run({ kind: 'analyze', dataset: accepted.dataset, options: fromDraft(draft) }); }}>
           <fieldset disabled={loading} style={{ padding: '.75rem', border: `1px solid ${colors.borderLight}` }}>

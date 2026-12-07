@@ -3,6 +3,8 @@ import { parseAbundanceDataset, validateAbundanceDataset, importAbundanceMetadat
   analyzeAbundanceDataset, createAbundanceAnalysisRecord, replayAbundanceAnalysis,
   type AbundanceDataset, type AbundanceOptions, type AbundanceAnalysis } from '../../../core/src/analysis/abundance';
 import { createSeededRng, generateDemoAbundanceTable } from '../../../core/src/analysis/metagenomic-niche';
+import { ABUNDANCE_COMPARISON_METHOD, analyzeAbundanceComparison, createAbundanceComparisonRecord, replayAbundanceComparison,
+  type AbundanceComparisonOptions, type AbundanceComparisonResult } from '../../../core/src/analysis/abundance-comparison';
 import type { AnalysisRecord } from '../../../core/src/analysis-result';
 
 export type AbundanceRequest =
@@ -11,6 +13,7 @@ export type AbundanceRequest =
   | { kind: 'source'; dataset: AbundanceDataset; source: AbundanceDataset['source'];
       units: AbundanceDataset['units']; normalization?: AbundanceDataset['normalization']; options: Partial<AbundanceOptions> }
   | { kind: 'analyze'; dataset: AbundanceDataset; options: Partial<AbundanceOptions> }
+  | { kind: 'compare'; dataset: AbundanceDataset; options: Partial<AbundanceComparisonOptions> }
   | { kind: 'demo'; seed: number };
 export interface AbundanceWorkResult {
   dataset: AbundanceDataset;
@@ -18,6 +21,7 @@ export interface AbundanceWorkResult {
   analysis: AbundanceAnalysis | null;
   record: AnalysisRecord | null;
   verified: boolean;
+  comparison?: AbundanceComparisonResult;
 }
 export type AbundanceWorkerMessage =
   | { kind: 'progress'; phase: string }
@@ -37,6 +41,11 @@ export async function executeAbundanceRequest(request: AbundanceRequest, progres
     const text = request.content.replace(/^\uFEFF/, '');
     if (text.trimStart().startsWith('{') && JSON.parse(text).format === 'phage-explorer-analysis') {
       progress('Validating and recomputing saved abundance analysis');
+      if (JSON.parse(text).method?.id === ABUNDANCE_COMPARISON_METHOD.id) {
+        const replay = await replayAbundanceComparison(text);
+        return { dataset: replay.dataset, options: resolveAbundanceOptions(replay.dataset), analysis: null,
+          comparison: replay.result, record: replay.record, verified: true };
+      }
       const replay = await replayAbundanceAnalysis(text);
       return { dataset: replay.dataset, options: replay.result.options, analysis: replay.result, record: replay.record, verified: true };
     }
@@ -60,6 +69,13 @@ export async function executeAbundanceRequest(request: AbundanceRequest, progres
       source: { kind: 'demo', description: 'Explicitly selected synthetic community; not measurements of the selected phage.', reference: null },
       table: generateDemoAbundanceTable(12, 16, 3, createSeededRng(`abundance-example:${request.seed}`)), metadata: [] });
     options = { seed: request.seed };
+  } else if (request.kind === 'compare') {
+    dataset = validateAbundanceDataset(request.dataset);
+    progress('Computing sample distances and the declared Hellinger group comparison');
+    const comparison = analyzeAbundanceComparison(dataset, request.options);
+    progress('Binding exact samples, metadata and permutation design to the result');
+    const record = await createAbundanceComparisonRecord(dataset, comparison);
+    return { dataset, options: resolveAbundanceOptions(dataset), analysis: null, comparison, record, verified: false };
   } else if (request.kind === 'analyze') {
     dataset = validateAbundanceDataset(request.dataset);
     progress('Computing sample-wise CLR, permutation tests and NMF factors');

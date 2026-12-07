@@ -9,6 +9,8 @@ import { parseAbundanceCommand, executeAbundanceJob, runAbundanceJob, readAbunda
 import { parseAbundanceDataset, analyzeAbundanceDataset, createAbundanceAnalysisRecord,
   replayAbundanceAnalysis } from '../../../core/src/analysis/abundance';
 import { createAnalysisRecord, parseAnalysisRecord, serializeAnalysisRecord, type AnalysisJson } from '../../../core/src/analysis-result';
+import { analyzeAbundanceComparison, createAbundanceComparisonRecord, replayAbundanceComparison,
+  type AbundanceComparisonResult } from '../../../core/src/analysis/abundance-comparison';
 
 const text = 'taxon,S1,S2,S3\nA,1,4,16\nB,16,4,1\n';
 const options = { pseudocount: 0, numNiches: 1, permutations: 19, seed: 0, qvalueThreshold: 1 };
@@ -35,6 +37,7 @@ const missing = async (path: string) => assert.equal(await lstat(path).then(() =
       { operation: 'analyze', input: '-', metadata: 'metadata.csv', parameters: 'p.json', output: undefined });
     assert.equal(parseAbundanceCommand(['inspect', 'input.csv'])?.operation, 'inspect');
     assert.equal(parseAbundanceCommand(['replay', 'saved.json'])?.operation, 'replay');
+    assert.equal(parseAbundanceCommand(['compare', 'input.csv', '--params', 'comparison.json'])?.operation, 'compare');
   });
   it('rejects unknown commands/options, missing inputs and ambiguous stdin use', () => {
     for (const args of [['run', 'input'], ['analyze'], ['analyze', ' '], ['analyze', 'a', 'b'],
@@ -75,6 +78,32 @@ const missing = async (path: string) => assert.equal(await lstat(path).then(() =
     assert.equal(replay.verified, true);
     assert.equal(replay.identity, browser.resultId);
     assert.equal((await replayAbundanceAnalysis(terminal.content)).record.resultId, browser.resultId);
+  });
+  it('compares communities through the headless worker and preserves exact browser replay identity', async () => {
+    const text = 'taxon,S1,S2,S3,S4\nA,4,3,1,0\nB,0,1,3,4';
+    const metadata = 'sampleId,group\nS4,B\nS2,A\nS1,A\nS3,B';
+    const parameters = JSON.stringify({ groupField: 'group', seed: 0 });
+    const command: AbundanceJob = { operation: 'compare', input: { name: 'community.csv', text }, metadata, parameters };
+    const terminal = await executeAbundanceJob(command);
+    const restored = await replayAbundanceComparison(terminal.content);
+    assert.equal(restored.result.test.pvalue, 1 / 3); assert.equal(restored.result.permutation!.used, 6);
+    const browser = await createAbundanceComparisonRecord(restored.dataset, analyzeAbundanceComparison(restored.dataset, restored.result.options));
+    assert.equal(terminal.content, serializeAnalysisRecord(browser));
+    const replay = await executeAbundanceJob({ operation: 'replay', input: { name: 'browser.json', text: serializeAnalysisRecord(browser) } });
+    assert.equal(replay.verified, true); assert.equal(replay.identity, browser.resultId);
+    const threaded = await runAbundanceJob(command);
+    assert.equal(threaded.content, terminal.content);
+    const changed = structuredClone(browser);
+    (changed.fields.comparison.value as unknown as AbundanceComparisonResult).test.pvalue = 0;
+    const forged = await createAnalysisRecord(changed);
+    await assert.rejects(executeAbundanceJob({ operation: 'replay', input: { name: 'forged.json', text: serializeAnalysisRecord(forged) } }), /differs/);
+  });
+  it('keeps comparison distance-only inputs useful and rejects incomplete or incompatible parameters', async () => {
+    const comparison: AbundanceJob = { operation: 'compare', input: { name: 'two.csv', text: 'taxon,S1,S2\nA,4,3\nB,0,1' } };
+    const result = await executeAbundanceJob(comparison);
+    assert.equal((await replayAbundanceComparison(result.content)).result.test.status, 'not-requested');
+    await assert.rejects(executeAbundanceJob({ ...comparison, parameters: '{"pseudocount":1}' }), /only groupField/);
+    await assert.rejects(executeAbundanceJob({ ...comparison, parameters: '{"groupField":"missing"}' }), /missing/);
   });
   it('preserves real habitat means rather than assigning the same habitats to every taxon', async () => {
     const result = await executeAbundanceJob({ ...job, metadata: 'sampleId,habitat\nS3,soil\nS1,gut\n' });

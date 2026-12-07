@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseAnalysisRecord } from '../../../core/src/analysis-result';
+import type { AbundanceComparisonResult } from '../../../core/src/analysis/abundance-comparison';
 
 const entry = fileURLToPath(new URL('../index.tsx', import.meta.url));
 const worker = fileURLToPath(new URL('../workers/abundance-worker.ts', import.meta.url));
@@ -92,6 +93,23 @@ describe('abundance source CLI and standalone worker packaging', () => {
     }
   }, 15000);
 
+  it('routes community comparisons through the real CLI with source metadata, blocked inference and verified replay', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'phage-community-cli-'));
+    const parameters = join(dir, 'parameters.json'), metadata = join(dir, 'groups.csv');
+    await writeFile(parameters, '{"groupField":"habitat","permutationBlock":"batch","seed":0}', { flag: 'wx' });
+    await writeFile(metadata, 'sampleId,habitat,batch\nS3,soil,one\nS1,water,one\nS4,soil,two\nS2,water,two', { flag: 'wx' });
+    const result = await run([process.execPath, entry, 'abundance', 'compare', '-', '--metadata', metadata, '--params', parameters],
+      dir, 'taxon,S1,S2,S3,S4\nA,4,3,1,0\nB,0,1,3,4');
+    assert.equal(result.code, 0, result.stderr);
+    const record = await parseAnalysisRecord(result.stdout);
+    assert.equal(record.method.id, 'abundance-community-permanova'); assert.equal(record.seed, 0);
+    const comparison = record.fields.comparison.value as unknown as AbundanceComparisonResult;
+    assert.equal(comparison.test.pvalue, .5); assert.equal(comparison.permutation!.used, 4);
+    assert.deepEqual(comparison.assignments.map(row => row.group), ['water', 'water', 'soil', 'soil']);
+    const replay = await run([process.execPath, entry, 'abundance', 'replay', '-'], dir, result.stdout);
+    assert.equal(replay.code, 0, replay.stderr); assert.equal(replay.stdout, result.stdout);
+  }, 30000);
+
   it('embeds the worker in a two-stage executable and runs it from a directory with no source files', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'phage-abundance-compiled-'));
     const fixture = join(dir, 'abundance-entry.ts');
@@ -110,5 +128,12 @@ describe('abundance source CLI and standalone worker packaging', () => {
     const replay = await run([binary, 'replay', '-'], elsewhere, result.stdout);
     assert.equal(replay.code, 0, replay.stderr);
     assert.equal((await parseAnalysisRecord(replay.stdout)).resultId, parsed.resultId);
+    const compared = await run([binary, 'compare', '-'], elsewhere, text);
+    assert.equal(compared.code, 0, compared.stderr);
+    const community = await parseAnalysisRecord(compared.stdout);
+    assert.equal(community.method.id, 'abundance-community-permanova');
+    assert.equal((community.fields.comparison.value as unknown as AbundanceComparisonResult).distances.hellinger.length, 3);
+    const comparisonReplay = await run([binary, 'replay', '-'], elsewhere, compared.stdout);
+    assert.equal(comparisonReplay.code, 0, comparisonReplay.stderr); assert.equal(comparisonReplay.stdout, compared.stdout);
   }, 120000);
 });

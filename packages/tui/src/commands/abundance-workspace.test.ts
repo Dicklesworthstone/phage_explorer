@@ -21,6 +21,28 @@ const localExecutor: typeof runAbundanceJob = (request, _signal, report) => exec
 const virtualRead: typeof readAbundanceFile = async () => text;
 
 describe('interactive terminal abundance workspace', () => {
+  it('compares imported communities, saves/replays their exact result and preserves it after invalid designs', async () => {
+    const counts = 'taxon,S1,S2,S3,S4\nA,4,3,1,0\nB,0,1,3,4';
+    let saved = '';
+    const workspace = new AbundanceWorkspace(localExecutor, async path => path === 'saved.json' ? saved :
+      path === 'metadata.csv' ? 'sampleId,habitat,batch\nS3,soil,one\nS1,water,one\nS4,soil,two\nS2,water,two' : counts);
+    await workspace.load('community.csv'); await workspace.attachMetadata('metadata.csv');
+    await workspace.compare('{"groupField":"habitat","permutationBlock":"batch","seed":0}');
+    const accepted = workspace.getSnapshot().accepted!;
+    assert.equal(workspace.getSnapshot().error, null); assert.equal(accepted.record!.method.id, 'abundance-community-permanova');
+    const value = accepted.record!.fields.comparison.value as { test: { pvalue: number } };
+    assert.equal(value.test.pvalue, .5);
+    saved = serializeAnalysisRecord(accepted.record!); await workspace.load('saved.json');
+    assert.equal(workspace.getSnapshot().accepted!.record!.resultId, accepted.record!.resultId);
+    assert.match(workspace.getSnapshot().notice!, /Verified community comparison/);
+    const prior = workspace.getSnapshot().accepted;
+    await workspace.compare('{"groupField":"missing"}');
+    assert.match(workspace.getSnapshot().error!, /missing/); assert.strictEqual(workspace.getSnapshot().accepted, prior);
+    const output = join(await directory(), 'community.json'); await workspace.save(output, 'analysis');
+    assert.equal((await parseAnalysisRecord(await readFile(output, 'utf8'))).resultId, accepted.record!.resultId);
+    await workspace.attachMetadata('metadata.csv'); assert.equal(workspace.getSnapshot().accepted!.record, null);
+    workspace.deactivate();
+  });
   it('loads and explicitly analyzes with the submitted parameter snapshot', async () => {
     const workspace = new AbundanceWorkspace(localExecutor, virtualRead);
     await workspace.load('private.csv');

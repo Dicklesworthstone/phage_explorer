@@ -2717,6 +2717,52 @@ each, other snapshot kinds retain their 10 MiB limit, and all kinds share the
 existing 64 MiB / 64-snapshot quota. Archives include private inputs and full
 results. Saving is local to the browser profile and does not upload or sync them.
 
+### Compare measured sample communities
+
+The **Abundance Associations & Niche Factors** workspace includes **Compare
+sample communities**. Import your taxa-by-sample abundance table, attach metadata
+by `sampleId`, and compute full sample-relative Bray–Curtis and Hellinger distance
+matrices. Selecting a metadata grouping field adds a one-way Hellinger PERMANOVA
+with sums of squares, degrees of freedom, pseudo-F, R² and a permutation p-value.
+Distances can also be calculated without a grouping hypothesis.
+
+The method uses complete, nonempty samples and requires at least two samples in
+each of at least two groups for inference. It records every exclusion, retains
+observed zeros, and does not impute missing abundance. Hellinger uses square-root
+relative abundances with distance range 0 to √2; Bray–Curtis is descriptive and
+uses sample-relative abundances. These distances do not measure absolute abundance.
+
+Put the comparison design in a JSON file such as `community-parameters.json`:
+
+```json
+{ "groupField": "habitat", "permutationBlock": null, "permutations": 199, "seed": 42 }
+```
+
+```bash
+phage-explorer abundance compare counts.tsv --metadata samples.tsv \
+  --params community-parameters.json --output community-comparison.json
+phage-explorer abundance replay community-comparison.json \
+  --output verified-community.json
+phage-explorer workflow replay-experiment --input community-comparison.json \
+  --format tsv --output complete-community-evidence.tsv
+```
+
+Set `permutationBlock` to a metadata field only when group labels are exchangeable
+within those declared blocks. Each block keeps its group counts. Small designs
+enumerate all distinct label assignments; larger designs use seeded sampling
+with the observed-assignment correction. Missing selected group/block metadata
+is rejected. No variation, no residual variation, or no distinct permitted
+assignment produces an unavailable test rather than a misleading p-value.
+Differences in group dispersion can influence PERMANOVA; centroid-distance
+summaries accompany the result, and the test does not establish a causal effect.
+
+The browser offers paginated distance tables, complete JSON/TSV exports and
+verified local abundance snapshots. In `phage-explorer abundance view`, press
+**g** to enter community parameters and **4** to inspect comparisons. Standalone
+research replay recomputes the full source-bound result. TSV retains both full
+distance matrices, original observations, group/block assignments, metadata,
+attribution and exclusions. Existing CLR/NMF analysis remains separately available.
+
 ### Analyze abundance within declared study blocks
 
 The **Abundance Associations & Niche Factors** workspace can restrict association

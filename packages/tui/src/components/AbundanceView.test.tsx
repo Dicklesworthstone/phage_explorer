@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { AbundanceView } from './AbundanceView';
 import { AbundanceWorkspace, abundanceTerminalLabel } from '../commands/abundance';
 import { parseAnalysisRecord } from '../../../core/src/analysis-result';
+import { parseAbundanceDataset, importAbundanceMetadata, serializeAbundanceDataset } from '../../../core/src/analysis/abundance';
 
 async function until(check: () => boolean, description: string): Promise<void> {
   const start = Date.now();
@@ -86,5 +87,41 @@ it('real Ink keyboard workflow analyzes, edits, inspects, exports and verifies w
     assert.equal(exited, false, 'the letter q inside a path must not quit the workspace');
     await key('\x1b'); await key('q'); await exit;
     assert.equal(exited, true);
+  } finally { app.unmount(); workspace.deactivate(); input.end(); }
+}, 30000);
+
+it('real Ink community comparison imports metadata, computes, paginates, exports and replays', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'phage-community-ink-'));
+  const inputFile = join(dir, 'community.json'), outputFile = join(dir, 'comparison.json');
+  const counts = parseAbundanceDataset('taxon,S1,S2,S3,S4\nA,4,3,1,0\nB,0,1,3,4', 'Measured community');
+  const dataset = importAbundanceMetadata('sampleId,habitat\nS3,soil\nS1,water\nS4,soil\nS2,water', counts);
+  await writeFile(inputFile, serializeAbundanceDataset(dataset), { flag: 'wx' });
+  const input = new PassThrough();
+  Object.assign(input, { isTTY: true, setRawMode: () => input, ref: () => input, unref: () => input });
+  let frames = '';
+  const output = new Writable({ write(chunk, _encoding, done) { frames += abundanceTerminalLabel(chunk.toString()); done(); } });
+  Object.assign(output, { columns: 120, rows: 32, isTTY: false });
+  const workspace = new AbundanceWorkspace();
+  const app = render(<AbundanceView workspace={workspace} initialPath={inputFile} />, {
+    stdin: input as unknown as NodeJS.ReadStream, stdout: output as unknown as NodeJS.WriteStream,
+    stderr: output as unknown as NodeJS.WriteStream, debug: true, exitOnCtrlC: false, patchConsole: false,
+  });
+  const key = async (value: string) => { input.write(value); await new Promise(resolve => setTimeout(resolve, 30)); };
+  try {
+    await until(() => !!workspace.getSnapshot().accepted && !workspace.getSnapshot().busy, 'community input load');
+    await until(() => frames.includes('Dataset loaded.'), 'community load render');
+    await key('g'); await until(() => frames.includes('Community parameters JSON'), 'comparison prompt');
+    await key('{"groupField":"habitat","seed":0}'); await key('\r');
+    await until(() => workspace.getSnapshot().accepted?.record?.method.id === 'abundance-community-permanova' && !workspace.getSnapshot().busy, 'community inference');
+    const record = workspace.getSnapshot().accepted!.record!;
+    await until(() => frames.includes('p=0.333333'), 'accepted test render');
+    await key('l'); await key('l');
+    await until(() => frames.includes('Bray-Curtis='), 'distance pair pagination');
+    await key('e'); await key(outputFile); await key('\r');
+    await until(() => !!workspace.getSnapshot().notice?.startsWith('Saved analysis') && !workspace.getSnapshot().busy, 'comparison export');
+    assert.equal((await parseAnalysisRecord(await readFile(outputFile, 'utf8'))).resultId, record.resultId);
+    await key('o'); await key(outputFile); await key('\r');
+    await until(() => !!workspace.getSnapshot().notice?.startsWith('Verified community comparison') && !workspace.getSnapshot().busy, 'comparison replay');
+    assert.equal(workspace.getSnapshot().accepted!.record!.resultId, record.resultId);
   } finally { app.unmount(); workspace.deactivate(); input.end(); }
 }, 30000);

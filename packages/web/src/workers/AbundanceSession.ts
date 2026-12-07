@@ -62,7 +62,7 @@ export class AbundanceSession {
           else if (message.kind === 'result') {
             this.publish({ accepted: message.result, notice: message.result.verified
               ? 'Verified replay: recomputed values and complete analysis identity match.'
-              : message.result.analysis ? 'Analysis complete. Display and exports use these submitted parameters.'
+              : message.result.analysis || message.result.comparison ? 'Analysis complete. Display and exports use these submitted parameters.'
               : 'Dataset loaded. Review the parameters, then run the analysis.' });
             accepted = true;
             resolve();

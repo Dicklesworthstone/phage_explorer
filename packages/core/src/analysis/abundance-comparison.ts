@@ -64,7 +64,7 @@ export function resolveAbundanceComparisonOptions(value: unknown = {}): Abundanc
   }
   const result = { groupField: null, permutationBlock: null, permutations: 199, seed: 42, ...value };
   for (const field of ['groupField', 'permutationBlock'] as const) {
-    const item = result[field];
+    const item: unknown = result[field];
     if (item !== null && (typeof item !== 'string' || !item.trim() || item.length > 512 || /[\u0000-\u001f\u007f-\u009f]/.test(item))) {
       throw new Error(`${field} must be null or an exact nonempty metadata field name.`);
     }

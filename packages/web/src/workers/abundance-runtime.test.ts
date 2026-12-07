@@ -2,7 +2,8 @@ import { describe, it } from 'bun:test';
 import assert from 'node:assert/strict';
 import { executeAbundanceRequest, type AbundanceWorkerMessage, type AbundanceRequest } from './abundance-runtime';
 import { AbundanceSession } from './AbundanceSession';
-import { serializeAnalysisRecord } from '../../../core/src/analysis-result';
+import { createAnalysisRecord, serializeAnalysisRecord } from '../../../core/src/analysis-result';
+import type { AbundanceComparisonResult } from '../../../core/src/analysis/abundance-comparison';
 
 const csv = 'taxon,S1,S2,S3,S4,S5\nA,1,2,4,8,16\nB,1,2,4,8,16\nC,256,64,16,4,1';
 function deferred<T>() {
@@ -28,6 +29,49 @@ class Endpoint {
 const createEndpoint = (endpoint: Endpoint) => endpoint as unknown as Worker;
 
 describe('worker-backed local abundance workflow', () => {
+  it('imports keyed groups, compares communities and freshly replays a saved comparison', async () => {
+    const loaded = await executeAbundanceRequest({ kind: 'import', filename: 'Community.csv',
+      content: 'taxon,S1,S2,S3,S4,EMPTY,MISSING\nA,4,3,1,0,0,\nB,0,1,3,4,0,1' });
+    const attached = await executeAbundanceRequest({ kind: 'metadata', dataset: loaded.dataset, options: {},
+      content: 'sampleId,habitat,batch\nS4,soil,second\nS1,water,first\nS3,soil,first\nS2,water,second' });
+    const computed = await executeAbundanceRequest({ kind: 'compare', dataset: attached.dataset,
+      options: { groupField: 'habitat', permutationBlock: 'batch', seed: 0 } });
+    assert.equal(computed.analysis, null); assert.equal(computed.comparison!.test.pvalue, .5);
+    assert.deepEqual(computed.comparison!.samples, ['S1', 'S2', 'S3', 'S4']);
+    assert.equal(computed.record!.method.id, 'abundance-community-permanova');
+    const restored = await executeAbundanceRequest({ kind: 'import', filename: 'Comparison.json', content: serializeAnalysisRecord(computed.record!) });
+    assert.equal(restored.verified, true); assert.deepEqual(restored.comparison, computed.comparison);
+    assert.equal(restored.record!.resultId, computed.record!.resultId);
+    const replacement = await executeAbundanceRequest({ kind: 'metadata', dataset: restored.dataset, options: {},
+      content: 'sampleId,habitat\nS1,water\nS2,soil\nS3,water\nS4,soil' });
+    assert.equal(replacement.record, null); assert.equal(replacement.comparison, undefined);
+  });
+  it('rejects a rehashed fabricated community test and incomplete design without falling back to a demo', async () => {
+    const loaded = await executeAbundanceRequest({ kind: 'import', filename: 'Community.csv',
+      content: 'taxon,S1,S2,S3,S4\nA,4,3,1,0\nB,0,1,3,4' });
+    await assert.rejects(executeAbundanceRequest({ kind: 'compare', dataset: loaded.dataset, options: { groupField: 'absent' } }), /missing/);
+    const computed = await executeAbundanceRequest({ kind: 'compare', dataset: loaded.dataset, options: {} });
+    const changed = structuredClone(computed.record!);
+    (changed.fields.comparison.value as unknown as AbundanceComparisonResult).distances.brayCurtis[0][1] = .999;
+    const forged = await createAnalysisRecord(changed);
+    await assert.rejects(executeAbundanceRequest({ kind: 'import', filename: 'Fabricated.json', content: serializeAnalysisRecord(forged) }), /differs/);
+    assert.equal(loaded.dataset.source.kind, 'local');
+  });
+  it('keeps an accepted comparison after cancellation and ignores a late cancelled worker result', async () => {
+    const loaded = await executeAbundanceRequest({ kind: 'import', filename: 'Community.csv',
+      content: 'taxon,S1,S2\nA,4,3\nB,0,1' });
+    const comparison = await executeAbundanceRequest({ kind: 'compare', dataset: loaded.dataset, options: {} });
+    const endpoints: Endpoint[] = [];
+    const session = new AbundanceSession(() => { const endpoint = new Endpoint(); endpoints.push(endpoint); return createEndpoint(endpoint); });
+    session.activate();
+    const first = session.run({ kind: 'compare', dataset: loaded.dataset, options: {} });
+    endpoints[0].emit({ kind: 'result', result: comparison }); await first;
+    const second = session.run({ kind: 'demo', seed: 0 }); session.cancel();
+    endpoints[1].emit({ kind: 'result', result: loaded }); await second;
+    assert.equal(session.getSnapshot().accepted!.record!.resultId, comparison.record!.resultId);
+    assert.equal(session.getSnapshot().loading, false); assert.equal(endpoints[1].stopped, true);
+    session.deactivate();
+  });
   it('loads data without computing or changing input provenance', async () => {
     const loaded = await executeAbundanceRequest({ kind: 'import', content: csv, filename: 'Counts.csv' });
     assert.equal(loaded.analysis, null); assert.equal(loaded.record, null);
