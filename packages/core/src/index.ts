@@ -118,6 +118,7 @@ export * from './analysis/codon-pair-adaptation';
 export * from './analysis/codon-reference';
 export * from './analysis/codon-reference-corpus';
 export * from './analysis/codon-pair-reference';
+export * from './analysis/trna-reference';
 
 // Structural Epitope Clash Map / Tail Fiber Host Range Analyzer
 export * from './analysis/tail-fiber-structure';

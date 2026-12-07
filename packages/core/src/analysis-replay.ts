@@ -254,6 +254,11 @@ export async function replayAnalysisRecord(
     const experiment = await replayReferenceCodonPairExperiment(content);
     fresh = experiment.record;
     table = () => exportReferenceCodonPairTable(experiment);
+  } else if (saved.method.id === 'reference-trna-adaptation') {
+    const { replayReferenceTrnaExperiment, exportReferenceTrnaTable } = await import('./analysis/trna-reference');
+    const experiment = await replayReferenceTrnaExperiment(content);
+    fresh = experiment.record;
+    table = () => exportReferenceTrnaTable(experiment);
   } else if (saved.method.id === PERIODICITY_METHOD.id) {
     const { replayPeriodicityRecord, exportPeriodicityTsv } = await import('./analysis/periodicity');
     fresh = (await replayPeriodicityRecord(content)).record;
