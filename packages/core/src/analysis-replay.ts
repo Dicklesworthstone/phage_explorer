@@ -183,6 +183,10 @@ export async function replayAnalysisRecord(
   } else if (saved.method.id === 'abundance-clr-nmf') {
     const { replayAbundanceAnalysis } = await import('./analysis/abundance');
     fresh = (await replayAbundanceAnalysis(content)).record;
+  } else if (saved.method.id === 'abundance-community-permanova') {
+    const { replayAbundanceComparison, exportAbundanceComparisonTsv } = await import('./analysis/abundance-comparison');
+    fresh = (await replayAbundanceComparison(content)).record;
+    table = exportAbundanceComparisonTsv;
   } else if (saved.method.id === PROTEIN_ALIGNMENT_METHOD.id) {
     const { replayProteinAlignmentExperiment, exportProteinAlignmentTsv } = await import('./analysis/tail-fiber-structure');
     fresh = (await replayProteinAlignmentExperiment(content)).record;

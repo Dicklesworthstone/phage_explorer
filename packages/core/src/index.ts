@@ -96,6 +96,7 @@ export * from './analysis/epistasis-evidence';
 // Metagenomic Niche Analysis
 export * from './analysis/metagenomic-niche';
 export * from './analysis/abundance';
+export * from './analysis/abundance-comparison';
 
 // Phylodynamic Trajectory analysis
 export * from './analysis/phylodynamics';

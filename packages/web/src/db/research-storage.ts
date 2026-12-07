@@ -31,7 +31,7 @@ export const RESEARCH_SNAPSHOT_TYPES = {
   'strict-clock': { title: 'strict-clock experiments', format: 'phage-explorer-analysis', methods: ['fixed-root-strict-clock-dating', 'rooted-nj-strict-clock-dating'] },
   skyline: { title: 'conditional skyline experiments', format: 'phage-explorer-analysis', methods: ['conditional-coalescent-skyline'] },
   ancestral: { title: 'ancestral experiments', format: 'phage-explorer-analysis', methods: ['ancestral-jc69', 'ancestral-reversible-dna', 'rooted-nj-ancestral'] },
-  abundance: { title: 'abundance experiments', format: 'phage-explorer-analysis', methods: ['abundance-clr-nmf'] },
+  abundance: { title: 'abundance experiments', format: 'phage-explorer-analysis', methods: ['abundance-clr-nmf', 'abundance-community-permanova'] },
   environmental: { title: 'environmental experiments', format: 'phage-explorer-analysis', methods: ['local-environmental-evidence'] },
   epistasis: { title: 'measured epistasis experiments', format: 'phage-explorer-analysis', methods: ['measured-epistasis-assay'] },
   'plaque-growth': { title: 'plaque-count growth experiments', format: 'phage-explorer-analysis', methods: ['plaque-count-growth'] },
