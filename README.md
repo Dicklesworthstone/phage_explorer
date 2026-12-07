@@ -2413,6 +2413,89 @@ Equivalent minimum-flux solutions and forced cycles can remain; pFBA does not
 establish loopless or thermodynamic feasibility. Reaction representation and
 scaling affect the selected sum.
 
+### Screen pairwise model-gene interactions
+
+The sourced host-model workbench can calculate the baseline, every selected
+single-gene deletion, and every distinct selected gene pair in one experiment.
+In **Model-gene knockout experiments**, choose **Screen all selected gene pairs**,
+select exact model gene IDs, and supply the deletion assumption and relative
+objective-loss threshold. Optional flux ranges use the same model and medium.
+
+For baseline objective `z0` and optimal deletion objectives `zA`, `zB`, and
+`zAB`, the reported nonscaled interaction is:
+
+```text
+wA = zA / z0; wB = zB / z0; wAB = zAB / z0
+expected pair ratio = wA × wB
+interaction = wAB − wA × wB
+```
+
+The calculation uses the multiplicative comparison described by
+[Segrè et al.](https://doi.org/10.1038/ng1489). It reports a conditional model
+objective contrast. It does not apply that paper's scaled classification or
+infer measured fitness, statistical significance or biological synthetic lethality.
+The exact host model, medium, complete Boolean GPRs and selected genes remain
+part of the exported evidence.
+
+The pair table can be ordered by interaction, objective ratio or gene IDs.
+Inspect a pair to see both component singles, disabled reactions, original and
+overridden bounds, fluxes, requested FVA ranges and solver certificates. All
+component singles remain accessible. Changes to draft settings leave accepted
+results and exports tied to the experiment that actually ran.
+
+For the published E. coli core reference, save these settings as
+`gene-pair-settings.json`:
+
+```json
+{
+  "genes": ["b2465", "b2935"],
+  "reference": "Explicit deletion of two model genes under the supplied medium",
+  "lossThreshold": 0.01,
+  "variability": [],
+  "objectiveLoss": 0
+}
+```
+
+```bash
+phage-explorer host-metabolism reference e-coli-core --output e-coli-core.json
+phage-explorer host-metabolism interactions e-coli-core.json \
+  --params gene-pair-settings.json --require-optimal --output gene-pairs.json
+phage-explorer host-metabolism replay gene-pairs.json \
+  --require-optimal --output verified-gene-pairs.json
+phage-explorer workflow replay-experiment --input gene-pairs.json \
+  --format tsv --output gene-pairs.tsv
+```
+
+The reference command explicitly downloads the checksum-pinned model; subsequent
+analysis and replay use its captured source offline. The optional verification
+script checks all five single and ten pair outcomes from the
+[official COBRApy textbook example](https://cobrapy.readthedocs.io/en/latest/deletions.html).
+That control includes `b2465` and `b2935`: both single objectives are approximately
+0.8739, while their pair has an optimal objective approximately zero.
+
+Select **2–22 genes**, with a complete uncached budget of at most **256 LP solves**.
+For `n` genes and `r` requested FVA reactions, the bound is
+`(1 + n + n(n−1)/2) × (1 + 2r)`. Identical inactive-reaction sets reuse a stored
+scenario; caching never permits a larger otherwise unsupported request. No pairs
+or requested flux ranges are silently dropped. Retained scenario evidence is
+also bounded to 4 MiB.
+
+A conditional objective-loss pair requires both single ratios to exceed the
+explicit threshold plus reported numerical tolerance and the pair ratio to be
+at or below that cutoff. The tolerance accounts for solver roundoff, including
+a zero threshold; it is not a confidence interval. Raw signed objectives and
+contrasts remain available. Nonoptimal solves, insufficient baseline objective,
+materially negative objectives and missing gene associations have explicit
+unavailable classifications. Infeasibility is never converted to zero growth.
+Deleting a reaction with forced flux can raise the objective, so ratios are not
+clipped to one. FVA ranges describe alternative constrained optima.
+
+**Export accepted host experiment**, **Export accepted gene pair TSV**, and the
+host-model saved library retain the complete experiment. Fresh replay recomputes
+every unique scenario and compares the entire canonical record. The new method
+is `host-gene-interactions` version 1; existing single/joint deletion records keep
+their original method and replay identity.
+
 ### Map GenBank enzyme annotations into conditional host scenarios
 
 The sourced host-model workbench can connect imported GenBank CDS annotations to

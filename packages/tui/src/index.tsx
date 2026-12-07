@@ -328,7 +328,7 @@ export async function main(args: readonly string[] = process.argv.slice(2)): Pro
       'Use phage-explorer COMMAND --help for options. Workflow replay executes only supported recorded actions.\n\n' +
       'Local community analysis: phage-explorer abundance view|inspect|analyze|replay FILE\n' +
       'See phage-explorer abundance --help for metadata, parameters, stdin and exports.\n' +
-      'Host-model scenarios: phage-explorer host-metabolism reference|inspect|analyze|replay INPUT\n' +
+      'Host-model scenarios: phage-explorer host-metabolism reference|inspect|analyze|knockout|interactions|replay INPUT\n' +
       'See phage-explorer host-metabolism --help for published references and offline replay.\n');
     return;
   }

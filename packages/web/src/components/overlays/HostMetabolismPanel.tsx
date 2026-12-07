@@ -70,7 +70,7 @@ export function HostMetabolismPanel(): React.ReactElement {
     <h3>Sourced host-model scenarios</h3>
     <p>Load an explicit host model and medium, then compare simultaneous reaction-bound changes. No host, biomass objective or AMG capacity is guessed from the selected phage.
       Inputs stay local. Model flux is not measured growth, fitness or burst yield. Save an accepted experiment locally or export it before leaving this workspace.</p>
-    <SavedResearchPanel kind="host-metabolism" suggestedName={`${accepted?.input.source.name ?? 'Host model'} · ${accepted?.annotation ? 'annotation scenario' : accepted?.geneResult ? 'gene knockouts' : 'flux scenarios'}`}
+    <SavedResearchPanel kind="host-metabolism" suggestedName={`${accepted?.input.source.name ?? 'Host model'} · ${accepted?.annotation ? 'annotation scenario' : accepted?.interactionResult ? 'gene pair interactions' : accepted?.geneResult ? 'gene knockouts' : 'flux scenarios'}`}
       capture={accepted?.record ? () => serializeAnalysisRecord(accepted.record!) : null}
       disabled={modelBusy} onActivityChange={setStorageBusy}
       restore={(content, signal) => replaySavedResearch(signal, { run: () => session.run({ kind: 'import', content }),

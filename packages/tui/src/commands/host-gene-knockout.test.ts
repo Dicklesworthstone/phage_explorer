@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable, Writable, PassThrough } from 'node:stream';
 import { hostGeneWorkflowFixture } from '../../../core/src/analysis/host-gene-knockout.fixture';
-import { analyzeHostGeneKnockouts, createHostGeneRecord } from '../../../core/src/analysis/host-gene-knockout';
+import { analyzeHostGeneKnockouts, createHostGeneRecord, analyzeHostGeneInteractions, createHostGeneInteractionRecord } from '../../../core/src/analysis/host-gene-knockout';
 import { createAnalysisRecord, parseAnalysisRecord, serializeAnalysisRecord } from '../../../core/src/analysis-result';
 import { executeHostMetabolismJob, parseHostMetabolismCommand, runHostMetabolismCommand, runHostMetabolismJob, hostExperimentFailures } from './host-metabolism';
 const parameters = JSON.stringify({ genes: ['c','d'], mode: 'joint', reference: 'Explicit test assumption', variability: ['complex'] });
@@ -87,5 +87,53 @@ describe('headless model-gene experiments',()=>{
     await assert.rejects(runHostMetabolismJob({operation:'knockout',input:JSON.stringify(input),parameters:JSON.stringify({genes:['a'],reference:'Cancellation probe'})},controller.signal,phase=>{
       if(phase==='computing'){started=true;controller.abort();}
     }),/cancelled/);assert.equal(started,true);
+  });
+});
+
+describe('headless complete gene-pair interactions', () => {
+  const options = { genes: ['a','b','c','d'], reference: 'Explicit complete model-pair screen', lossThreshold: 0.01, variability: ['complex'], objectiveLoss: 0 };
+  const pairJob = () => ({ operation: 'interactions' as const, input: JSON.stringify(hostGeneWorkflowFixture()), parameters: JSON.stringify(options) });
+  it('requires explicit pair parameters and retains the source/medium and timeout contracts', () => {
+    const command = parseHostMetabolismCommand(['interactions','model.json','--params','pairs.json','--require-optimal','--timeout-ms','5000'])!;
+    assert.equal(command.operation, 'interactions'); assert.equal(command.parameters, 'pairs.json'); assert.equal(command.requireOptimal, true);
+    assert.throws(() => parseHostMetabolismCommand(['interactions','model.json']), /--params/);
+    assert.throws(() => parseHostMetabolismCommand(['interactions','model.json','--params','p','--source','s']), /both/);
+  });
+  it('computes all pairs in an actual worker and preserves exact identity on domain replay', async () => {
+    const input = hostGeneWorkflowFixture(), expected = await createHostGeneInteractionRecord(input, analyzeHostGeneInteractions(input, options));
+    const answer = await runHostMetabolismJob(pairJob()); assert.equal(answer.content, serializeAnalysisRecord(expected));
+    const replay = await runHostMetabolismJob({ operation: 'replay', input: answer.content });
+    assert.equal(replay.verified, true); assert.equal(replay.content, answer.content); assert.equal(hostExperimentFailures(expected).length, 0);
+  });
+  it('accepts portable input and exact separate raw model/source/medium equivalently', async () => {
+    const input = hostGeneWorkflowFixture();
+    const raw = await executeHostMetabolismJob({ ...pairJob(), input: JSON.stringify(input.cobra), source: JSON.stringify(input.source), medium: JSON.stringify(input.medium) });
+    assert.equal(raw.content, (await executeHostMetabolismJob(pairJob())).content);
+  });
+  it('returns failed pair solver statuses with exit 2 while retaining the complete failure record', async () => {
+    const input = hostGeneWorkflowFixture(); input.medium.bounds = [{ reactionId: 'objective', lowerBound: 8, upperBound: 20 }];
+    const { dir, model } = await files(input), params = join(dir, 'pair-settings.json'), output = join(dir, 'pair-results.json');
+    await writeFile(params, JSON.stringify(options));
+    const out = sink(), err = sink();
+    const code = await runHostMetabolismCommand(['interactions',model,'--params',params,'--require-optimal','--output',output],
+      { stdin: Readable.from([]), stdout: out.stream, stderr: err.stream });
+    assert.equal(code, 2); assert.equal(out.read(), '');
+    const record = await parseAnalysisRecord(await readFile(output, 'utf8')), experiment = record.fields.experiment.value as any;
+    assert.equal(experiment.pairs.length, 6); assert.ok(experiment.pairs.some((pair: any) => pair.syntheticLoss === null));
+    assert.match(hostExperimentFailures(record).join(' '), /gene-pair scenario.*infeasible/);
+    assert.match(err.read(), /Non-optimal/);
+  });
+  it('cancels the actual pair worker without publishing accepted output', async () => {
+    const controller = new AbortController(); let computing = false;
+    await assert.rejects(runHostMetabolismJob(pairJob(), controller.signal, phase => {
+      if (phase === 'computing') { computing = true; controller.abort(); }
+    }), /cancelled/);
+    assert.equal(computing, true);
+  });
+  it('rejects a complete internally rehashed false pair result in an actual replay worker', async () => {
+    const record = await parseAnalysisRecord((await executeHostMetabolismJob(pairJob())).content);
+    (record.fields.experiment.value as any).pairs[0].syntheticLoss = true;
+    const forged = await createAnalysisRecord({ ...record, inputs: record.inputs.map(({ sha256: _sha, ...input }) => input) });
+    await assert.rejects(runHostMetabolismJob({ operation: 'replay', input: serializeAnalysisRecord(forged) }), /Fresh gene-pair/);
   });
 });

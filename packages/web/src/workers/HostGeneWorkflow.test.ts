@@ -2,6 +2,7 @@ import { describe, it } from 'bun:test';
 import assert from 'node:assert/strict';
 import { hostGeneWorkflowFixture } from '../../../core/src/analysis/host-gene-knockout.fixture';
 import { createAnalysisRecord, serializeAnalysisRecord } from '../../../core/src/analysis-result';
+import { analyzeHostGeneInteractions, createHostGeneInteractionRecord } from '../../../core/src/analysis/host-gene-knockout';
 import { executeHostMetabolismRequest, HostMetabolismSession, type HostMetabolismMessage,
   type HostMetabolismRequest, type HostMetabolismWork, type HostMetabolismWorker } from './HostMetabolismSession';
 const request=():HostMetabolismRequest=>({kind:'knockout',input:hostGeneWorkflowFixture(),options:{genes:['c','d'],reference:'Browser test',mode:'joint',variability:['complex']}});
@@ -53,5 +54,41 @@ describe('browser model-gene workflow',()=>{
   it('cancellation terminates the active worker without accepting a later result',async()=>{
     const worker=new WorkerProbe(),session=new HostMetabolismSession(()=>worker);session.activate();const pending=session.run(request());await flush();session.cancel();await pending;
     worker.reply(await executeHostMetabolismRequest(request()));assert.equal(worker.terminated,true);assert.equal(session.getSnapshot().accepted,null);assert.equal(session.getSnapshot().busy,false);session.deactivate();
+  });
+});
+
+describe('browser complete gene-pair workflow', () => {
+  const pairRequest = (): HostMetabolismRequest => ({ kind: 'interactions', input: hostGeneWorkflowFixture(),
+    options: { genes: ['a','b','c','d'], reference: 'Complete browser interaction control', lossThreshold: 0.01, variability: ['complex'] } });
+  it('produces the same complete record as core and reopens all components in a fresh request', async () => {
+    const request = pairRequest() as Extract<HostMetabolismRequest, { kind: 'knockout' | 'interactions' }>;
+    const expected = await createHostGeneInteractionRecord(request.input, analyzeHostGeneInteractions(request.input, request.options));
+    const answer = await executeHostMetabolismRequest(request);
+    assert.equal(answer.result, null); assert.equal(answer.geneResult, undefined); assert.equal(answer.interactionResult!.pairs.length, 6);
+    assert.deepEqual(answer.record, expected);
+    const replay = await executeHostMetabolismRequest({ kind: 'import', content: serializeAnalysisRecord(expected) });
+    assert.equal(replay.verified, true); assert.deepEqual(replay.interactionResult, answer.interactionResult); assert.deepEqual(replay.record, expected);
+  });
+  it('replaces pair evidence when a different model or ordinary experiment is accepted', async () => {
+    const imported = await executeHostMetabolismRequest({ kind: 'import', content: JSON.stringify(hostGeneWorkflowFixture()) });
+    assert.equal(imported.interactionResult, undefined);
+    const knockout = await executeHostMetabolismRequest(request()); assert.equal(knockout.interactionResult, undefined);
+  });
+  it('does not accept rehashed false interactions or missing component status evidence', async () => {
+    const answer = await executeHostMetabolismRequest(pairRequest()), record = structuredClone(answer.record!);
+    (record.fields.experiment.value as any).pairs[0].interaction = -99;
+    const forged = await createAnalysisRecord({ ...record, inputs: record.inputs.map(({ sha256: _sha, ...input }) => input) });
+    await assert.rejects(executeHostMetabolismRequest({ kind: 'import', content: serializeAnalysisRecord(forged) }), /Fresh gene-pair/);
+  });
+  it('snapshots draft settings and preserves accepted pair evidence through cancelled replacement work', async () => {
+    const workers: WorkerProbe[] = [], session = new HostMetabolismSession(() => { const worker = new WorkerProbe(); workers.push(worker); return worker; });
+    session.activate(); const submitted = pairRequest(), initial = session.run(submitted);
+    (submitted as { options: { lossThreshold: number } }).options.lossThreshold = 0.8;
+    await flush(); assert.equal((workers[0].request as any).options.lossThreshold, 0.01);
+    const accepted = await executeHostMetabolismRequest(workers[0].request!); workers[0].reply(accepted); await initial;
+    const replacement = session.run(pairRequest()); await flush(); session.cancel(); await replacement;
+    workers[1].reply(await executeHostMetabolismRequest(pairRequest()));
+    assert.equal(workers[1].terminated, true); assert.strictEqual(session.getSnapshot().accepted, accepted); assert.equal(session.getSnapshot().busy, false);
+    session.deactivate();
   });
 });

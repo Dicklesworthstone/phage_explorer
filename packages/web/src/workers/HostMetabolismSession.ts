@@ -3,7 +3,9 @@ import { analyzeHostMetabolism, createHostFluxRecord, parseCobraHostModel, repla
   resolveHostFluxOptions, validateHostModelInput, type HostFluxOptions, type HostFluxResult,
   type HostModelInput, type HostModelSource, type HostNetwork } from '../../../core/src/analysis/host-metabolism';
 import { parseAnalysisRecord, type AnalysisRecord } from '../../../core/src/analysis-result';
-import { analyzeHostGeneKnockouts, createHostGeneRecord, replayHostGeneRecord, HOST_KNOCKOUT_METHOD, type HostGeneResult } from '../../../core/src/analysis/host-gene-knockout';
+import { analyzeHostGeneKnockouts, createHostGeneRecord, replayHostGeneRecord, HOST_KNOCKOUT_METHOD, type HostGeneResult,
+  analyzeHostGeneInteractions, createHostGeneInteractionRecord, replayHostGeneInteractionRecord,
+  HOST_GENE_INTERACTION_METHOD, type HostGeneInteractionResult } from '../../../core/src/analysis/host-gene-knockout';
 import { fetchHostMetabolismReference, importHostMetabolismReference } from '../../../core/src/analysis/host-metabolism-reference';
 import { analyzeHostAnnotationScenario, createHostAnnotationRecord, mapHostAnnotations, replayHostAnnotationRecord,
   resolveHostAnnotationOptions, validateHostAnnotationInput, HOST_ANNOTATION_METHOD,
@@ -17,9 +19,10 @@ export type HostMetabolismRequest =
   | { kind: 'analyze'; input: HostModelInput; options: Partial<HostFluxOptions> }
   | { kind: 'map-annotations'; input: HostModelInput; annotations: HostAnnotationInput }
   | { kind: 'annotation-scenario'; input: HostModelInput; annotations: HostAnnotationInput; options: unknown }
-  | { kind: 'knockout'; input: HostModelInput; options: unknown };
+  | { kind: 'knockout' | 'interactions'; input: HostModelInput; options: unknown };
 export interface HostMetabolismWork { input: HostModelInput; network: HostNetwork; options: HostFluxOptions;
   result: HostFluxResult | null; record: AnalysisRecord | null; verified: boolean; geneResult?: HostGeneResult;
+  interactionResult?: HostGeneInteractionResult;
   annotation?: { input: HostAnnotationInput; report: HostAnnotationReport; options: HostAnnotationOptions } }
 export type HostMetabolismMessage = { kind: 'progress'; phase: string } | { kind: 'result'; value: HostMetabolismWork } | { kind: 'error'; message: string };
 
@@ -52,6 +55,11 @@ export async function executeHostMetabolismRequest(request: HostMetabolismReques
         return { input: replay.input, network: parseCobraHostModel(replay.input.cobra), options: resolveHostFluxOptions(),
           result: null, geneResult: replay.result, record: replay.record, verified: true };
       }
+      if (saved.method.id === HOST_GENE_INTERACTION_METHOD.id) {
+        const replay = await replayHostGeneInteractionRecord(content, progress);
+        return { input: replay.input, network: parseCobraHostModel(replay.input.cobra), options: resolveHostFluxOptions(),
+          result: null, interactionResult: replay.result, record: replay.record, verified: true };
+      }
       const replay = await replayHostFluxRecord(content, progress);
       return { ...replay, network: parseCobraHostModel(replay.input.cobra), options: replay.result.options, verified: true };
     }
@@ -80,6 +88,11 @@ export async function executeHostMetabolismRequest(request: HostMetabolismReques
     const geneResult = analyzeHostGeneKnockouts(input, request.options, progress);
     return { input, network: parseCobraHostModel(input.cobra), options: resolveHostFluxOptions(),
       result: null, geneResult, record: await createHostGeneRecord(input, geneResult), verified: false };
+  } else if (request.kind === 'interactions') {
+    input = validateHostModelInput(request.input);
+    const interactionResult = analyzeHostGeneInteractions(input, request.options, progress);
+    return { input, network: parseCobraHostModel(input.cobra), options: resolveHostFluxOptions(),
+      result: null, interactionResult, record: await createHostGeneInteractionRecord(input, interactionResult), verified: false };
   } else throw new Error('Unsupported host-model operation.');
   return { input, network: parseCobraHostModel(input.cobra), options: resolveHostFluxOptions(), result: null, record: null, verified: false };
 }

@@ -8,7 +8,9 @@ import { analyzeHostMetabolism, createHostFluxRecord, replayHostFluxRecord, reso
   validateHostModelInput, HOST_FLUX_LIMITS } from '../../../core/src/analysis/host-metabolism';
 import { fetchHostMetabolismReference, getHostMetabolismReference } from '../../../core/src/analysis/host-metabolism-reference';
 import { serializeAnalysisRecord, parseAnalysisRecord, type AnalysisRecord } from '../../../core/src/analysis-result';
-import { analyzeHostGeneKnockouts, createHostGeneRecord, replayHostGeneRecord, HOST_KNOCKOUT_METHOD } from '../../../core/src/analysis/host-gene-knockout';
+import { analyzeHostGeneKnockouts, createHostGeneRecord, replayHostGeneRecord, HOST_KNOCKOUT_METHOD,
+  analyzeHostGeneInteractions, createHostGeneInteractionRecord, replayHostGeneInteractionRecord,
+  HOST_GENE_INTERACTION_METHOD } from '../../../core/src/analysis/host-gene-knockout';
 import { analyzeHostAnnotationScenario, createHostAnnotationRecord, mapHostAnnotations, replayHostAnnotationRecord,
   validateHostAnnotationInput, HOST_ANNOTATION_LIMITS, HOST_ANNOTATION_METHOD } from '../../../core/src/analysis/host-annotation-mapping';
 import type { GenomeInput } from '../../../core/src/genome-import';
@@ -21,6 +23,7 @@ export const HOST_METABOLISM_HELP = `Host metabolism (explicit models and assump
   phage-explorer host-metabolism inspect INPUT [--source FILE --medium FILE] [--output NEW_FILE]
   phage-explorer host-metabolism analyze INPUT [--source FILE --medium FILE] [--params FILE] [--output NEW_FILE]
   phage-explorer host-metabolism knockout INPUT --params GENE_SETTINGS [--output NEW_FILE]
+  phage-explorer host-metabolism interactions INPUT --params PAIR_SETTINGS [--output NEW_FILE]
   phage-explorer host-metabolism map-annotations INPUT --genbank FILE --annotation-source FILE [--output NEW_FILE]
   phage-explorer host-metabolism annotation-scenario INPUT --genbank FILE --annotation-source FILE --params FILE [--output NEW_FILE]
   phage-explorer host-metabolism replay SAVED_ANALYSIS [--output NEW_FILE]
@@ -29,7 +32,7 @@ reference explicitly downloads the checksum-pinned published BiGG model, with it
 source/license and unchanged medium bounds. Only this command uses the network.
 The BiGG license permits educational, research and nonprofit use; commercial use
 requires permission from the publisher. Inspect the saved source.license field.
-inspect/analyze/knockout accept a portable host-model dataset, or raw COBRA JSON together
+inspect/analyze/knockout/interactions accept a portable host-model dataset, or raw COBRA JSON together
 with BOTH --source and --medium JSON objects matching the browser import fields.
 --params is the browser's JSON object: changes, variability, objectiveLoss,
 parsimonious (optional boolean). pFBA minimizes total absolute flux while retaining
@@ -39,6 +42,13 @@ All changes apply simultaneously. No gene/host/capacity mapping is guessed.
 knockout settings: genes (1-32 exact model IDs), mode (joint or single), reference
 (source or explicit assumption), variability and objectiveLoss. Boolean AND/OR
 rules determine disabled reactions; no measured essentiality claim is made.
+interactions settings: genes (2-22 exact IDs), reference, lossThreshold (required,
+0 <= value < 1), variability and objectiveLoss. Every baseline, single and pair
+is included within a 256-LP budget; no pair is silently dropped. Pair contrast is
+pair/baseline - (single A/baseline)*(single B/baseline). Conditional objective loss
+compares the explicit threshold plus reported numerical slack. Failed solves or
+missing gene associations are unavailable, never evidence of lethality.
+Export pair TSV with phage-explorer analysis replay SAVED_ANALYSIS --format tsv.
 map-annotations imports original GenBank DNA and source JSON {reference,license}.
 Only complete CDS with one exact complete EC_number -> model annotation ec-code
 match are selectable; all raw qualifiers and unresolved cases are retained.
@@ -46,7 +56,7 @@ annotation-scenario params: choices [{mappingId,reactionId,lowerBound,upperBound
 assumption}], variability, objectiveLoss, parsimonious. Copy exact mappingId
 values from map-annotations; identities bind the model, medium and genome.
 Bounds are deliberate hypotheses, not capacities inferred from EC annotations.
-Use --require-optimal with analyze/knockout/annotation-scenario/replay for exit 2 on non-optimal
+Use --require-optimal with analyze/knockout/interactions/annotation-scenario/replay for exit 2 on non-optimal
 scenarios, requested pFBA solutions or flux-range endpoints; the complete failure
 record is still written.
 Use --timeout-ms N (1..86400000) to cancel before publication with exit 124.
@@ -56,7 +66,7 @@ JSON goes to stdout unless --output names a NEW file; existing files are never
 replaced. Use '-' for at most one input stream. Progress/errors go to stderr.
 Ctrl-C cancels a worker before output publication. No catalog or TTY is needed.
 `;
-export type HostMetabolismOperation = 'reference' | 'inspect' | 'analyze' | 'replay' | 'knockout' | 'map-annotations' | 'annotation-scenario';
+export type HostMetabolismOperation = 'reference' | 'inspect' | 'analyze' | 'replay' | 'knockout' | 'interactions' | 'map-annotations' | 'annotation-scenario';
 export interface HostMetabolismCommand {
   operation: HostMetabolismOperation; input: string; source?: string; medium?: string; parameters?: string; output?: string;
   genbank?: string; annotationSource?: string;
@@ -80,8 +90,8 @@ export function parseHostMetabolismCommand(args: string[]): HostMetabolismComman
   } });
   if (values.help || args.length === 0) return null;
   const [operation, input] = positionals;
-  if (positionals.length !== 2 || !['reference', 'inspect', 'analyze', 'replay', 'knockout', 'map-annotations', 'annotation-scenario'].includes(operation)) {
-    throw new Error('Expected host-metabolism reference|inspect|analyze|knockout|map-annotations|annotation-scenario|replay INPUT. See --help.');
+  if (positionals.length !== 2 || !['reference', 'inspect', 'analyze', 'replay', 'knockout', 'interactions', 'map-annotations', 'annotation-scenario'].includes(operation)) {
+    throw new Error('Expected host-metabolism reference|inspect|analyze|knockout|interactions|map-annotations|annotation-scenario|replay INPUT. See --help.');
   }
   if (![input, values.source, values.medium, values.params, values.output, values.genbank, values['annotation-source']].every(value => value === undefined || value.trim().length > 0)) throw new Error('File paths must not be empty.');
   if ((values.source === undefined) !== (values.medium === undefined)) throw new Error('Raw COBRA import requires both --source and --medium.');
@@ -91,8 +101,9 @@ export function parseHostMetabolismCommand(args: string[]): HostMetabolismComman
   if (!annotationOperation && (values.genbank !== undefined || values['annotation-source'] !== undefined)) throw new Error('Annotation inputs require map-annotations or annotation-scenario.');
   if (operation === 'map-annotations' && values.params !== undefined) throw new Error('Mapping inspection does not accept scenario settings.');
   if (operation === 'annotation-scenario' && values.params === undefined) throw new Error('annotation-scenario requires explicit --params capacity hypotheses.');
-  if (operation === 'inspect' && values.params !== undefined) throw new Error('--params requires analyze or knockout.');
+  if (operation === 'inspect' && values.params !== undefined) throw new Error('--params requires analyze, knockout or interactions.');
   if (operation === 'knockout' && values.params === undefined) throw new Error('knockout requires explicit --params gene settings.');
+  if (operation === 'interactions' && values.params === undefined) throw new Error('interactions requires explicit --params pair settings.');
   if (values['require-optimal'] && (operation === 'reference' || operation === 'inspect' || operation === 'map-annotations')) throw new Error('--require-optimal requires an analysis or replay.');
   const timeoutMs = values['timeout-ms'] === undefined ? undefined : Number(values['timeout-ms']);
   if (timeoutMs !== undefined && (!/^[0-9]+$/.test(values['timeout-ms']!) || !Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 86400000)) throw new Error('--timeout-ms must be an integer from 1 to 86400000.');
@@ -113,7 +124,7 @@ function parseJson(content: unknown, limit: number, label: string): unknown {
 /** All local operations are offline; only the explicit reference operation downloads data. */
 export async function executeHostMetabolismJob(job: HostMetabolismJob,
   progress: (phase: HostMetabolismProgress) => void = () => {}): Promise<HostMetabolismJobResult> {
-  if (!job || !['reference', 'inspect', 'analyze', 'replay', 'knockout', 'map-annotations', 'annotation-scenario'].includes(job.operation) || typeof job.input !== 'string') throw new Error('Unsupported host-model job.');
+  if (!job || !['reference', 'inspect', 'analyze', 'replay', 'knockout', 'interactions', 'map-annotations', 'annotation-scenario'].includes(job.operation) || typeof job.input !== 'string') throw new Error('Unsupported host-model job.');
   if (job.operation === 'reference' || job.operation === 'replay') {
     if ([job.source, job.medium, job.parameters, job.genbank, job.annotationSource].some(value => value !== undefined)) throw new Error('Reference/replay cannot override inputs or settings.');
     if (job.operation === 'reference') {
@@ -126,7 +137,8 @@ export async function executeHostMetabolismJob(job: HostMetabolismJob,
     const content = job.input.replace(/^\uFEFF/, '');
     const saved = await parseAnalysisRecord(content);
     const replay = saved.method.id === HOST_ANNOTATION_METHOD.id ? await replayHostAnnotationRecord(content)
-      : saved.method.id === HOST_KNOCKOUT_METHOD.id ? await replayHostGeneRecord(content) : await replayHostFluxRecord(content);
+      : saved.method.id === HOST_KNOCKOUT_METHOD.id ? await replayHostGeneRecord(content)
+      : saved.method.id === HOST_GENE_INTERACTION_METHOD.id ? await replayHostGeneInteractionRecord(content) : await replayHostFluxRecord(content);
     return { content: serializeAnalysisRecord(replay.record), resultId: replay.record.resultId, verified: true };
   }
   if (job.operation !== 'map-annotations' && job.operation !== 'annotation-scenario' && (job.genbank !== undefined || job.annotationSource !== undefined)) throw new Error('Annotation inputs require a mapping operation.');
@@ -161,6 +173,14 @@ export async function executeHostMetabolismJob(job: HostMetabolismJob,
     const result = analyzeHostGeneKnockouts(input, parseJson(job.parameters, SETTINGS_LIMIT, 'Gene settings'));
     progress('binding-result');
     const record = await createHostGeneRecord(input, result);
+    return { content: serializeAnalysisRecord(record), resultId: record.resultId, verified: false };
+  }
+  if (job.operation === 'interactions') {
+    if (job.parameters === undefined) throw new Error('Pair interactions require explicit gene settings and a relative loss threshold.');
+    progress('computing');
+    const result = analyzeHostGeneInteractions(input, parseJson(job.parameters, SETTINGS_LIMIT, 'Pair settings'));
+    progress('binding-result');
+    const record = await createHostGeneInteractionRecord(input, result);
     return { content: serializeAnalysisRecord(record), resultId: record.resultId, verified: false };
   }
   const options = resolveHostFluxOptions(job.parameters === undefined ? {} : parseJson(job.parameters, SETTINGS_LIMIT, 'Analysis settings'));
@@ -243,6 +263,13 @@ export function hostExperimentFailures(record: AnalysisRecord): string[] {
     if (!object(experiment) || !Array.isArray(experiment.runs)) throw new Error('Malformed knockout experiment.');
     scenario(experiment.baseline, 'baseline');
     experiment.runs.forEach((run, i) => { if (!object(run)) throw new Error('Malformed knockout run.'); scenario(run.scenario, `knockout ${i + 1}`); });
+  } else if (record.method.id === HOST_GENE_INTERACTION_METHOD.id) {
+    const experiment = record.fields.experiment?.value;
+    if (!object(experiment) || !Array.isArray(experiment.scenarios) || !experiment.scenarios.length) throw new Error('Malformed gene-pair interaction experiment.');
+    experiment.scenarios.forEach((run, i) => {
+      if (!object(run)) throw new Error('Malformed gene-pair scenario.');
+      scenario(run.scenario, i === 0 ? 'baseline' : `gene-pair scenario ${i}`);
+    });
   } else if (record.method.id === 'sourced-host-flux') {
     scenario(record.fields.baseline?.value, 'baseline');
     if (record.fields.perturbed?.value !== null) scenario(record.fields.perturbed?.value, 'scenario');

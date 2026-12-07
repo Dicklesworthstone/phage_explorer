@@ -6,6 +6,23 @@ All notable changes to [Phage Explorer](https://github.com/Dicklesworthstone/pha
 
 ## Unreleased
 
+### Pairwise metabolic model-gene interactions
+
+- Calculate a common baseline, every selected single deletion and every selected
+  pair under the supplied model and medium. Apply Boolean GPRs, retain overridden
+  signed bounds, and report normalized component objectives, multiplicative
+  contrasts and explicit conditional objective-loss thresholds with numerical
+  tolerance. Failed solves and missing associations remain unavailable.
+- Reuse identical inactive-reaction scenarios while enforcing the complete
+  uncached 256-solve budget, optional FVA and bounded retained evidence. Preserve
+  prior single/joint method identities. Independent capacity controls and the
+  published COBRApy E. coli single/double-deletion outputs verify the calculation.
+- Add sorted browser pair outcomes, component scenarios and certificates,
+  accepted JSON/TSV exports, local saving and fresh replay. Add native
+  `host-metabolism interactions` and support the new method in shared replay.
+  [Workflow and interpretation](README.md#screen-pairwise-model-gene-interactions);
+  [numerical core](https://github.com/Dicklesworthstone/phage_explorer/commit/558518c291d1fcd7f5ed128b9abe749786c392b0).
+
 ### Aligned haploid cohort diversity and conditional Tajima's D
 
 - Compute exact unordered-pair diversity, segregating sites, Watterson's theta,
