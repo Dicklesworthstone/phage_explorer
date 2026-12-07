@@ -12,6 +12,8 @@ import { createCodonReferenceCorpus, replayCodonReferenceCorpus, exportCodonCorp
   type CodonCorpusOptions, type CodonReferenceCorpus } from '../packages/core/src/analysis/codon-reference-corpus';
 import { CODON_PAIR_REFERENCE_METHOD, createReferenceCodonPairExperiment, replayReferenceCodonPairExperiment,
   exportReferenceCodonPairTable, type ReferenceCodonPairExperiment } from '../packages/core/src/analysis/codon-pair-reference';
+import { TRNA_REFERENCE_METHOD, TRNA_REFERENCE_LIMITS, createReferenceTrnaExperiment, replayReferenceTrnaExperiment,
+  exportReferenceTrnaTable, type ReferenceTrnaExperiment } from '../packages/core/src/analysis/trna-reference';
 
 export const CODON_REFERENCE_HELP = `Reference-backed codon adaptation (local files only)
 
@@ -19,8 +21,11 @@ bun scripts/codon-reference.ts analyze --genome query.gb --reference counts.json
   [--record ACCESSION_OR_CONTENT_ID] [--gene-ids 1,2] [--zero-count 0|0.5]
 bun scripts/codon-reference.ts analyze-pairs --genome query.gb --reference corpus.json --output pair-experiment.json
   [--record ACCESSION_OR_CONTENT_ID] [--gene-ids 1,2]
+bun scripts/codon-reference.ts analyze-trna --genome query.gb --reference trna-reference.json --output trna-experiment.json
+  [--record ACCESSION_OR_CONTENT_ID] [--gene-ids 1,2]
 bun scripts/codon-reference.ts verify --experiment experiment.json [--output verified-copy.json]
 bun scripts/codon-reference.ts export-pairs --experiment pair-experiment.json --output pair-evidence.tsv
+bun scripts/codon-reference.ts export-trna --experiment trna-experiment.json --output trna-evidence.tsv
 bun scripts/codon-reference.ts inspect --genome query.gb
 bun scripts/codon-reference.ts build-reference --genome reference.gb --output corpus.json
   --name NAME --organism ORGANISM --citation CITATION --reference-version VERSION --genetic-code 1|4|11|15|25
@@ -30,44 +35,51 @@ bun scripts/codon-reference.ts export-reference --experiment corpus.json --outpu
 
 analyze: import annotated GenBank/local bundle and calculate reference-relative CDS scores.
 analyze-pairs: reparse a source corpus, count adjacent codon pairs and score supported query CDS.
-verify: validate CAI or codon-pair identities and recompute all saved numerical outputs.
+analyze-trna: calculate tAI from attributed tRNA gene copies and explicit decoding efficiencies.
+verify: validate CAI, codon-pair or tRNA identities and recompute all saved numerical outputs.
 export-pairs: verify a complete codon-pair experiment before exporting all pair/CDS evidence.
+export-trna: verify a complete tRNA experiment before exporting all codon/CDS evidence.
 inspect: list record selectors and CDS IDs without printing genome sequences.
 build-reference: count original GenBank CDS, with explicit provenance and per-CDS audit.
 verify-reference/export-reference: reparse sources and recount before accepting/exporting counts.
---reference accepts either count JSON or a complete corpus experiment (recomputed before scoring).
+For CAI, --reference accepts count JSON or a complete corpus experiment (recomputed before scoring).
 analyze-pairs requires a complete source corpus; single-codon counts cannot recover adjacency.
 Codon-pair scores have no zero-count replacement. Unsupported pairs keep a full gene score unavailable.
+tRNA references require explicit versioned gene-copy and decoding sources; no host pool is inferred.
+The reference declares its zero-weight policy. Missing decoding rows or unknown copy counts
+remain unavailable. Supported tRNA codes are 1 and 11; complete initiators, methionine and stops are excluded.
 Without --record, build-reference selects the whole input corpus; --gene-ids requires --record.
 Unsupported CDS reject by default. --unavailable exclude deliberately excludes and reports them.
 Corpus input is limited to 10 MiB; all 64 codons are reported, with observed zeros unsmoothed.
 Count-only export loses source replay; keep corpus.json to retain original inputs and exclusions.
 
-For a multi-record query, analyze and analyze-pairs require --record; matching accessions must be unique,
+For a multi-record query, all analyze commands require --record; matching accessions must be unique,
 otherwise select the full content ID shown by inspect. --gene-ids selects internal CDS IDs.
 The default zero-count replacement is 0.5; omitted reference counts are never zeros.
 New output files use exclusive creation and owner-only permissions. Existing files are
 never overwritten. JSON summaries go to stdout; errors go to stderr. No network or DB.
-CAI and CPB are reference-relative sequence scores, not expression, host range or infectivity.
+CAI, CPB and tAI are reference-relative sequence scores, not expression, host range or infectivity.
 `;
 export type CodonReferenceCommand = { type: 'help' }
   | { type: 'inspect'; genomePath: string }
   | { type: 'verify'; experimentPath: string; outputPath?: string }
   | { type: 'export-pairs'; experimentPath: string; outputPath: string }
+  | { type: 'export-trna'; experimentPath: string; outputPath: string }
   | { type: 'verify-reference'; experimentPath: string; outputPath?: string }
   | { type: 'export-reference'; experimentPath: string; outputPath: string }
   | { type: 'build-reference'; genomePath: string; outputPath: string; options: CodonCorpusOptions }
   | { type: 'analyze'; genomePath: string; referencePath: string; outputPath: string; record?: string; geneIds: number[] | null; zeroCountReplacement: ZeroCountReplacement }
-  | { type: 'analyze-pairs'; genomePath: string; referencePath: string; outputPath: string; record?: string; geneIds: number[] | null };
+  | { type: 'analyze-pairs'; genomePath: string; referencePath: string; outputPath: string; record?: string; geneIds: number[] | null }
+  | { type: 'analyze-trna'; genomePath: string; referencePath: string; outputPath: string; record?: string; geneIds: number[] | null };
 
 export function parseCodonReferenceCommand(args: readonly string[]): CodonReferenceCommand {
   if (args.length === 1 && ['--help', '-h', 'help'].includes(args[0])) return { type: 'help' };
   const [type, ...rest] = args;
-  if (!['analyze', 'analyze-pairs', 'verify', 'export-pairs', 'inspect', 'build-reference', 'verify-reference', 'export-reference'].includes(type)) throw new Error('Choose analyze, analyze-pairs, verify, export-pairs, inspect, build-reference, verify-reference or export-reference. Use --help for usage.');
+  if (!['analyze', 'analyze-pairs', 'analyze-trna', 'verify', 'export-pairs', 'export-trna', 'inspect', 'build-reference', 'verify-reference', 'export-reference'].includes(type)) throw new Error('Choose analyze, analyze-pairs, analyze-trna, verify, export-pairs, export-trna, inspect, build-reference, verify-reference or export-reference. Use --help for usage.');
   const allowed = type === 'analyze' ? ['--genome', '--reference', '--output', '--record', '--gene-ids', '--zero-count']
-    : type === 'analyze-pairs' ? ['--genome', '--reference', '--output', '--record', '--gene-ids']
+    : type === 'analyze-pairs' || type === 'analyze-trna' ? ['--genome', '--reference', '--output', '--record', '--gene-ids']
     : type === 'build-reference' ? ['--genome', '--output', '--record', '--gene-ids', '--name', '--organism', '--citation', '--reference-version', '--genetic-code', '--unavailable']
-    : ['verify', 'verify-reference', 'export-reference', 'export-pairs'].includes(type) ? ['--experiment', '--output'] : ['--genome'];
+    : ['verify', 'verify-reference', 'export-reference', 'export-pairs', 'export-trna'].includes(type) ? ['--experiment', '--output'] : ['--genome'];
   const options = new Map<string, string>();
   for (let i = 0; i < rest.length; i += 2) {
     const key = rest[i], value = rest[i + 1];
@@ -82,7 +94,7 @@ export function parseCodonReferenceCommand(args: readonly string[]): CodonRefere
     return value;
   };
   if (type === 'inspect') return { type, genomePath: required('--genome') };
-  if (type === 'export-reference' || type === 'export-pairs') return { type, experimentPath: required('--experiment'), outputPath: required('--output') };
+  if (type === 'export-reference' || type === 'export-pairs' || type === 'export-trna') return { type, experimentPath: required('--experiment'), outputPath: required('--output') };
   if (type === 'verify' || type === 'verify-reference') return { type, experimentPath: required('--experiment'), ...(options.has('--output') ? { outputPath: options.get('--output')! } : {}) };
   let geneIds: number[] | null = null;
   if (options.has('--gene-ids')) {
@@ -101,7 +113,7 @@ export function parseCodonReferenceCommand(args: readonly string[]): CodonRefere
       unavailable: (options.get('--unavailable') ?? 'reject') as 'reject' | 'exclude' });
     return { type, genomePath: required('--genome'), outputPath: required('--output'), options: corpus };
   }
-  if (type === 'analyze-pairs') return { type, genomePath: required('--genome'), referencePath: required('--reference'), outputPath: required('--output'),
+  if (type === 'analyze-pairs' || type === 'analyze-trna') return { type, genomePath: required('--genome'), referencePath: required('--reference'), outputPath: required('--output'),
     ...(options.has('--record') ? { record: options.get('--record')! } : {}), geneIds };
   const zero = options.get('--zero-count') ?? '0.5';
   if (zero !== '0' && zero !== '0.5') throw new Error('--zero-count must be 0 or 0.5.');
@@ -135,7 +147,7 @@ async function writeContent(path: string, content: string): Promise<void> {
   try { await output.writeFile(content, 'utf8'); await output.sync(); }
   finally { await output.close(); }
 }
-async function writeExperiment(path: string, experiment: ReferenceCodonExperiment | ReferenceCodonPairExperiment | CodonReferenceCorpus): Promise<void> {
+async function writeExperiment(path: string, experiment: ReferenceCodonExperiment | ReferenceCodonPairExperiment | ReferenceTrnaExperiment | CodonReferenceCorpus): Promise<void> {
   await writeContent(path, serializeAnalysisRecord(experiment.record));
 }
 function summarizeCorpus(experiment: CodonReferenceCorpus, verified: boolean): Record<string, unknown> {
@@ -143,7 +155,7 @@ function summarizeCorpus(experiment: CodonReferenceCorpus, verified: boolean): R
     reference: { name: experiment.reference.name, version: experiment.reference.source.version },
     interpretation: 'Counts of selected supported CDS; neither high expression nor reference suitability is inferred.' };
 }
-function summarize(experiment: ReferenceCodonExperiment | ReferenceCodonPairExperiment, verified: boolean): Record<string, unknown> {
+function summarize(experiment: ReferenceCodonExperiment | ReferenceCodonPairExperiment | ReferenceTrnaExperiment, verified: boolean): Record<string, unknown> {
   return { method: experiment.record.method.id, resultId: experiment.record.resultId, verified,
     reference: { name: experiment.analysis.reference.name, version: experiment.analysis.reference.source.version },
     ...experiment.analysis.summary,
@@ -168,7 +180,8 @@ export async function executeCodonReferenceCommand(command: Exclude<CodonReferen
     const content = (await readCodonInput(command.experimentPath, GENOME_IMPORT_LIMITS.bytes)).replace(/^\uFEFF/, '');
     const saved = await parseAnalysisRecord(content);
     const experiment = saved.method.id === CODON_PAIR_REFERENCE_METHOD.id
-      ? await replayReferenceCodonPairExperiment(content) : await replayReferenceCodonExperiment(content);
+      ? await replayReferenceCodonPairExperiment(content)
+      : saved.method.id === TRNA_REFERENCE_METHOD.id ? await replayReferenceTrnaExperiment(content) : await replayReferenceCodonExperiment(content);
     if (command.outputPath) await writeExperiment(command.outputPath, experiment);
     return summarize(experiment, true);
   }
@@ -176,6 +189,12 @@ export async function executeCodonReferenceCommand(command: Exclude<CodonReferen
     const content = (await readCodonInput(command.experimentPath, GENOME_IMPORT_LIMITS.bytes)).replace(/^\uFEFF/, '');
     const experiment = await replayReferenceCodonPairExperiment(content);
     await writeContent(command.outputPath, exportReferenceCodonPairTable(experiment));
+    return summarize(experiment, true);
+  }
+  if (command.type === 'export-trna') {
+    const content = (await readCodonInput(command.experimentPath, GENOME_IMPORT_LIMITS.bytes)).replace(/^\uFEFF/, '');
+    const experiment = await replayReferenceTrnaExperiment(content);
+    await writeContent(command.outputPath, exportReferenceTrnaTable(experiment));
     return summarize(experiment, true);
   }
   const content = await readCodonInput(command.genomePath, GENOME_IMPORT_LIMITS.bytes);
@@ -187,9 +206,11 @@ export async function executeCodonReferenceCommand(command: Exclude<CodonReferen
   const matching = command.record ? genomes.filter(genome => genome.phage.accession === command.record || genome.phage.localGenome?.contentId === command.record) : genomes;
   if (matching.length !== 1) throw new Error('Select exactly one record with --record. Run inspect to find a unique accession or full content ID.');
   const genome = matching[0];
-  const referenceText = await readCodonInput(command.referencePath, GENOME_IMPORT_LIMITS.bytes);
+  const referenceText = await readCodonInput(command.referencePath, command.type === 'analyze-trna' ? TRNA_REFERENCE_LIMITS.bytes : GENOME_IMPORT_LIMITS.bytes);
   const experiment = command.type === 'analyze-pairs'
     ? await createReferenceCodonPairExperiment(referenceGenomeFromPhage(genome.phage), genome.sequence, referenceText, { geneIds: command.geneIds })
+    : command.type === 'analyze-trna'
+      ? await createReferenceTrnaExperiment(referenceGenomeFromPhage(genome.phage), genome.sequence, referenceText, { geneIds: command.geneIds })
     : await createReferenceCodonExperiment(referenceGenomeFromPhage(genome.phage), genome.sequence, referenceText,
       { geneIds: command.geneIds, zeroCountReplacement: command.zeroCountReplacement });
   await writeExperiment(command.outputPath, experiment);

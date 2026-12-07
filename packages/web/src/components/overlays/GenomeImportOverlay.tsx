@@ -11,6 +11,7 @@ import { Overlay } from './Overlay';
 import { useOverlay } from './OverlayProvider';
 import { ResearchWorkflowPanel, runResearchWorker } from './ResearchWorkflowPanel';
 import { CodonReferencePanel } from './CodonReferencePanel';
+import { TrnaReferencePanel } from './TrnaReferencePanel';
 import { SavedResearchPanel } from './SavedResearchPanel';
 import { GenomeCdsPanel } from './GenomeCdsPanel';
 
@@ -334,6 +335,7 @@ export function GenomeImportOverlay({ repository = null, onSelectPhage }: {
         {genomes.length > 0 && <p>{genomes.length} local records in this session. Deposited structures, protein embeddings and pre-computed host-reference annotations are unavailable for imported records. Supply your own codon-count reference below for reference-relative CDS scoring.</p>}
         <GenomeCdsPanel />
         <CodonReferencePanel />
+        <TrnaReferencePanel />
         <ResearchWorkflowPanel onSelectPhage={onSelectPhage} />
       </div>
     </Overlay>

@@ -255,6 +255,41 @@ from observed zeros. Both exports are available through standalone experiment
 replay and can be composed into saved research workflows. The browser's local
 reference snapshots accept either CAI or CPB experiments.
 
+For **supplied-reference tRNA adaptation (tAI)**, use **Reference-backed tRNA
+adaptation** in the same local-genome workbench. Import a versioned JSON
+reference with tRNA gene-copy counts, their counting definition, and an explicit
+codon-to-isoacceptor decoding-efficiency matrix. Copy counts and decoding rules
+have separate source attributions; the explorer does not invent a host tRNA
+pool or infer wobble rules from an anticodon label. The panel explains the input
+schema and displays every normalized codon weight alongside the per-CDS scores.
+
+The calculation sums gene copies times supplied efficiency, normalizes across
+the 60 standard-code non-Met sense codons, and takes a codon-weighted geometric
+mean. Compatible query tables 1 and 11 are supported. Complete initiation
+positions, other Met codons and stops are excluded; joined/reverse transcripts
+and deposited phase are reconstructed from the annotations. Incomplete
+reference coverage leaves normalization unavailable. Explicit zero weights are
+either unavailable or receive the reference's declared geometric-mean
+replacement; missing evidence and numerical underflow never become invented
+zeros. Pooled tAI includes only fully scorable CDS and reports that coverage.
+
+```bash
+phage-explorer codon-reference analyze-trna --genome query.gb \
+  --reference trna-reference.json --output trna-experiment.json
+phage-explorer codon-reference verify --experiment trna-experiment.json
+phage-explorer codon-reference export-trna --experiment trna-experiment.json \
+  --output trna-evidence.tsv
+phage-explorer workflow replay-experiment --input trna-experiment.json \
+  --format tsv --output replayed-trna-evidence.tsv
+```
+
+JSON preserves the exact private query, annotations, source reference and
+decoding assumptions. TSV includes query/input identities, per-CDS counts and
+exclusions, all reference weights and each isoacceptor's contribution. Browser
+reopening, local saved tRNA experiments and standalone workflow replay
+recompute the full evidence before accepting it. tAI describes adaptation to
+the supplied model; it does not measure expression, host range or infectivity.
+
 Local-file import also accepts gzip-compressed FASTA, GenBank, embedded-FASTA GFF3, catalog snapshots
 and genome bundles in both browser and terminal. Gzip members are decoded in order
 with checksum validation; damaged archives, incomplete members and trailing data

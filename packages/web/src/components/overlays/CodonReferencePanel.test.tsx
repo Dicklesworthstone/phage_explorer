@@ -8,6 +8,8 @@ import { serializeAnalysisRecord } from '../../../../core/src/analysis-result';
 import { executeCodonReferenceRequest, type CodonReferenceRequest, type CodonReferenceResponse } from '../../workers/codon-reference.worker';
 import { useLocalGenomes } from '../../db/local-genomes';
 import { CodonReferencePanel } from './CodonReferencePanel';
+import { TrnaReferencePanel } from './TrnaReferencePanel';
+import { getGeneticCode } from '../../../../core/src/codons';
 
 type Props = Record<string, unknown>;
 const noop = () => {};
@@ -69,7 +71,7 @@ class ComputationWorker {
       try { callback?.({ data: { type: 'result', experiment: await executeCodonReferenceRequest(captured) } } as MessageEvent<CodonReferenceResponse>); }
       catch (cause) { callback?.({ data: { type: 'error', message: cause instanceof Error ? cause.message : String(cause) } } as MessageEvent<CodonReferenceResponse>); }
     };
-    if (hold && request.type === 'analyze-pairs') held.push(compute); else void compute();
+    if (hold && (request.type === 'analyze-pairs' || request.type === 'analyze-trna')) held.push(compute); else void compute();
   }
 }
 async function settle(action: () => void = noop) {
@@ -109,6 +111,27 @@ async function setup() {
   await load('Codon reference JSON file', '\uFEFF' + serializeAnalysisRecord(corpus.record));
   await until(() => container.textContent.includes('Loaded source-backed reference for the next analysis'));
   await measure('pairs');
+}
+const trnaSource = { name: 'trna-query.gb', text: 'LOCUS       TRNA_QUERY 12 bp DNA linear\nACCESSION   TRNA_QUERY\nFEATURES             Location/Qualifiers\n'
+  + '     CDS             1..12\n                     /transl_table=11\nORIGIN\n        1 atgaaaaagtaa\n//\n' };
+function trnaReference() {
+  const codons = Object.fromEntries(Object.entries(getGeneticCode(11).codons).filter(([, aa]) => aa !== '*' && aa !== 'M')
+    .map(([codon]) => [codon, [] as Array<{ trnaId: string; efficiency: number }> ]));
+  codons.AAA = [{ trnaId: 'lys-UUU', efficiency: 1 }];
+  codons.AAG = [{ trnaId: 'lys-UUU', efficiency: 0.25 }, { trnaId: 'lys-CUU', efficiency: 0.5 }];
+  return { format: 'phage-explorer-trna-reference', version: 1, name: 'Explicit synthetic decoding control', organism: 'Synthetic', geneticCode: 11,
+    source: { citation: 'Synthetic numerical control, not a biological reference', version: '1', units: 'gene-copies', copyNumberDefinition: 'Literal synthetic copies' },
+    isoacceptors: [{ id: 'lys-UUU', anticodon: 'UUU', aminoAcid: 'K', geneCopies: 4 }, { id: 'lys-CUU', anticodon: 'CUU', aminoAcid: 'K', geneCopies: 2 }],
+    decoding: { citation: 'Explicit synthetic coefficients', version: '1', codons }, zeroWeightPolicy: 'unavailable' };
+}
+async function setupTrna() {
+  const imported = await importLocalGenomes(trnaSource);
+  useLocalGenomes.setState({ genomes: imported.genomes });
+  const fail = (cause: unknown) => errors.push(cause);
+  root = renderer.createContainer(container, ConcurrentRoot, null, false, null, '', fail, fail, fail, noop, null);
+  await settle(() => { renderer.updateContainerSync(<TrnaReferencePanel />, root!, null); renderer.flushSyncWork(); });
+  await load('tRNA reference JSON file', JSON.stringify(trnaReference()));
+  await until(() => button('Analyze against tRNA reference').props.disabled === false);
 }
 
 describe('mounted reference codon-pair workflow', () => {
@@ -171,6 +194,53 @@ describe('mounted reference codon-pair workflow', () => {
     await settle(() => useLocalGenomes.setState({ genomes: imported.genomes }));
     await until(() => control('Reference-analysis genome', 'select').props.value !== '');
     await click('Analyze codon pairs against source corpus');
+    await settle(() => { renderer.updateContainerSync(null, root!, null); renderer.flushSyncWork(); });
+    await act(async () => { await held.shift()!(); }); await settle();
+    expect(container.children.length).toBe(0); expect(errors.length).toBe(0);
+  });
+
+  it('runs the supplied tRNA workflow, exports full evidence and reopens the saved calculation', async () => {
+    await setupTrna(); await click('Analyze against tRNA reference');
+    await until(() => container.textContent.includes('Pooled tAI:'));
+    expect(container.textContent).toContain('Pooled tAI: 0.707107');
+    expect(container.textContent).toContain('Fully scored CDS: 1/1; eligible codons in those CDS: 2');
+    await click('Export tRNA experiment'); await click('Export complete tRNA evidence TSV');
+    const content = await downloads[0].blob.text();
+    expect(JSON.parse(content).method.id).toBe('reference-trna-adaptation');
+    expect(await downloads[1].blob.text()).toContain('AAA');
+    await load('Reopen and verify tRNA experiment', '\uFEFF' + content);
+    await until(() => container.textContent.includes('Verified saved tRNA experiment'));
+    await click('Export tRNA experiment');
+    expect(await downloads[2].blob.text()).toBe(content);
+  });
+
+  it('shows missing global tRNA reference coverage as unavailable and retains its evidence', async () => {
+    await setupTrna();
+    const reference = trnaReference(); delete reference.decoding.codons.GGC;
+    await load('tRNA reference JSON file', JSON.stringify(reference));
+    await click('Analyze against tRNA reference');
+    await until(() => container.textContent.includes('Pooled tAI:'));
+    expect(container.textContent).toContain('Pooled tAI: Unavailable');
+    expect(container.textContent).toContain('Incomplete 60-codon reference coverage');
+    expect(container.textContent).toContain('Fully scored CDS: 0/1');
+    await click('Export tRNA experiment');
+    expect(JSON.parse(await downloads[0].blob.text()).method.id).toBe('reference-trna-adaptation');
+  });
+
+  it('discards tRNA results after cancellation, removed input and unmount', async () => {
+    await setupTrna(); hold = true;
+    await click('Analyze against tRNA reference'); expect(held.length).toBe(1);
+    await click('Cancel tRNA analysis');
+    await act(async () => { await held.shift()!(); }); await settle();
+    expect(container.textContent).not.toContain('Pooled tAI:');
+    await click('Analyze against tRNA reference');
+    await settle(() => useLocalGenomes.setState({ genomes: [] }));
+    await act(async () => { await held.shift()!(); }); await settle();
+    expect(container.textContent).not.toContain('Pooled tAI:');
+    const imported = await importLocalGenomes(trnaSource);
+    await settle(() => useLocalGenomes.setState({ genomes: imported.genomes }));
+    await until(() => control('tRNA-analysis genome', 'select').props.value !== '');
+    await click('Analyze against tRNA reference');
     await settle(() => { renderer.updateContainerSync(null, root!, null); renderer.flushSyncWork(); });
     await act(async () => { await held.shift()!(); }); await settle();
     expect(container.children.length).toBe(0); expect(errors.length).toBe(0);

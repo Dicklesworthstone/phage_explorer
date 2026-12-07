@@ -5,6 +5,8 @@ import { createReferenceCodonExperiment, replayReferenceCodonExperiment,
 import { CODON_PAIR_REFERENCE_METHOD, createReferenceCodonPairExperiment, replayReferenceCodonPairExperiment,
   type ReferenceCodonPairExperiment, type ReferenceCodonPairOptions } from '../../../core/src/analysis/codon-pair-reference';
 import { parseAnalysisRecord } from '../../../core/src/analysis-result';
+import { TRNA_REFERENCE_METHOD, createReferenceTrnaExperiment, replayReferenceTrnaExperiment,
+  type ReferenceTrnaExperiment, type ReferenceTrnaOptions } from '../../../core/src/analysis/trna-reference';
 
 export type CodonScoreRequest =
   | { type: 'analyze'; genome: ReferenceCodonGenome; sequence: string; referenceText: string; options: ReferenceCodonOptions }
@@ -14,9 +16,12 @@ export type CodonPairScoreRequest =
   | { type: 'analyze-pairs'; genome: ReferenceCodonGenome; sequence: string; referenceText: string; options: ReferenceCodonPairOptions }
   | { type: 'verify-pairs'; content: string };
 export type CodonAnalysisReplayRequest = { type: 'verify-analysis'; content: string };
+export type TrnaScoreRequest =
+  | { type: 'analyze-trna'; genome: ReferenceCodonGenome; sequence: string; referenceText: string; options: ReferenceTrnaOptions }
+  | { type: 'verify-trna'; content: string };
 export type CodonAnalysisExperiment = ReferenceCodonExperiment | ReferenceCodonPairExperiment;
-export type CodonReferenceRequest = CodonScoreRequest | CodonPairScoreRequest | CodonCorpusRequest | CodonAnalysisReplayRequest;
-export type CodonReferenceResult = CodonAnalysisExperiment | CodonReferenceCorpus;
+export type CodonReferenceRequest = CodonScoreRequest | CodonPairScoreRequest | CodonCorpusRequest | CodonAnalysisReplayRequest | TrnaScoreRequest;
+export type CodonReferenceResult = CodonAnalysisExperiment | CodonReferenceCorpus | ReferenceTrnaExperiment;
 export type CodonReferenceResponse =
   | { type: 'result'; experiment: CodonReferenceResult }
   | { type: 'error'; message: string };
@@ -25,6 +30,7 @@ export function executeCodonReferenceRequest(request: CodonCorpusRequest): Promi
 export function executeCodonReferenceRequest(request: CodonScoreRequest): Promise<ReferenceCodonExperiment>;
 export function executeCodonReferenceRequest(request: CodonPairScoreRequest): Promise<ReferenceCodonPairExperiment>;
 export function executeCodonReferenceRequest(request: CodonAnalysisReplayRequest): Promise<CodonAnalysisExperiment>;
+export function executeCodonReferenceRequest(request: TrnaScoreRequest): Promise<ReferenceTrnaExperiment>;
 export function executeCodonReferenceRequest(request: CodonReferenceRequest): Promise<CodonReferenceResult>;
 export async function executeCodonReferenceRequest(request: CodonReferenceRequest): Promise<CodonReferenceResult> {
   if (!request || typeof request !== 'object') throw new Error('Missing codon-reference request.');
@@ -32,6 +38,8 @@ export async function executeCodonReferenceRequest(request: CodonReferenceReques
   if (request.type === 'verify') return replayReferenceCodonExperiment(request.content);
   if (request.type === 'analyze-pairs') return createReferenceCodonPairExperiment(request.genome, request.sequence, request.referenceText, request.options);
   if (request.type === 'verify-pairs') return replayReferenceCodonPairExperiment(request.content);
+  if (request.type === 'analyze-trna') return createReferenceTrnaExperiment(request.genome, request.sequence, request.referenceText, request.options);
+  if (request.type === 'verify-trna') return replayReferenceTrnaExperiment(request.content.replace(/^\uFEFF/, ''));
   if (request.type === 'verify-analysis') {
     const saved = await parseAnalysisRecord(request.content.replace(/^\uFEFF/, ''));
     if (saved.method.id === CODON_PAIR_REFERENCE_METHOD.id) return replayReferenceCodonPairExperiment(request.content.replace(/^\uFEFF/, ''));
@@ -55,6 +63,7 @@ export function runCodonReferenceTask(createWorker: () => CodonReferenceWorkerPo
 export function runCodonReferenceTask(createWorker: () => CodonReferenceWorkerPort, request: CodonScoreRequest, signal: AbortSignal): Promise<ReferenceCodonExperiment>;
 export function runCodonReferenceTask(createWorker: () => CodonReferenceWorkerPort, request: CodonPairScoreRequest, signal: AbortSignal): Promise<ReferenceCodonPairExperiment>;
 export function runCodonReferenceTask(createWorker: () => CodonReferenceWorkerPort, request: CodonAnalysisReplayRequest, signal: AbortSignal): Promise<CodonAnalysisExperiment>;
+export function runCodonReferenceTask(createWorker: () => CodonReferenceWorkerPort, request: TrnaScoreRequest, signal: AbortSignal): Promise<ReferenceTrnaExperiment>;
 export function runCodonReferenceTask(createWorker: () => CodonReferenceWorkerPort, request: CodonReferenceRequest, signal: AbortSignal): Promise<CodonReferenceResult>;
 export function runCodonReferenceTask(createWorker: () => CodonReferenceWorkerPort, request: CodonReferenceRequest,
   signal: AbortSignal): Promise<CodonReferenceResult> {
@@ -83,6 +92,8 @@ export function runCodonReferenceTask(createWorker: () => CodonReferenceWorkerPo
           : 'analysis' in response.experiment && Array.isArray(response.experiment.analysis?.genes)
             && (request.type === 'analyze-pairs' || request.type === 'verify-pairs'
               ? response.experiment.record.method?.id === CODON_PAIR_REFERENCE_METHOD.id
+              : request.type === 'analyze-trna' || request.type === 'verify-trna'
+                ? response.experiment.record.method?.id === TRNA_REFERENCE_METHOD.id
               : request.type === 'verify-analysis'
                 ? [CODON_PAIR_REFERENCE_METHOD.id, 'reference-codon-adaptation'].includes(response.experiment.record.method?.id)
                 : response.experiment.record.method?.id === 'reference-codon-adaptation'))) finish(response.experiment);
