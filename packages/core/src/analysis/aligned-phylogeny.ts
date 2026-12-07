@@ -9,7 +9,7 @@
  * taxon. Pangenome input replays its recorded alignment before projection;
  * neither import path independently establishes biological homology.
  */
-import { analysisJson, createAnalysisRecord, parseAnalysisRecord, type AnalysisRecord } from '../analysis-result';
+import { analysisJson, createAnalysisRecord, parseAnalysisRecord, serializeAnalysisRecord, type AnalysisRecord } from '../analysis-result';
 import { fitNonnegativeTreeBranches, type PhylogenyBranchFit } from './phylogeny-branch-fit';
 
 export const ALIGNED_PHYLOGENY_METHOD = { id: 'aligned-dna-neighbor-joining', version: '1.0.0', implementation: 'typescript' } as const;
@@ -620,6 +620,10 @@ export async function createPangenomePhylogenyExperiment(input: PangenomePhyloge
   const { replayAlignmentPangenome } = await import('./alignment-pangenome');
   abort(signal);
   const parent = await replayAlignmentPangenome(captured.experiment.replace(/^\uFEFF/, ''));
+  if (options.branchLengths === 'nonnegative-least-squares'
+    && serializeAnalysisRecord(parent.record) !== serializeAnalysisRecord(JSON.parse(captured.experiment.replace(/^\uFEFF/, '')))) {
+    throw new Error('Refitted phylogeny requires the complete canonical pangenome parent; unverified claims are not retained as evidence.');
+  }
   abort(signal);
   const reference = parent.graph.alignment.find(row => row.id === parent.graph.options.referenceId);
   if (!reference) throw new Error('Reconstructed pangenome has no reference sequence.');
@@ -697,11 +701,13 @@ export async function replayAlignedPhylogenyExperiment(content: string, signal?:
     const { columnPolicy: _policy, ...options } = saved.parameters;
     const fresh = await createPangenomePhylogenyExperiment(saved.inputs[0].data as unknown as PangenomePhylogenySource,
       options as unknown as PhylogenyOptions, signal);
-    if (fresh.record.cacheKey !== saved.cacheKey || fresh.record.resultId !== saved.resultId) throw new Error('Recomputed pangenome alignment, projection or phylogeny differs from the saved experiment.');
+    if (fresh.record.cacheKey !== saved.cacheKey || fresh.record.resultId !== saved.resultId
+      || fitted && serializeAnalysisRecord(fresh.record) !== serializeAnalysisRecord(saved)) throw new Error('Recomputed pangenome alignment, projection or phylogeny differs from the saved experiment.');
     return fresh;
   }
   if (saved.inputs.length !== 1 || saved.inputs[0].id !== 'alignment' || Object.keys(saved.parameters).sort().join('|') !== explicitOptions.sort().join('|')) throw new Error('Experiment requires one original alignment and all explicit options.');
   const experiment = await createAlignedPhylogenyExperiment(saved.inputs[0].data as unknown as PhylogenySource, saved.parameters as unknown as PhylogenyOptions, signal);
-  if (experiment.record.cacheKey !== saved.cacheKey || experiment.record.resultId !== saved.resultId) throw new Error('Recomputed phylogeny differs from the saved experiment.');
+  if (experiment.record.cacheKey !== saved.cacheKey || experiment.record.resultId !== saved.resultId
+    || fitted && serializeAnalysisRecord(experiment.record) !== serializeAnalysisRecord(saved)) throw new Error('Recomputed phylogeny differs from the saved experiment.');
   return experiment;
 }

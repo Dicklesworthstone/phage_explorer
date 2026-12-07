@@ -71,6 +71,7 @@ export function AlignedPhylogenyPanel({ onTemporalRoot, onAncestralRoot }: {
   const [inputMode, setInputMode] = useState<'alignment' | 'pangenome'>('alignment');
   const [pangenomeFile, setPangenomeFile] = useState<File | null>(null), [pangenomeContent, setPangenomeContent] = useState('');
   const [distance, setDistance] = useState<PhylogenyOptions['distance']>('p-distance');
+  const [branchLengths, setBranchLengths] = useState<NonNullable<PhylogenyOptions['branchLengths']>>('nj');
   const [bootstrap, setBootstrap] = useState('0'), [seed, setSeed] = useState('1');
   const [blockSize, setBlockSize] = useState('1');
   const [excludedRegions, setExcludedRegions] = useState('');
@@ -87,6 +88,7 @@ export function AlignedPhylogenyPanel({ onTemporalRoot, onAncestralRoot }: {
     setExcludedRegions(accepted.options.excludedRegions?.map(region => `${region.start}:${region.end}`).join(',') ?? '');
     setBootstrap(String(accepted.options.bootstrap)); setSeed(String(accepted.options.seed)); setConfirmed(true); setDistancePage(0);
     setBlockSize(String(accepted.options.bootstrapBlockSize ?? 1));
+    setBranchLengths(accepted.options.branchLengths ?? 'nj');
     const rooting = accepted.rooting?.result.rooting;
     setOutgroup(rooting?.outgroup ?? []); setRootFraction(rooting ? String(rooting.fractionFromOutgroup) : '');
     setRootEvidence(rooting?.evidence ?? ''); setRootDateIndependent(rooting?.dateIndependent ?? false);
@@ -104,7 +106,7 @@ export function AlignedPhylogenyPanel({ onTemporalRoot, onAncestralRoot }: {
         : 'Confirm that these are homologous, already aligned DNA columns.');
       if (!/^\d+$/.test(bootstrap) || !/^\d+$/.test(seed) || !/^\d+$/.test(blockSize)) throw new Error('Bootstrap count, block size and seed must be explicit decimal integers.');
       const options = resolvePhylogenyOptions({ distance, deletion: 'complete', bootstrap: Number(bootstrap), seed: Number(seed),
-        bootstrapBlockSize: Number(blockSize),
+        bootstrapBlockSize: Number(blockSize), branchLengths,
         excludedRegions: parsePhylogenyExcludedRegions(excludedRegions) });
       if (inputMode === 'pangenome') {
         const captured = { name: source.name, reference: source.reference, experiment: pangenomeContent }, submittedFile = pangenomeFile;
@@ -182,11 +184,18 @@ export function AlignedPhylogenyPanel({ onTemporalRoot, onAncestralRoot }: {
         <label style={label}>Sequence distance<select style={control} value={distance} onChange={e => { invalidate(); setDistance(e.target.value as PhylogenyOptions['distance']); }}>
           <option value="p-distance">Observed p-distance</option><option value="jc69">JC69 correction (rejects saturation)</option><option value="k80">K80 transition/transversion correction (rejects saturation)</option>
           <option value="tn93">TN93 unequal base frequencies and two transition classes</option></select></label>
+        <label style={label}>Branch lengths<select style={control} value={branchLengths}
+          onChange={event => { invalidate(); setBranchLengths(event.target.value as NonNullable<PhylogenyOptions['branchLengths']>); }}>
+          <option value="nj">Original signed NJ lengths</option>
+          <option value="nonnegative-least-squares">Fit nonnegative lengths on the NJ topology</option></select></label>
         <label style={label}>Site-bootstrap replicates (0 or 20–200)<input style={control} type="number" required min={0} max={200} step={1} value={bootstrap} onChange={e => { invalidate(); setBootstrap(e.target.value); }} /></label>
         <label style={label}>Bootstrap block size (1 = individual sites)<input style={control} type="number" required min={1} max={PHYLOGENY_LIMITS.sites} step={1}
           value={blockSize} aria-describedby={`${id}-block-help`} onChange={event => { invalidate(); setBlockSize(event.target.value); }} /></label>
         <label style={label}>Phylogeny seed (0–4294967295)<input style={control} type="number" required min={0} max={0xffffffff} step={1} value={seed} onChange={e => { invalidate(); setSeed(e.target.value); }} /></label>
       </div>
+      <p>Nonnegative fitting estimates every branch jointly by least squares against the observed pairwise distances, with equal pair weights and a fixed NJ topology.
+        It retains original signed lengths and both residuals. Every bootstrap tree receives the same fit.
+        Zero branches remain unresolved; this choice supplies neither a biological root nor a validated clock.</p>
       <p id={`${id}-block-help`}>Keep 1 for independent-site resampling. Larger blocks require 20–200 replicates and sample consecutive original alignment columns within each retained run.
         Blocks wrap within a run and never cross excluded, missing or reference-gap columns; each run keeps its observed site count.
         The last block is shortened when needed. A block covering every run cannot provide varying samples and is rejected.
@@ -223,7 +232,7 @@ export function AlignedPhylogenyPanel({ onTemporalRoot, onAncestralRoot }: {
         : 'I confirm these are homologous, already aligned DNA columns, not unaligned genomes.'}</label>
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: '.5rem' }}>
         <button type="submit" style={control} disabled={busy}>Infer unrooted tree</button>
-        <button type="button" style={control} onClick={() => { invalidate(); setInputMode('alignment'); setPangenomeFile(null); setPangenomeContent(''); setSource({ ...example }); setFile(null); setDistance('p-distance'); setExcludedRegions(''); setBootstrap('20'); setBlockSize('1'); setSeed('0'); setConfirmed(true); }}>Load synthetic quartet</button>
+        <button type="button" style={control} onClick={() => { invalidate(); setInputMode('alignment'); setPangenomeFile(null); setPangenomeContent(''); setSource({ ...example }); setFile(null); setDistance('p-distance'); setBranchLengths('nj'); setExcludedRegions(''); setBootstrap('20'); setBlockSize('1'); setSeed('0'); setConfirmed(true); }}>Load synthetic quartet</button>
         <button type="button" style={control} disabled={!busy} onClick={session.cancel}>Cancel tree computation</button>
       </div>
       </fieldset>
@@ -247,6 +256,7 @@ export function AlignedPhylogenyPanel({ onTemporalRoot, onAncestralRoot }: {
       <button type="button" style={control} disabled={!accepted || busy} onClick={() => exportResult('distances')}>Export distance matrix TSV</button>
       <button type="button" style={control} disabled={!accepted || busy} onClick={() => exportResult('splits')}>Export split supports JSON</button>
       <button type="button" style={control} disabled={!accepted || busy} onClick={() => exportResult('splits-tsv')}>Export split supports TSV</button>
+      <button type="button" style={control} disabled={!accepted || busy} onClick={() => exportResult('branches-tsv')}>Export original and accepted branches TSV</button>
       <button type="button" style={control} disabled={!accepted || busy} onClick={() => exportResult('alignment-fasta')}>{accepted?.pangenome ? 'Export reference-backbone FASTA' : 'Export original aligned FASTA'}</button>
       {accepted?.pangenome && <button type="button" style={control} disabled={busy} onClick={() => exportResult('pangenome-experiment')}>Export original pangenome experiment</button>}
     </div>
@@ -267,6 +277,18 @@ export function AlignedPhylogenyPanel({ onTemporalRoot, onAncestralRoot }: {
       </section>}
       <p>{verified ? 'Replay verified against fresh computation. ' : ''}{result.taxa.length} taxa; {result.usedSites}/{result.alignmentSites} columns retained; {result.variableSites} variable sites.
         {' '}{result.negativeEdges} negative and {result.zeroEdges} numerically zero edges; distance reconstruction RMSE {number(result.distanceResidualRMSE)}.</p>
+      {result.branchFit && <section aria-label="Nonnegative branch-length fit">
+        <h5>Nonnegative lengths on the fixed NJ topology</h5>
+        <p>{result.branchFit.pairs} observed pairs with equal weights. Original NJ RMSE: {number(result.branchFit.originalResidualRMSE)};
+          accepted fit RMSE: {number(result.branchFit.residualRMSE)}. Original negative limbs: {result.branchFit.originalNegativeEdges}.
+          The nonnegative constraint can increase residual error.</p>
+        <p>{result.branchFit.iterations} optimization steps; {result.branchFit.bootstrapFits} bootstrap trees refitted.
+          Maximum scaled optimality residual: {number(Math.max(result.branchFit.certificate.normalizedStationarity,
+            result.branchFit.certificate.normalizedDualViolation, result.branchFit.certificate.normalizedComplementarity))}
+          {' '}(tolerance {number(result.branchFit.certificate.tolerance)}). This checks the numerical fit and does not estimate biological confidence.</p>
+        <p>The experiment and branch TSV retain every original signed NJ length beside its accepted value.
+          Zero or numerically unresolved edges cannot determine a root placement.</p>
+      </section>}
       {accepted.options.excludedRegions && <section aria-label="Explicit alignment region exclusions">
         <h5>User-selected alignment exclusions</h5>
         <p>Requested intervals: {accepted.options.excludedRegions.map(region => `[${region.start}, ${region.end})`).join(', ')}.
@@ -292,8 +314,8 @@ export function AlignedPhylogenyPanel({ onTemporalRoot, onAncestralRoot }: {
       <div style={{ overflowX: 'auto' }}><table aria-label="Positive-length unrooted splits"><thead><tr><th>Split side</th><th>Complement</th><th>Length</th><th>Bootstrap count</th><th>Proportion</th></tr></thead>
         <tbody>{result.splits.map(split => <tr key={JSON.stringify(split.side)}><td>{split.side.join(', ')}</td><td>{split.other.join(', ')}</td><td>{number(split.length)}</td><td>{split.bootstrapCount ?? 'Unavailable'}</td><td>{split.support === null ? 'Unavailable' : number(split.support)}</td></tr>)}</tbody></table></div>
       {!result.splits.length && <p>No positive-length internal splits were resolved. Drawn binary connections are not evidence of resolution.</p>}
-      <details><summary>Signed branch lengths (display-node IDs, not ancestral identities)</summary><table aria-label="Signed NJ branch lengths"><thead><tr><th>First endpoint</th><th>Second endpoint</th><th>Signed length</th></tr></thead>
-        <tbody>{result.tree.edges.map((edge, index) => <tr key={index}><td>{result.tree.nodes[edge.a].label ?? `Display node ${edge.a}`}</td><td>{result.tree.nodes[edge.b].label ?? `Display node ${edge.b}`}</td><td>{number(edge.length)}</td></tr>)}</tbody></table></details>
+      <details><summary>Branch lengths (display-node IDs, not ancestral identities)</summary><table aria-label={result.branchFit ? 'Original and fitted branch lengths' : 'Signed NJ branch lengths'}><thead><tr><th>First endpoint</th><th>Second endpoint</th><th>Original signed NJ length</th>{result.branchFit && <th>Accepted nonnegative length</th>}</tr></thead>
+        <tbody>{result.tree.edges.map((edge, index) => <tr key={index}><td>{result.tree.nodes[edge.a].label ?? `Display node ${edge.a}`}</td><td>{result.tree.nodes[edge.b].label ?? `Display node ${edge.b}`}</td><td>{number(result.branchFit?.originalEdges[index].length ?? edge.length)}</td>{result.branchFit && <td>{number(edge.length)}</td>}</tr>)}</tbody></table></details>
       <button type="button" style={control} aria-expanded={showDistances} onClick={() => setShowDistances(!showDistances)}>Inspect pairwise distances</button>
       {showDistances && <><table aria-label="Aligned DNA pairwise distances"><thead><tr><th>First taxon</th><th>Second taxon</th><th>{accepted.options.distance}</th></tr></thead><tbody>
         {pairs.slice(page * 50, (page + 1) * 50).map(pair => <tr key={`${pair.a}:${pair.b}`}><td>{pair.a}</td><td>{pair.b}</td><td>{number(pair.distance)}</td></tr>)}</tbody></table>
@@ -308,7 +330,7 @@ export function AlignedPhylogenyPanel({ onTemporalRoot, onAncestralRoot }: {
         <div><button type="button" disabled={!page} onClick={() => setDistancePage(page - 1)}>Previous distances</button> {page + 1}/{pages} <button type="button" disabled={page + 1 === pages} onClick={() => setDistancePage(page + 1)}>Next distances</button></div></>}
       <details><summary>Excluded alignment columns (0-based)</summary><p>{result.excludedColumns.length ? result.excludedColumns.join(', ') : 'None'}</p></details>
       <details open><summary>Method assumptions and limits</summary>{result.warnings.map(warning => <p key={warning}>{warning}</p>)}</details>
-      <p>Unrooted Newick preserves signed lengths and labels supported internal branches with bootstrap percentages (0–100), not probabilities.
+      <p>Unrooted Newick preserves the accepted {result.branchFit ? 'nonnegative fitted' : 'signed NJ'} lengths and labels supported internal branches with bootstrap percentages (0–100), not probabilities.
         The split table and TSV use fractions (0–1); unavailable support is omitted, not zero. The arbitrary serialization root has no support label.
         Do not feed that root into dated-tree diagnostics as a biological rooting decision. Independently justified rooting and compatible nonnegative lengths are separate prerequisites.</p>
       <p>Distance and split TSV include method and result identity in # metadata comments.
@@ -325,7 +347,7 @@ bun run phylogeny export --experiment aligned-phylogeny-experiment.json --format
       <section aria-label="Explicit outgroup rooting">
         <h4>Record an explicit outgroup root hypothesis</h4>
         <p>Choose the outgroup and position along its separating branch. No midpoint, rooting evidence or date-independence is assumed.
-          The original inference and any parent pangenome are freshly replayed. This operation does not independently infer a biological root, validate a clock or supply root confidence.</p>
+          The accepted inference and any parent pangenome are freshly replayed. This operation does not independently infer a biological root, validate a clock or supply root confidence.</p>
         <form onSubmit={root}><fieldset disabled={busy} style={{ display: 'grid', gap: '.75rem' }}><legend>User-specified rooting decision</legend>
           <label style={label}>Outgroup taxa (explicit selection)<select multiple required value={outgroup} size={Math.min(result.taxa.length, 8)}
             onChange={event => { setOutgroup(Array.from(event.target.selectedOptions, option => option.value)); setLocalError(null); }}>
@@ -337,8 +359,8 @@ bun run phylogeny export --experiment aligned-phylogeny-experiment.json --format
             onChange={event => { setRootEvidence(event.target.value); setLocalError(null); }} /></label>
           <label style={{ display: 'flex', gap: '.5rem', alignItems: 'center', minHeight: 44 }}><input type="checkbox" required checked={rootDateIndependent}
             onChange={event => { setRootDateIndependent(event.target.checked); setLocalError(null); }} />I confirm that neither the outgroup choice nor root placement used collection dates.</label>
-          <p>Every original taxon and pairwise path is retained. At least two ingroup taxa must remain. Nonseparable outgroups, zero-length root edges
-            and any negative original branch (including roundoff negatives) are rejected rather than rearranged or clipped.</p>
+          <p>Every taxon and accepted parent path is retained. At least two ingroup taxa must remain. Nonseparable outgroups, zero-length root edges,
+            numerically unresolved refitted edges and any negative accepted branch (including roundoff negatives) are rejected.</p>
           <button type="submit" style={control} disabled={busy}>Create rooted hypothesis</button>
         </fieldset></form>
         {acceptedRoot && rootChanged && <p role="status">Root draft changed. The original unrooted result remains available; create the new hypothesis before exporting a root.</p>}

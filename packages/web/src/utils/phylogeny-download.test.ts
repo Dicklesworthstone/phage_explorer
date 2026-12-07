@@ -12,7 +12,7 @@ test('browser downloads and verified headless exports have identical bytes in al
   const experiment = await createAlignedPhylogenyExperiment(source, { bootstrap: 20, seed: 42 });
   const content = serializeAnalysisRecord(experiment.record);
   const formats = [
-    ['newick', 'newick'], ['distances', 'distances-tsv'], ['splits-tsv', 'splits-tsv'], ['alignment-fasta', 'alignment-fasta'],
+    ['newick', 'newick'], ['distances', 'distances-tsv'], ['splits-tsv', 'splits-tsv'], ['branches-tsv', 'branches-tsv'], ['alignment-fasta', 'alignment-fasta'],
   ] as const;
   for (const [browser, terminal] of formats) {
     const saved = preparePhylogenyDownload(experiment, browser);
@@ -20,6 +20,18 @@ test('browser downloads and verified headless exports have identical bytes in al
     assert.equal(saved.content, headless.output);
   }
   assert.ok(preparePhylogenyDownload(experiment, 'newick').content.includes(')100:'));
+});
+
+test('refitted branch downloads preserve signed original evidence and agree with verified native exports', async () => {
+  const experiment = await createAlignedPhylogenyExperiment({ ...source, fasta: '>A\nAAAAAAAA\n>B\nAAAAAAAC\n>C\nAAAAAACC\n' },
+    { distance: 'jc69', branchLengths: 'nonnegative-least-squares' });
+  const browser = preparePhylogenyDownload(experiment, 'branches-tsv');
+  const native = await performPhylogenyTask({ type: 'export', content: serializeAnalysisRecord(experiment.record), format: 'branches-tsv' });
+  assert.equal(browser.content, native.output);
+  assert.equal(browser.mimeType, 'text/tab-separated-values');
+  const row = browser.content.split('\n').map(line => line.split('\t')).find(cells => cells[2] === '"B"' || cells[3] === '"B"')!;
+  assert.ok(Number(row[4]) < 0); assert.equal(Number(row[5]), 0);
+  assert.equal((await replayAlignedPhylogenyExperiment(preparePhylogenyDownload(experiment, 'experiment').content)).record.resultId, experiment.record.resultId);
 });
 
 test('browser JSON remains exactly replayable by core and headless verification', async () => {

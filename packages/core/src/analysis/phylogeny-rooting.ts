@@ -186,7 +186,8 @@ export async function replayRootedPhylogenyExperiment(content: string, signal?: 
     throw new Error('Linked root requires the exact pangenome-derived parent and its original phylogeny options.');
   }
   const replayed = await bindRoot(unrooted, rooting, signal);
-  if (replayed.record.cacheKey !== saved.cacheKey || replayed.record.resultId !== saved.resultId) throw new Error('Recomputed rooted phylogeny differs from the saved experiment.');
+  if (replayed.record.cacheKey !== saved.cacheKey || replayed.record.resultId !== saved.resultId
+    || fitted && serializeAnalysisRecord(replayed.record) !== serializeAnalysisRecord(saved)) throw new Error('Recomputed rooted phylogeny differs from the saved experiment.');
   return replayed;
 }
 

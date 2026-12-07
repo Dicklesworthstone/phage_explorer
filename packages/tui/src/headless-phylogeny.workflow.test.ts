@@ -45,6 +45,58 @@ async function rehash(record: AnalysisRecord) {
 }
 const temporary = () => mkdtemp(join(tmpdir(), 'phage-cli-workflow-'));
 
+test('native inference exposes explicit branch fitting while preserving the default signed estimator', () => {
+  const args = ['infer', '--input', 'aligned.fa', '--alignment', 'provided', '--name', 'Cohort', '--reference', 'Supplied homology', '--output', 'new.json'];
+  const original = parsePhylogenyCommand(args), fitted = parsePhylogenyCommand([...args, '--branch-lengths', 'nonnegative-least-squares']);
+  assert(original.type === 'infer' && fitted.type === 'infer');
+  assert.equal(original.options.branchLengths, undefined);
+  assert.equal(fitted.options.branchLengths, 'nonnegative-least-squares');
+  assert.deepEqual(parsePhylogenyCommand([...args, '--branch-lengths', 'nj']), original);
+  assert.throws(() => parsePhylogenyCommand([...args, '--branch-lengths', 'clip']), /branch-lengths/);
+  assert.throws(() => parsePhylogenyCommand(['verify', '--experiment', 'saved.json', '--branch-lengths', 'nonnegative-least-squares']), /Unsupported/);
+});
+
+test('real native commands carry a refitted negative-limb alignment through rooting, ancestors and dated replay', async () => {
+  const dir = await temporary(), input = '\uFEFF>A original\r\nAAAAAAAA\r\n>B\r\nAAAAAAAC\r\n>C\r\nAAAAAACC\r\n';
+  await writeFile(join(dir, 'aligned.fa'), input);
+  await writeFile(join(dir, 'rooting.json'), JSON.stringify({ outgroup: ['A'], fractionFromOutgroup: .5,
+    evidence: 'Synthetic date-independent half-edge root', dateIndependent: true }));
+  await writeFile(join(dir, 'metadata.json'), JSON.stringify({ name: 'Refitted synthetic cohort', kind: 'demo',
+    description: 'Analytic three-taxon branch and dating oracle.', reference: null, license: 'CC0 synthetic data', dateIndependent: true }));
+  await writeFile(join(dir, 'dates.tsv'), 'sampleId\tcollectionDate\tdateSource\nA\t2020.0\tSynthetic notebook\nB\t2021.0\tSynthetic notebook\nC\t2022.0\tSynthetic notebook\n');
+  const infer = await runPhylogenyCommand(['infer', '--input', join(dir, 'aligned.fa'), '--alignment', 'provided',
+    '--name', 'Refitted synthetic cohort', '--reference', 'Hand-counted nested substitutions', '--source', 'demo',
+    '--distance', 'jc69', '--branch-lengths', 'nonnegative-least-squares', '--output', join(dir, 'inferred.json')]);
+  assert.equal((infer as Record<string, unknown>).negativeEdges, 0);
+  const fit = (infer as Record<string, unknown>).branchFit as { originalNegativeEdges: number; residualRMSE: number };
+  assert.equal(fit.originalNegativeEdges, 1); assert.ok(fit.residualRMSE > 0);
+  await runPhylogenyCommand(['root', '--experiment', join(dir, 'inferred.json'), '--rooting', join(dir, 'rooting.json'), '--output', join(dir, 'rooted.json')]);
+  await runPhylogenyCommand(['ancestral', '--experiment', join(dir, 'rooted.json'), '--license', 'CC0 synthetic data', '--output', join(dir, 'ancestors.json')]);
+  const ancestors = await replayRootedAncestralExperiment(await readFile(join(dir, 'ancestors.json'), 'utf8'));
+  assert.ok(Number.isFinite(ancestors.result.logLikelihood)); assert.match(ancestors.input.tree.method, /nonnegative least-squares/);
+  await runPhylogenyCommand(['temporal', '--experiment', join(dir, 'rooted.json'), '--metadata', join(dir, 'metadata.json'),
+    '--samples', join(dir, 'dates.tsv'), '--output', join(dir, 'temporal.json')]);
+  await runPhylogenyCommand(['date', '--experiment', join(dir, 'temporal.json'), '--output', join(dir, 'dated.json')]);
+  const datingContent = await readFile(join(dir, 'dated.json'), 'utf8'), dated = await replayRootedDatingExperiment(datingContent);
+  // t is the analytic constrained pendant estimate. Independent normal
+  // equations for the four dated branches give rate=4t/7, root=2019.375.
+  const t = (-.75 * Math.log(5 / 6) - .75 * Math.log(2 / 3)) / 3;
+  assert.equal(dated.dating.status, 'fitted'); close(dated.dating.rate, 4 * t / 7, 1e-8);
+  close(dated.dating.rootDate!, 2019.375, 1e-7);
+  await runPhylogenyCommand(['verify', '--experiment', join(dir, 'dated.json'), '--output', join(dir, 'replayed.json')]);
+  assert.equal(await readFile(join(dir, 'replayed.json'), 'utf8'), datingContent);
+  await runPhylogenyCommand(['export', '--experiment', join(dir, 'dated.json'), '--format', 'branches-tsv', '--output', join(dir, 'branches.tsv')]);
+  const branches = await readFile(join(dir, 'branches.tsv'), 'utf8');
+  assert.ok(branches.includes(`# selected_result_id\t${dated.datingRecord.resultId}\n`));
+  assert.ok(branches.includes('# branch_lengths\tnonnegative-least-squares\n'));
+  const b = branches.split('\n').filter(line => !line.startsWith('#')).map(line => line.split('\t'))
+    .find(row => row[2] === '"B"' || row[3] === '"B"')!;
+  assert.ok(Number(b[4]) < 0); assert.equal(Number(b[5]), 0);
+  await runPhylogenyCommand(['export', '--experiment', join(dir, 'dated.json'), '--format', 'alignment-fasta', '--output', join(dir, 'original.fa')]);
+  assert.equal(await readFile(join(dir, 'original.fa'), 'utf8'), input);
+  if (process.platform !== 'win32') assert.equal((await stat(join(dir, 'dated.json'))).mode & 0o777, 0o600);
+}, 30000);
+
 const ancestralAlignment = '\uFEFF' + ['A', 'B', 'C', 'D'].map((id, i) =>
   `>${id} private fixture\r\n${'A'.repeat(i * 5)}${'G'.repeat(i + 1)}${'A'.repeat(100 - i * 5 - i - 1)}${['N-', 'RN', '--', 'AA'][i]}\r\n`).join('');
 const ancestralOptions = { startColumn: 1, endColumn: 102, gapPolicy: 'missing' as const, minPosterior: .8 };

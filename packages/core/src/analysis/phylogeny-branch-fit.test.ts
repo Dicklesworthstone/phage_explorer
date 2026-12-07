@@ -8,7 +8,7 @@ import { rootAlignedPhylogenyExperiment, replayRootedPhylogenyExperiment,
   createRootedAncestralExperiment, replayRootedAncestralExperiment } from './phylogeny-rooting';
 import { prepareRootedTemporalDataset } from './phylogeny-temporal';
 import { buildAlignmentPangenome, createAlignmentPangenomeRecord, parsePangenomeInput } from './alignment-pangenome';
-import { createAnalysisRecord, serializeAnalysisRecord } from '../analysis-result';
+import { createAnalysisRecord, parseAnalysisRecord, serializeAnalysisRecord } from '../analysis-result';
 import { exportPhylogeny } from './phylogeny-export';
 
 const near = (actual: number, expected: number, tolerance = 1e-10) =>
@@ -188,6 +188,24 @@ describe('source-backed refit, rooting, replay and export', () => {
     const missing = await createAnalysisRecord({ method: experiment.record.method, seed: experiment.record.seed,
       inputs: experiment.record.inputs, parameters, references: experiment.record.references, fields: experiment.record.fields });
     await assert.rejects(replayAlignedPhylogenyExperiment(serializeAnalysisRecord(missing)), /explicit nonnegative/);
+  });
+  test('requires full canonical fitted records and parents, including claims outside checksum fields', async () => {
+    const direct = await createAlignedPhylogenyExperiment(source, { distance: 'jc69', branchLengths: refit });
+    const unknownClaim = (record: unknown) => JSON.stringify({ ...record as object, biologicalConfidence: 'independently validated' });
+    const forged = unknownClaim(direct.record);
+    await parseAnalysisRecord(forged); // Existing checksums deliberately ignore unknown top-level fields.
+    await assert.rejects(replayAlignedPhylogenyExperiment(forged), /differs/);
+    const rooted = await rootAlignedPhylogenyExperiment(serializeAnalysisRecord(direct.record), rootDecision);
+    await assert.rejects(replayRootedPhylogenyExperiment(unknownClaim(rooted.record)), /differs/);
+    const input = parsePangenomeInput(source.fasta, source.name);
+    const parent = await createAlignmentPangenomeRecord(input, buildAlignmentPangenome(input, { alignment: 'provided', referenceId: 'A' }));
+    const pangenome = { name: source.name, reference: source.reference, experiment: serializeAnalysisRecord(parent) };
+    const linked = await createPangenomePhylogenyExperiment(pangenome, { distance: 'jc69', branchLengths: refit });
+    await assert.rejects(replayAlignedPhylogenyExperiment(unknownClaim(linked.record)), /differs/);
+    const linkedRoot = await rootAlignedPhylogenyExperiment(serializeAnalysisRecord(linked.record), rootDecision);
+    await assert.rejects(replayRootedPhylogenyExperiment(unknownClaim(linkedRoot.record)), /differs/);
+    await assert.rejects(createPangenomePhylogenyExperiment({ ...pangenome, experiment: unknownClaim(parent) },
+      { distance: 'jc69', branchLengths: refit }), /canonical pangenome parent/);
   });
   test('zero-distance bootstrap results remain unresolved after the explicit fit', () => {
     const result = inferAlignedPhylogeny('>A\nAAAA\n>B\nAAAA\n>C\nAAAA\n>D\nAAAA\n', { branchLengths: refit, bootstrap: 20 });

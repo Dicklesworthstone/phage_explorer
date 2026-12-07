@@ -2030,6 +2030,38 @@ matrix allocation; no partial genome or matrix is accepted. JSON contains the
 source sequence and is not anonymized. Successful replay establishes numerical
 reproducibility, not source authenticity or biological significance.
 
+### Fit nonnegative branch lengths on an inferred phylogeny
+
+The aligned-DNA workbench offers **Branch lengths → Fit nonnegative lengths on
+the NJ topology**. This explicit option jointly fits all branch lengths to the
+observed taxon-pair distance matrix under nonnegative constraints. It keeps the
+inferred topology and records the original signed NJ lengths, original and
+fitted residual errors, and a numerical optimality check. Negative NJ limbs can
+therefore be replaced by a documented constrained estimate before an explicit
+rooting decision and downstream ancestral or dated-tree analysis.
+
+```bash
+phage-explorer phylogeny infer --input aligned.fa --alignment provided \
+  --name "Research cohort" --reference "Alignment source and homology evidence" \
+  --distance jc69 --branch-lengths nonnegative-least-squares --output fitted.json
+phage-explorer phylogeny verify --experiment fitted.json
+phage-explorer phylogeny export --experiment fitted.json \
+  --format branches-tsv --output original-and-fitted-branches.tsv
+```
+
+The same option works with `infer-pangenome`. When bootstrap is selected, every
+replicate uses the same estimator; a failed fit or exhausted computation budget
+withholds the result. Zero branches remain unresolved, and a numerically zero
+branch cannot identify a root placement. The fit conditions on the supplied
+alignment, distance model and NJ topology: it does not establish homology, choose
+a biological root or quantify uncertainty in that topology.
+
+Original and accepted branch TSV is available in the browser and from rooted,
+ancestral, temporal and dated descendants, with their parent identities retained.
+Saved fitted experiments reconstruct and verify the complete calculation when
+reopened. The default `--branch-lengths nj` preserves signed NJ lengths and
+existing experiment identities.
+
 ### Exclude alignment regions from phylogeny
 
 Phylogeny inference accepts explicit regions to exclude from every pairwise
