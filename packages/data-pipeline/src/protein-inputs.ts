@@ -70,7 +70,12 @@ function normalize(row: CodingGeneRow): { gene: GeneInfo; splitKey: string | nul
       // transcript order; the deposited translation resolves that below.
       const strand = segment.strand ?? (encoded ? row.strand : null);
       if (strand !== '+' && strand !== '-') throw new Error('Missing CDS segment strand.');
-      return { start: segment.start, end: segment.end, strand };
+      for (const key of ['partial5Prime', 'partial3Prime']) {
+        if (Object.hasOwn(segment, key) && segment[key] !== true) throw new Error('Invalid CDS partial-boundary flag.');
+      }
+      return { start: segment.start, end: segment.end, strand,
+        ...(segment.partial5Prime ? { partial5Prime: true } : {}),
+        ...(segment.partial3Prime ? { partial3Prime: true } : {}) };
     });
     if (encoded) {
       splitKey = JSON.stringify([row.phageId, row.name, row.locusTag, row.product, row.strand, qualifiers]);

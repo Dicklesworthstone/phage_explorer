@@ -46,6 +46,61 @@ const makePhage = (genes: GeneInfo[]): PhageFull => ({
 });
 
 describe('analyzeTailFiberTropism', () => {
+  test.each([
+    { genome: 'GTGCCAAATAA', qualifiers: { _segments: [{ start: 0, end: 3, strand: '+' }, { start: 5, end: 11, strand: '+' }], transl_table: '11' }, expected: 'MK' },
+    { genome: 'TTATTTCCCAC', strand: '-', qualifiers: { _segments: [{ start: 8, end: 11, strand: '-' }, { start: 0, end: 6, strand: '-' }], transl_table: '11' }, expected: 'MK' },
+    { genome: 'CATGTGATAA', qualifiers: { codon_start: '2', transl_table: '4' }, expected: 'MW' },
+    { genome: 'ATGTAGTAA', qualifiers: { transl_table: '15' }, expected: 'MQ' },
+    { genome: 'TTGTGATAA', qualifiers: { transl_table: '25' }, expected: 'MG' },
+  ])('uses the shared exact CDS reconstruction for %p', ({ genome, strand = '+', qualifiers, expected }) => {
+    const gene = { ...makeGene('tail fiber', 0, genome.length), strand, qualifiers };
+    const phage = makePhage([gene]);
+    for (const predictions of [[], [{ geneId: gene.id, locusTag: gene.locusTag, receptor: 'LamB', confidence: 0.7 }]]) {
+      const result = analyzeTailFiberTropism(phage, genome, predictions);
+      expect(result.sequenceAnalysis?.sequence).toBe(expected);
+      expect(result.sequenceSource).toBe('translated_cds');
+    }
+  });
+
+  test('does not score duplicate gene features or invent a protein from contradictory source evidence', () => {
+    const cds = { ...makeGene('tail fiber', 0, 9), qualifiers: { translation: 'MKR' } };
+    const feature = { ...cds, id: cds.id + 1, type: 'gene' };
+    const result = analyzeTailFiberTropism(makePhage([feature, cds]), 'ATGAAAAGA');
+    expect(result.hits.map(hit => hit.gene.id)).toEqual([cds.id]);
+    expect(result.sequenceAnalysis?.sequence).toBe('MKR');
+    const contradictory = { ...cds, qualifiers: { translation: 'MKW' } };
+    expect(analyzeTailFiberTropism(makePhage([contradictory]), 'ATGAAAAGA').sequenceAnalysis).toBeNull();
+    expect(analyzeTailFiberTropism(makePhage([{ ...cds, qualifiers: { pseudo: '', translation: 'MKR' } }]), 'ATGAAAAGA').sequenceAnalysis).toBeNull();
+  });
+
+  test('validates normalized deposited translations without changing annotations or accepting mismatches', () => {
+    // Literal codons encode MKR followed by a terminal stop.
+    const genome = 'ATGAAAAGATAA';
+    for (const translation of ['mkr', ' m K\nr*\r\n']) {
+      const gene = { ...makeGene('tail fiber', 0, genome.length), qualifiers: { translation } };
+      for (const predictions of [[], [{ geneId: gene.id, locusTag: gene.locusTag, receptor: 'LamB', confidence: 0.7 }]]) {
+        const result = analyzeTailFiberTropism(makePhage([gene]), genome, predictions);
+        expect(result.sequenceAnalysis?.sequence).toBe('MKR');
+        expect(result.sequenceSource).toBe('deposited_translation');
+        expect(result.sequenceAnalysis?.residues.map(residue => residue.hydropathy)).toEqual([1.9, -3.9, -4.5]);
+        expect(gene.qualifiers.translation).toBe(translation);
+        const mismatch = { ...gene, qualifiers: { translation: 'mkw*' } };
+        const rejected = analyzeTailFiberTropism(makePhage([mismatch]), genome, predictions);
+        expect(rejected.sequenceAnalysis).toBeNull();
+        expect(rejected.sequenceSource).toBeNull();
+      }
+    }
+  });
+
+  test('never infers a CDS solely from an unmatched precomputed receptor prediction', () => {
+    const result = analyzeTailFiberTropism(makePhage([]), 'ATGAAAAGA', [
+      { geneId: 7, locusTag: 'missing', receptor: 'LamB', confidence: 0.7, startPos: 0, endPos: 9, strand: '+' },
+    ]);
+    expect(result.hits).toHaveLength(1);
+    expect(result.sequenceAnalysis).toBeNull();
+    expect(result.sequenceSource).toBeNull();
+  });
+
   test('returns expected structure for phage without genes', () => {
     const phage = makePhage([]);
     const result = analyzeTailFiberTropism(phage);
@@ -323,7 +378,7 @@ describe('analyzeTailFiberTropism', () => {
   });
 
   test.each([
-    { transl_table: '4' }, { transl_except: '(pos:4..6,aa:Sec)' }, { _segments: '[{"start":0,"end":3}]' },
+    { transl_table: '99' }, { transl_except: '(pos:4..6,aa:Sec)' }, { _segments: '[{"start":0,"end":3}]' },
   ])('preserves receptor cues without inventing translation for unsupported qualifiers %p', qualifiers => {
     const gene = { ...makeGene('tail fiber', 0, 9), qualifiers };
     const result = analyzeTailFiberTropism(makePhage([gene]), 'ATGAAAAGA');
@@ -335,6 +390,7 @@ describe('analyzeTailFiberTropism', () => {
     { _location: '<1..9' },
     { _location: 'complement(1..>9)' },
     { _segments: [{ start: 0, end: 9, strand: '+', partial3Prime: true }] },
+    { _segments: '[{"start":0,"end":9,"strand":"+","partial3Prime":true}]' },
     { _segments: [{ start: 0, end: 9, strand: '+', partial5Prime: 'false' }] },
     { partial: '' },
   ])('keeps partial protein translations out of full-protein tropism descriptors %p', partial => {
@@ -357,7 +413,7 @@ describe('analyzeTailFiberTropism', () => {
     const cds = { ...makeGene('tail fiber', 0, 9), qualifiers: { translation: 'MKW' } };
     const feature = { ...cds, id: cds.id + 1, type: 'gene', qualifiers: { gene: 'fiber' } };
     const phage = makePhage([feature, cds]);
-    const result = analyzeTailFiberTropism(phage, 'ATGAAAAGA', [{ geneId: cds.id, locusTag: cds.locusTag, receptor: 'LamB', confidence: 0.7 }]);
+    const result = analyzeTailFiberTropism(phage, 'ATGAAATGG', [{ geneId: cds.id, locusTag: cds.locusTag, receptor: 'LamB', confidence: 0.7 }]);
     expect(result.hits[0].gene.id).toBe(cds.id);
     expect(result.sequenceSource).toBe('deposited_translation');
     expect(result.sequenceAnalysis?.sequence).toBe('MKW');

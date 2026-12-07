@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { collectProteinInputs, readProteinInputs, type CodingGeneRow } from './protein-inputs';
 import { featureGeneValues, retainedCatalogFeatures, calculateIntrinsicCai } from './build-db';
+import { buildTropismPredictions } from './tropism-build';
 
 const row = (changes: Partial<CodingGeneRow> = {}): CodingGeneRow => ({
   id: 1, phageId: 1, name: 'example', locusTag: 'CDS1', startPos: 0, endPos: 9,
@@ -73,6 +74,27 @@ describe('validated CDS annotation inputs', () => {
     for (const parts of [[], [{ start: 0, end: 3 }], [{ start: 0, end: 3, strand: '+' }, { start: 3, end: 9, strand: '-' }],
       [{ start: 0, end: 6, strand: '+' }, { start: 3, end: 9, strand: '+' }]]) {
       expect(collectProteinInputs('ATGAAATAA', [row({ qualifiers: { _segments: parts } })]).proteins).toEqual([]);
+    }
+  });
+
+  test('preserves partial transcript boundaries through catalog segment normalization', () => {
+    for (const key of ['partial5Prime', 'partial3Prime']) {
+      for (const encoded of [false, true]) {
+        const parts = [{ start: 0, end: 9, strand: '+', [key]: true }];
+        const qualifiers = { _segments: encoded ? JSON.stringify(parts) : parts, translation: 'MK' };
+        const report = collectProteinInputs('ATGAAATAA', [row({ qualifiers })]);
+        expect(report.proteins).toEqual([]);
+        expect(report.excluded[0].reasons.join(' ')).toContain('incomplete');
+      }
+    }
+  });
+
+  test('rejects malformed partial-boundary flags instead of silently deleting them', () => {
+    for (const partial5Prime of [false, 'false', null, 1]) {
+      const qualifiers = { _segments: [{ start: 0, end: 9, strand: '+', partial5Prime }], translation: 'MK' };
+      const report = collectProteinInputs('ATGAAATAA', [row({ qualifiers })]);
+      expect(report.proteins).toEqual([]);
+      expect(report.excluded[0].reasons.length).toBeGreaterThan(0);
     }
   });
 
@@ -176,6 +198,49 @@ describe('validated CDS annotation inputs', () => {
   test('intrinsic CAI uses the specified code when TAG is glutamine', () => {
     expect(calculateIntrinsicCai({ TAG: 1 }, { CAA: 8, CAG: 4, TAG: 2 }, 15)).toBeCloseTo(0.25);
     expect(calculateIntrinsicCai({ TAG: 1 }, { CAA: 8, CAG: 4, TAG: 2 }, 11)).toBe(0);
+  });
+});
+
+describe('tropism catalog build from validated proteins', () => {
+  const phages = [{ id: 1, accession: 'TEST1', slug: 'test1' }];
+
+  test('scores the complete joined, phased, table-4 protein once with exact input provenance', () => {
+    // Literal codons encode MVQGDTW* in table 4, including its pilus motif.
+    // The 300-nt intron must never be added to the protein or dilute its embedding.
+    const cds = 'ATGGTGCAAGGTGATACTTGATAA';
+    const genome = 'C' + cds.slice(0, 9) + 'CCC'.repeat(100) + cds.slice(9);
+    const parts = [{ start: 0, end: 10 }, { start: 310, end: 325 }];
+    const qualifiers = { _segments: JSON.stringify(parts), transl_table: '4', codon_start: '2', translation: 'MVQGDTW' };
+    const rows = parts.map((part, index) => row({ id: 10 + index, startPos: part.start, endPos: part.end,
+      name: null, product: 'hypothetical protein', qualifiers }));
+    const inputs = collectProteinInputs(genome, rows);
+    expect(inputs.proteins[0].sequence).toBe('MVQGDTW');
+    const predictions = buildTropismPredictions(inputs, phages, rows);
+    expect(predictions).toHaveLength(1);
+    expect(predictions[0]).toMatchObject({ accession: 'TEST1', phageSlug: 'test1', locusTag: 'CDS1',
+      receptor: 'Type IV pilus', source: 'validated-cds-trigram-heuristic-v1' });
+    expect(predictions[0].evidence).toContain('motif:VQGDT');
+    expect(predictions[0].evidence).toContain('protein_length=7');
+    expect(predictions[0].evidence).toContain('genetic_code=4');
+    expect(predictions[0].evidence).toContain('codon_start=2');
+    expect(predictions[0].evidence).toContain('source_gene_ids=10,11');
+    expect(predictions[0].evidence).toContain(`protein_sha256=${inputs.proteins[0].sequenceSha256}`);
+  });
+
+  test('never produces receptor predictions from rejected or noncoding feature translations', () => {
+    const genome = 'ATGGTGCAAGGTGATACTTAA';
+    const invalid = [
+      { pseudo: '' }, { transl_except: '(pos:4..6,aa:Sec)' }, { translation: 'MVQGDTW' },
+      { _segments: [{ start: 0, end: genome.length, strand: '+', partial3Prime: true }] },
+      { transl_table: '99' },
+    ];
+    const rows = invalid.map((qualifiers, index) => row({ id: index + 1, endPos: genome.length,
+      product: 'tail fiber protein', qualifiers }));
+    rows.push(row({ id: rows.length + 1, endPos: genome.length, type: 'gene', product: 'tail fiber protein' }));
+    const inputs = collectProteinInputs(genome, rows);
+    expect(inputs.proteins).toEqual([]);
+    expect(inputs.excluded).toHaveLength(invalid.length);
+    expect(buildTropismPredictions(inputs, phages, rows)).toEqual([]);
   });
 });
 

@@ -12,8 +12,8 @@
 
 import { Database } from 'bun:sqlite';
 import { drizzle } from 'drizzle-orm/bun-sqlite';
-import { phages, genes, sequences } from '@phage-explorer/db-schema';
-import { translateSequence } from '@phage-explorer/core';
+import { phages, genes } from '@phage-explorer/db-schema';
+import { readProteinInputs, type CodingGeneRow, type ProteinInputs } from './protein-inputs';
 import { mkdirSync, writeFileSync } from 'fs';
 import path from 'path';
 
@@ -21,6 +21,18 @@ interface Options {
   db: string;
   out: string;
   model?: string;
+}
+
+interface TropismPhage { id: number; accession: string; slug: string | null }
+type TropismGene = Pick<CodingGeneRow, 'id' | 'phageId' | 'name' | 'product' | 'locusTag'>;
+export interface TropismBuildPrediction {
+  accession: string;
+  phageSlug: string | null;
+  locusTag: string | null;
+  receptor: string;
+  confidence: number;
+  evidence: string[];
+  source: 'validated-cds-trigram-heuristic-v1';
 }
 
 const fiberKeywords = [
@@ -70,20 +82,6 @@ function parseArgs(): Options {
   return opts;
 }
 
-function reverseComplement(seq: string): string {
-  const map: Record<string, string> = { A: 'T', T: 'A', C: 'G', G: 'C', N: 'N' };
-  return seq.split('').reverse().map(c => map[c] ?? 'N').join('');
-}
-
-function translateGene(genome: string, start: number, end: number, strand: string | null): string {
-  // DB stores 0-based start (inclusive) and end (exclusive)
-  const s = Math.max(0, start);
-  const e = Math.min(genome.length, end);
-  const window = genome.slice(s, e);
-  const dna = strand === '-' ? reverseComplement(window) : window;
-  return translateSequence(dna, 0);
-}
-
 function trigramEmbedding(aa: string): number[] {
   const vec = new Array(8000).fill(0); // 20^3 possible trigrams
   const mapIdx = (a: string) => {
@@ -117,82 +115,80 @@ function isHypothetical(name: string | null, product: string | null): boolean {
   return text.includes('hypothetical') || text.includes('uncharacterized') || text.includes('putative protein') || !product;
 }
 
+/** Receptor heuristics consume the same validated proteins as ESM2/Pfam/CAI. */
+export function buildTropismPredictions(
+  inputs: ProteinInputs, phageRows: readonly TropismPhage[], geneRows: readonly TropismGene[],
+): TropismBuildPrediction[] {
+  const byPhage = new Map(phageRows.map(phage => [phage.id, phage]));
+  const byGene = new Map(geneRows.map(gene => [gene.id, gene]));
+  const predictions: TropismBuildPrediction[] = [];
+  for (const protein of inputs.proteins) {
+    const phage = byPhage.get(protein.phageId);
+    const g = byGene.get(protein.geneId);
+    if (!phage || !g || g.phageId !== protein.phageId) throw new Error('Validated protein lacks matching catalog annotations.');
+    const text = `${g.name ?? ''} ${g.product ?? ''}`.toLowerCase();
+    const isFiber = fiberKeywords.some(k => text.includes(k));
+    const isHypo = !isFiber && isHypothetical(g.name, g.product);
+
+    // Skip genes that are definitely NOT tail fibers
+    if (!isFiber && !isHypo) continue;
+
+    const aa = protein.sequence;
+    const embed = trigramEmbedding(aa);
+    let bestReceptor = 'Unknown tail receptor';
+    let bestScore = 0.0;
+    let bestEvidence: string[] = [];
+    for (const [rec, proto] of Object.entries(receptorPrototypes)) {
+      const score = cosine(embed, proto);
+      if (score > bestScore) {
+        bestScore = score;
+        bestReceptor = rec;
+        bestEvidence = [`cosine=${score.toFixed(2)}`];
+      }
+    }
+
+    // Motif bumps
+    let hasMotif = false;
+    if (/GG.GD/i.test(aa)) { bestReceptor = 'LPS / tailspike'; bestScore = Math.max(bestScore, 0.55); bestEvidence.push('motif:GGXGD'); hasMotif = true; }
+    if (/VQGDT/i.test(aa)) { bestReceptor = 'Type IV pilus'; bestScore = Math.max(bestScore, 0.6); bestEvidence.push('motif:VQGDT'); hasMotif = true; }
+
+    // For hypothetical proteins, only keep if we found strong evidence
+    if (isHypo && !hasMotif && bestScore < 0.4) continue;
+
+    predictions.push({
+      accession: phage.accession,
+      phageSlug: phage.slug,
+      locusTag: g.locusTag ?? g.name ?? null,
+      receptor: bestReceptor,
+      confidence: Math.min(1, Math.max(0.25, bestScore)),
+      evidence: [...bestEvidence, `protein_input_method=${inputs.method}`, `protein_sha256=${protein.sequenceSha256}`,
+        `protein_length=${aa.length}`, `genetic_code=${protein.geneticCode}`, `codon_start=${protein.codonStart}`,
+        `source_gene_ids=${protein.sourceGeneIds.join(',')}`],
+      source: 'validated-cds-trigram-heuristic-v1',
+    });
+  }
+  return predictions;
+}
+
 async function main() {
   const opts = parseArgs();
   const sqlite = new Database(opts.db, { readonly: true });
-  const db = drizzle(sqlite);
+  try {
+    const db = drizzle(sqlite);
+    const inputs = readProteinInputs(sqlite);
+    const phageRows = await db.select().from(phages);
+    const geneRows = await db.select().from(genes);
+    const predictions = buildTropismPredictions(inputs, phageRows, geneRows);
 
-  // Cache genome sequences by phage
-  const phageRows = await db.select().from(phages);
-  const seqCache = new Map<number, string>();
-
-  const sequencesRows = await db.select().from(sequences);
-  const grouped: Record<number, { idx: number; seq: string }[]> = {};
-  for (const row of sequencesRows) {
-    grouped[row.phageId] = grouped[row.phageId] || [];
-    grouped[row.phageId].push({ idx: row.chunkIndex, seq: row.sequence });
-  }
-  for (const [pidStr, arr] of Object.entries(grouped)) {
-    const sorted = arr.sort((a, b) => a.idx - b.idx);
-    seqCache.set(Number(pidStr), sorted.map(s => s.seq).join(''));
-  }
-
-  const geneRows = await db.select().from(genes);
-  const predictions: any[] = [];
-
-  for (const phage of phageRows) {
-    const genome = seqCache.get(phage.id) ?? '';
-    const phageGenes = geneRows.filter(g => g.phageId === phage.id);
-    for (const g of phageGenes) {
-      const text = `${g.name ?? ''} ${g.product ?? ''}`.toLowerCase();
-      const isFiber = fiberKeywords.some(k => text.includes(k));
-      const isHypo = !isFiber && isHypothetical(g.name, g.product);
-
-      // Skip genes that are definitely NOT tail fibers
-      if (!isFiber && !isHypo) continue;
-
-      const aa = translateGene(genome, g.startPos, g.endPos, g.strand);
-      const embed = trigramEmbedding(aa);
-      let bestReceptor = 'Unknown tail receptor';
-      let bestScore = 0.0;
-      let bestEvidence: string[] = [];
-      for (const [rec, proto] of Object.entries(receptorPrototypes)) {
-        const score = cosine(embed, proto);
-        if (score > bestScore) {
-          bestScore = score;
-          bestReceptor = rec;
-          bestEvidence = [`cosine=${score.toFixed(2)}`];
-        }
-      }
-      
-      // Motif bumps
-      let hasMotif = false;
-      if (/GG.GD/i.test(aa)) { bestReceptor = 'LPS / tailspike'; bestScore = Math.max(bestScore, 0.55); bestEvidence.push('motif:GGXGD'); hasMotif = true; }
-      if (/VQGDT/i.test(aa)) { bestReceptor = 'Type IV pilus'; bestScore = Math.max(bestScore, 0.6); bestEvidence.push('motif:VQGDT'); hasMotif = true; }
-
-      // For hypothetical proteins, only keep if we found strong evidence
-      if (isHypo && !hasMotif && bestScore < 0.4) continue;
-
-      predictions.push({
-        accession: phage.accession,
-        phageSlug: phage.slug,
-        locusTag: g.locusTag ?? g.name ?? null,
-        receptor: bestReceptor,
-        confidence: Math.min(1, Math.max(0.25, bestScore)),
-        evidence: bestEvidence,
-        source: 'trigram-embedding',
-      });
-    }
-  }
-
-  const outPath = path.resolve(opts.out);
-  mkdirSync(path.dirname(outPath), { recursive: true });
-  writeFileSync(outPath, JSON.stringify(predictions, null, 2));
-  console.log(`Wrote ${predictions.length} predictions to ${outPath}`);
-  sqlite.close();
+    const outPath = path.resolve(opts.out);
+    mkdirSync(path.dirname(outPath), { recursive: true });
+    writeFileSync(outPath, JSON.stringify(predictions, null, 2));
+    console.log(`Wrote ${predictions.length} predictions from ${inputs.proteins.length} validated proteins to ${outPath}; excluded ${inputs.excluded.length} unsupported CDS rows.`);
+    for (const warning of inputs.warnings) console.warn(warning);
+  } finally { sqlite.close(); }
 }
 
-main().catch(err => {
+if (import.meta.main) main().catch(err => {
   console.error(err);
   process.exit(1);
 });

@@ -1,13 +1,13 @@
 import type { PhageFull, GeneInfo } from '@phage-explorer/core';
 import {
-  translateSequence,
-  reverseComplement,
   hasPartialFeatureBounds,
+  isSupportedGeneticCode,
   analyzeTailFiberStructure,
   analyzeTailFiberSequence,
   type TailFiberStructuralAnalysis,
   type TailFiberSequenceAnalysis,
 } from '@phage-explorer/core';
+import { reconstructCdsReference } from '../../core/src/analysis/cds-consequences';
 
 export interface ReceptorCandidate {
   receptor: string;
@@ -79,31 +79,36 @@ function containsAny(text: string, needles: string[]): boolean {
 }
 
 function isTailFiberGene(gene: GeneInfo): boolean {
+  if (gene.type !== 'CDS') return false;
   const text = `${gene.name ?? ''} ${gene.product ?? ''}`.toLowerCase();
   return containsAny(text, fiberKeywords);
 }
 
-function translateGeneSequence(genome: string, gene: GeneInfo): string {
+function translateGeneSequence(genome: string | null, gene: GeneInfo): string {
   // A deposited fragment is still partial; keep annotation cues without full-protein descriptors.
-  if (hasPartialFeatureBounds(gene)) return '';
-  const qualifiers = gene.qualifiers;
-  if (typeof qualifiers?.translation === 'string' && qualifiers.translation.trim()) {
-    return qualifiers.translation.replace(/\s/g, '').toUpperCase();
+  if (gene.type !== 'CDS' || hasPartialFeatureBounds(gene)) return '';
+  const qualifiers = gene.qualifiers ?? {};
+  if (Object.hasOwn(qualifiers, 'pseudo') || Object.hasOwn(qualifiers, 'pseudogene')) return '';
+  if (typeof qualifiers._segments === 'string') {
+    try {
+      const segments: unknown = JSON.parse(qualifiers._segments);
+      if (!Array.isArray(segments) || hasPartialFeatureBounds({ qualifiers: { _segments: segments } })) return '';
+    } catch { return ''; }
   }
-  if (!genome) return '';
-  // These cases need the deposited translation or a complete translation
-  // implementation. Do not silently translate one segment or ignore recoding.
-  if (qualifiers?._segments || qualifiers?.transl_except || qualifiers?.exception) return '';
-  const table = Number(qualifiers?.transl_table ?? 1);
-  const codonStart = Number(qualifiers?.codon_start ?? 1);
-  if (![1, 11].includes(table) || ![1, 2, 3].includes(codonStart)) return '';
-  const start = gene.startPos; // stored as 0-based, half-open
-  const end = gene.endPos;
-  if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end > genome.length ||
-      end <= start || (end - start - codonStart + 1) % 3 !== 0 || !['+', '-'].includes(gene.strand ?? '')) return '';
-  const raw = genome.slice(start, end);
-  const dna = gene.strand === '-' ? reverseComplement(raw) : raw;
-  return translateSequence(dna.slice(codonStart - 1), 0);
+  const declared = typeof qualifiers.translation === 'string'
+    ? qualifiers.translation.replace(/\s/g, '').toUpperCase().replace(/\*$/, '') : '';
+  const deposited = /^[ACDEFGHIKLMNPQRSTVWYUBZOJX]+$/.test(declared) ? declared : '';
+  // Deposited recoded/legacy proteins remain explicit supplied observations,
+  // never a reconstructed replacement. Standard supported CDSs with loaded DNA
+  // must agree with their deposited protein before descriptors are computed.
+  const requiresDeposited = ['transl_except', 'exception', 'ribosomal_slippage', 'trans_splicing', 'artificial_location']
+    .some(key => Object.hasOwn(qualifiers, key)) || typeof qualifiers._segments === 'string'
+    || !isSupportedGeneticCode(Number(qualifiers.transl_table ?? 1));
+  if (genome === '' || requiresDeposited) return deposited;
+  if (genome === null) return '';
+  const transcript = reconstructCdsReference(typeof qualifiers.translation === 'string'
+    ? { ...gene, qualifiers: { ...qualifiers, translation: declared } } : gene, genome);
+  return transcript.reasons.length ? '' : transcript.protein?.replace(/\*$/, '') ?? '';
 }
 
 function aminoAcidComposition(aa: string): Record<string, number> {
@@ -272,7 +277,10 @@ export function analyzeTailFiberTropism(
   options: { demonstration?: boolean } = {}
 ): TropismAnalysis {
   const hits: TailFiberHit[] = [];
-  const translationAssumptions = 'Incomplete CDS boundaries do not support full-protein descriptors, even when a fragment translation was deposited. The deposited GenBank protein translation is preferred. Fallback translation uses zero-based, half-open CDS coordinates, annotated strand and codon_start with standard codons (tables 1/11), without alternative initiation rules. Joined CDS, recoding exceptions and other genetic codes require a deposited translation.';
+  // Normalize once per genome, not once per feature; null preserves invalid DNA
+  // as unavailable instead of reinterpreting it as a missing source.
+  const validatedGenome = /[^ACGTRYSWKMBDHVNacgtryswkmbdhvn]/.test(genomeSequence) ? null : genomeSequence.toUpperCase();
+  const translationAssumptions = 'Only CDS annotations support protein descriptors. Complete supported transcripts use exact joined segments, annotated strand, codon_start, NCBI tables 1/4/11/15/25 and their initiators; terminal stops are excluded. With loaded DNA, a supported deposited translation must match reconstruction. Recoded or legacy annotations outside that reconstruction, or missing DNA, can use an explicitly deposited protein as a supplied observation, not a genome-validated translation. Partial CDS and pseudogenes do not support full-protein descriptors. Receptor scores remain annotation/motif heuristics, not measured host range.';
 
   // If precomputed predictions supplied, prefer them
   if (precomputed.length > 0) {
@@ -282,7 +290,7 @@ export function analyzeTailFiberTropism(
       const existing = grouped.get(key) ?? {
         // A gene feature and its CDS can share a locus tag. Prefer the exact
         // prediction gene ID, then a CDS, so the deposited translation survives.
-        gene: (p.geneId !== null ? phage.genes.find(g => g.id === p.geneId) : undefined) ??
+        gene: (p.geneId !== null ? phage.genes.find(g => g.id === p.geneId && g.type === 'CDS') : undefined) ??
           (p.locusTag !== null ? phage.genes.find(g => g.locusTag === p.locusTag && g.type === 'CDS') : undefined) ?? {
           id: p.geneId ?? -1,
           name: p.locusTag ?? null,
@@ -291,7 +299,9 @@ export function analyzeTailFiberTropism(
           endPos: p.endPos ?? 0,
           strand: p.strand ?? null,
           product: p.product ?? 'Tail fiber',
-          type: 'CDS',
+          // A prediction can retain receptor evidence without manufacturing a
+          // coding annotation from its bounding coordinates.
+          type: null,
         },
         aaLength: p.aaLength,
         motifs: p.evidence?.filter(e => e.startsWith('motif:')).map(e => e.replace(/^motif:/, '')),
@@ -313,7 +323,7 @@ export function analyzeTailFiberTropism(
     const breadth: TropismAnalysis['breadth'] =
       receptors.size === 0 ? 'unknown' : receptors.size === 1 ? 'narrow' : 'multi-receptor';
     const primaryGene = mergedHits[0]?.gene ?? phage.genes?.find(isTailFiberGene);
-    const primarySeq = primaryGene ? translateGeneSequence(genomeSequence, primaryGene) : null;
+    const primarySeq = primaryGene ? translateGeneSequence(validatedGenome, primaryGene) : null;
     const structuralAnalysis = analyzeTailFiberStructure(phage, primaryGene, primarySeq, options);
     return {
       phageId: phage.id,
@@ -329,6 +339,7 @@ export function analyzeTailFiberTropism(
   }
 
   for (const gene of phage.genes ?? []) {
+    if (gene.type !== 'CDS') continue;
     const isFiber = isTailFiberGene(gene);
     const isHypo = !isFiber && isHypothetical(gene);
 
@@ -336,7 +347,7 @@ export function analyzeTailFiberTropism(
     if (!isFiber && !isHypo) continue;
 
     const text = `${gene.name ?? ''} ${gene.product ?? ''}`.toLowerCase();
-    const aaSeq = translateGeneSequence(genomeSequence, gene);
+    const aaSeq = translateGeneSequence(validatedGenome, gene);
     
     const annotationReceptors = annotationDrivenReceptors(text);
     const sequenceReceptors = aaSeq ? sequenceDrivenReceptors(aaSeq) : [];
@@ -363,7 +374,7 @@ export function analyzeTailFiberTropism(
     receptors.size === 0 ? 'unknown' : receptors.size === 1 ? 'narrow' : 'multi-receptor';
 
   const primaryGene = hits[0]?.gene ?? phage.genes?.find(isTailFiberGene);
-  const primarySeq = primaryGene ? translateGeneSequence(genomeSequence, primaryGene) : null;
+  const primarySeq = primaryGene ? translateGeneSequence(validatedGenome, primaryGene) : null;
   const structuralAnalysis = analyzeTailFiberStructure(phage, primaryGene, primarySeq, options);
 
   return {
