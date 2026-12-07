@@ -124,10 +124,10 @@ export async function replayAnalysisRecord(
   } else if (saved.method.id === 'extracellular-pfu-growth') {
     const { replayGrowthCurveRecord, exportGrowthCurveTsv } = await import('./analysis/one-step-growth');
     fresh = await replayGrowthCurveRecord(content); table = exportGrowthCurveTsv;
-  } else if (saved.method.id === 'mechanistic-growth-fit') {
+  } else if (saved.method.id === 'mechanistic-growth-fit' || saved.method.id === 'joint-mechanistic-growth-fit') {
     const { replayGrowthRecord } = await import('./analysis/growth-inference');
     fresh = (await replayGrowthRecord(content)).record;
-  } else if (saved.method.id === 'mechanistic-growth-profile') {
+  } else if (saved.method.id === 'mechanistic-growth-profile' || saved.method.id === 'joint-mechanistic-growth-profile') {
     const { replayGrowthProfile } = await import('./analysis/growth-profile');
     // The fitter also returns its baseline as .record. Preserve the requested
     // profile and its complete uncertainty/identifiability evidence instead.
@@ -177,6 +177,11 @@ export async function replayAnalysisRecord(
     const experiment = await replayCompatibilityExperiment(content);
     fresh = experiment.record;
     table = () => exportCompatibilityPairsTsv(experiment);
+  } else if (saved.method.id === 'aligned-dna-cohort-diversity') {
+    const { replayAlignmentDiversityExperiment, exportAlignmentDiversityTsv } = await import('./analysis/alignment-diversity');
+    const experiment = await replayAlignmentDiversityExperiment(content);
+    fresh = experiment.record;
+    table = () => exportAlignmentDiversityTsv(experiment);
   } else if (saved.method.id === 'aligned-codon-dnds') {
     const { replayCodonSelectionRecord } = await import('./analysis/codon-selection');
     fresh = (await replayCodonSelectionRecord(content)).record;
@@ -199,6 +204,10 @@ export async function replayAnalysisRecord(
     const { replayProteinStructureExperiment, exportProteinStructureTsv } = await import('./analysis/tail-fiber-structure');
     fresh = (await replayProteinStructureExperiment(content)).record;
     table = exportProteinStructureTsv;
+  } else if (saved.method.id === 'supplied-protein-rigid-superposition') {
+    const { replayProteinSuperpositionExperiment, exportProteinSuperpositionTsv } = await import('./analysis/protein-superposition');
+    fresh = (await replayProteinSuperpositionExperiment(content)).record;
+    table = exportProteinSuperpositionTsv;
   } else if (saved.method.id === SPACER_METHOD.id) {
     const { replayStandaloneSpacerRecord, exportSpacerHitsTsv } = await import('./analysis/spacer-reference');
     const experiment = await replayStandaloneSpacerRecord(content);

@@ -12,6 +12,9 @@ import {
   createProteinCoordinateExperiment, replayProteinCoordinateExperiment, resolveProteinCoordinateOptions,
   PROTEIN_COORDINATE_METHOD, proteinCoordinateMethod, type ProteinCoordinateExperiment,
 } from '../../../core/src/analysis/tail-fiber-structure';
+import { createProteinSuperpositionExperiment, replayProteinSuperpositionExperiment, validateProteinSuperpositionInput,
+  resolveProteinSuperpositionOptions, PROTEIN_SUPERPOSITION_METHOD, PROTEIN_SUPERPOSITION_LIMITS,
+  type ProteinSuperpositionInput, type ProteinSuperpositionOptions, type ProteinSuperpositionExperiment } from '../../../core/src/analysis/protein-superposition';
 import { exportCatalogGenomeSnapshot, type LocalGenome } from '../../../core/src/genome-import';
 import type { PhageFull } from '../../../core/src/types';
 
@@ -58,7 +61,9 @@ export type ProteinEvidenceOrigin =
   | { kind: 'reference-file' | 'saved-experiment'; name: string };
 export type ProteinEvidenceRequest =
   | { kind: 'analyze'; reference: ProteinReferenceBundle; options: ProteinStructureOptions }
-  | { kind: 'inspect' | 'replay' | 'replay-alignment' | 'replay-coordinates'; content: string }
+  | { kind: 'inspect' | 'replay' | 'replay-alignment' | 'replay-coordinates' | 'replay-superposition'; content: string }
+  | { kind: 'inspect-superposition'; input: ProteinSuperpositionInput }
+  | { kind: 'analyze-superposition'; input: ProteinSuperpositionInput; options: ProteinSuperpositionOptions }
   | { kind: 'inspect-coordinates'; input: ProteinCoordinateInput }
   | { kind: 'analyze-coordinates'; input: ProteinCoordinateInput; options: ProteinStructureOptions }
   | { kind: 'inspect-alignment'; content: string; name: string; source: ProteinAlignmentInput['source'] }
@@ -68,6 +73,8 @@ export type ProteinEvidenceResult =
   | { kind: 'experiment'; experiment: ProteinEvidenceExperiment; verified: boolean }
   | { kind: 'coordinates'; input: ProteinCoordinateInput }
   | { kind: 'coordinate-experiment'; experiment: ProteinCoordinateExperiment; verified: boolean }
+  | { kind: 'superposition'; input: ProteinSuperpositionInput }
+  | { kind: 'superposition-experiment'; experiment: ProteinSuperpositionExperiment; verified: boolean }
   | { kind: 'alignment'; input: ProteinAlignmentInput }
   | { kind: 'alignment-experiment'; experiment: ProteinAlignmentExperiment; verified: boolean };
 export type ProteinEvidenceMessage = ProteinEvidenceResult
@@ -80,10 +87,10 @@ function checkContent(content: unknown, maximum: number): asserts content is str
   }
 }
 
-export async function readProteinEvidenceFile(file: Pick<File, 'size' | 'arrayBuffer'>, kind: 'reference' | 'experiment' | 'alignment' | 'coordinates' | 'protein'): Promise<string> {
+export async function readProteinEvidenceFile(file: Pick<File, 'size' | 'arrayBuffer'>, kind: 'reference' | 'experiment' | 'alignment' | 'coordinates' | 'protein' | 'superposition'): Promise<string> {
   const maximum = kind === 'reference' ? PROTEIN_STRUCTURE_LIMITS.referenceBytes
     : kind === 'alignment' ? PROTEIN_ALIGNMENT_LIMITS.bytes : kind === 'coordinates' ? PROTEIN_COORDINATE_LIMITS.bytes
-      : kind === 'protein' ? PROTEIN_COORDINATE_LIMITS.proteinBytes : PROTEIN_EXPERIMENT_FILE_LIMIT;
+      : kind === 'protein' ? PROTEIN_COORDINATE_LIMITS.proteinBytes : kind === 'superposition' ? PROTEIN_SUPERPOSITION_LIMITS.inputBytes : PROTEIN_EXPERIMENT_FILE_LIMIT;
   if (!Number.isSafeInteger(file.size) || file.size < 0 || file.size > maximum) throw new Error('Protein input exceeds the ' + maximum / 1024 + ' KiB file limit.');
   const bytes = await file.arrayBuffer();
   if (bytes.byteLength > maximum) throw new Error('Protein input exceeds the ' + maximum / 1024 + ' KiB file limit.');
@@ -95,6 +102,22 @@ export async function readProteinEvidenceFile(file: Pick<File, 'size' | 'arrayBu
 export async function executeProteinEvidenceRequest(request: ProteinEvidenceRequest,
   progress: (phase: string) => void = () => {}): Promise<ProteinEvidenceResult> {
   if (!request || typeof request !== 'object') throw new Error('Unsupported protein evidence request.');
+  if (request.kind === 'inspect-superposition') {
+    progress('Validating both coordinate sources, explicit alignment rows and complete protein mappings');
+    const input = validateProteinSuperpositionInput(request.input);
+    await validateProteinCoordinateCds(input.reference); await validateProteinCoordinateCds(input.mobile);
+    parseProteinCoordinates(input.reference); parseProteinCoordinates(input.mobile);
+    return { kind: 'superposition', input };
+  }
+  if (request.kind === 'analyze-superposition') {
+    progress('Fitting the selected aligned C-alpha anchors and measuring all matched residue displacements');
+    return { kind: 'superposition-experiment', experiment: await createProteinSuperpositionExperiment(request.input, request.options), verified: false };
+  }
+  if (request.kind === 'replay-superposition') {
+    checkContent(request.content, PROTEIN_EXPERIMENT_FILE_LIMIT);
+    progress('Recomputing the proper rigid fit, correspondence and displacement evidence from both original sources');
+    return { kind: 'superposition-experiment', experiment: await replayProteinSuperpositionExperiment(request.content.replace(/^\uFEFF/, '')), verified: true };
+  }
   if (request.kind === 'analyze') {
     progress('Computing observed alignment diversity and mapped C-alpha geometry');
     return { kind: 'experiment', experiment: await createProteinStructureExperiment(request.reference, request.options), verified: false };
@@ -155,6 +178,8 @@ interface ProteinEvidenceSnapshot {
   alignmentAccepted: ProteinAlignmentExperiment | null;
   coordinates: ProteinCoordinateInput | null;
   coordinateAccepted: ProteinCoordinateExperiment | null;
+  superposition: ProteinSuperpositionInput | null;
+  superpositionAccepted: ProteinSuperpositionExperiment | null;
   origin: ProteinEvidenceOrigin | null;
   verified: boolean;
   busy: boolean;
@@ -162,7 +187,7 @@ interface ProteinEvidenceSnapshot {
   error: string | null;
 }
 const emptyEvidence = { reference: null, accepted: null, alignment: null, alignmentAccepted: null,
-  coordinates: null, coordinateAccepted: null, origin: null, verified: false };
+  coordinates: null, coordinateAccepted: null, superposition: null, superpositionAccepted: null, origin: null, verified: false };
 const cancelled = () => new DOMException('Protein evidence operation cancelled.', 'AbortError');
 const same = (a: unknown, b: unknown) => JSON.stringify(analysisJson(a)) === JSON.stringify(analysisJson(b));
 function abortable<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> {
@@ -220,6 +245,7 @@ export class ProteinEvidenceSession {
       let expectedReference: unknown = null;
       let expectedAlignment: ProteinAlignmentInput | null = null;
       let expectedCoordinates: ProteinCoordinateInput | null = null;
+      let expectedSuperposition: ProteinSuperpositionInput | null = null;
       if (request.kind === 'analyze') expectedReference = request.reference;
       else if (request.kind === 'inspect') {
         checkContent(request.content, PROTEIN_STRUCTURE_LIMITS.referenceBytes);
@@ -230,12 +256,15 @@ export class ProteinEvidenceSession {
         expectedAlignment = parseProteinAlignmentFasta(request.content, request.name, request.source);
       } else if (request.kind === 'inspect-coordinates' || request.kind === 'analyze-coordinates') {
         expectedCoordinates = validateProteinCoordinateInput(request.input);
+      } else if (request.kind === 'inspect-superposition' || request.kind === 'analyze-superposition') {
+        expectedSuperposition = validateProteinSuperpositionInput(request.input);
       } else checkContent(request.content, PROTEIN_EXPERIMENT_FILE_LIMIT);
-      if ((request.kind.endsWith('-alignment') || request.kind.endsWith('-coordinates')) && capturedOrigin.kind === 'current-cds') throw new Error('A standalone protein input cannot assert a verified genomic CDS.');
+      if ((request.kind.endsWith('-alignment') || request.kind.endsWith('-coordinates') || request.kind.endsWith('-superposition')) && capturedOrigin.kind === 'current-cds') throw new Error('A standalone protein input cannot assert a verified genomic CDS.');
       const expectedOptions = request.kind === 'analyze' ? resolveProteinStructureOptions(request.reference, request.options) : null;
       const expectedAlignmentOptions = request.kind === 'analyze-alignment' ? resolveProteinAlignmentOptions(request.input, request.options) : null;
       const expectedCoordinateOptions = request.kind === 'analyze-coordinates' ? resolveProteinCoordinateOptions(request.input, request.options) : null;
-      const saved: AnalysisRecord | null = request.kind === 'replay' || request.kind === 'replay-alignment' || request.kind === 'replay-coordinates'
+      const expectedSuperpositionOptions = request.kind === 'analyze-superposition' ? resolveProteinSuperpositionOptions(request.input, request.options) : null;
+      const saved: AnalysisRecord | null = request.kind === 'replay' || request.kind === 'replay-alignment' || request.kind === 'replay-coordinates' || request.kind === 'replay-superposition'
         ? await abortable(parseAnalysisRecord(request.content.replace(/^\uFEFF/, '')), owner.signal) : null;
       if (!current()) return false;
       const response = await new Promise<ProteinEvidenceResult>((resolve, reject) => {
@@ -258,6 +287,38 @@ export class ProteinEvidenceSession {
             if (message?.kind === 'reference' && request.kind === 'inspect' && same(message.reference, expectedReference)) { finish(message); return; }
             if (message?.kind === 'alignment' && request.kind === 'inspect-alignment' && same(message.input, expectedAlignment)) { finish(message); return; }
             if (message?.kind === 'coordinates' && request.kind === 'inspect-coordinates' && same(message.input, expectedCoordinates)) { finish(message); return; }
+            if (message?.kind === 'superposition' && request.kind === 'inspect-superposition' && same(message.input, expectedSuperposition)) { finish(message); return; }
+            if (message?.kind === 'superposition-experiment') {
+              if ((request.kind !== 'analyze-superposition' && request.kind !== 'replay-superposition') ||
+                  message.verified !== (request.kind === 'replay-superposition') || message.experiment?.record?.method?.id !== PROTEIN_SUPERPOSITION_METHOD.id) {
+                finish(undefined, new Error('Unexpected protein superposition worker response.')); return;
+              }
+              validating = true;
+              void parseAnalysisRecord(JSON.stringify(message.experiment.record), { methodId: PROTEIN_SUPERPOSITION_METHOD.id, methodVersion: PROTEIN_SUPERPOSITION_METHOD.version })
+                .then(record => {
+                  if (done || !current()) return;
+                  const experiment = message.experiment, { input, result } = experiment;
+                  validateProteinSuperpositionInput(input);
+                  const demo = [input.reference.source, input.mobile.source, input.alignment.input.source].some(source => source.kind === 'demo');
+                  const fitValue = { transform: result.transform, fitRmsdAngstrom: result.fitRmsdAngstrom,
+                    matchedRmsdAngstrom: result.matchedRmsdAngstrom, maximumDisplacementAngstrom: result.maximumDisplacementAngstrom, diagnostics: result.diagnostics };
+                  const fitMatches = result.status === 'available'
+                    ? result.transform !== null && record.fields.fit?.kind === (demo ? 'demo' : 'fitted-estimate') && same(record.fields.fit.value, fitValue)
+                    : result.status === 'unavailable' && result.transform === null && record.fields.fit?.kind === 'unavailable'
+                      && same(record.fields.fit.missingInputs, result.unavailableReasons);
+                  if (!same(record.method, PROTEIN_SUPERPOSITION_METHOD) || record.seed !== null || record.inputs.length !== 1 || record.inputs[0].id !== 'comparison' ||
+                      record.inputs[0].accession !== null || record.inputs[0].source !== (demo ? 'demo' : 'local') ||
+                      !same(record.inputs[0].data, input) || !same(record.parameters, experiment.options) ||
+                      !same(resolveProteinSuperpositionOptions(input, experiment.options), experiment.options) ||
+                      record.fields.comparison?.kind !== (demo ? 'demo' : 'sequence-score') || !same(record.fields.comparison.value, result) || !fitMatches ||
+                      !same(result.reference.protein, input.reference.protein) || !same(result.mobile.protein, input.mobile.protein) ||
+                      result.alignment.referenceProteinId !== input.alignment.referenceProteinId || result.alignment.mobileProteinId !== input.alignment.mobileProteinId ||
+                      (expectedSuperposition !== null && (!same(expectedSuperposition, input) || !same(expectedSuperpositionOptions, experiment.options))) ||
+                      (saved !== null && !same(saved, record))) throw new Error('Protein superposition reply differs from its submitted sources, fit selection or saved identity.');
+                  finish(message);
+                }).catch(cause => finish(undefined, cause instanceof Error ? cause : new Error(String(cause))));
+              return;
+            }
             if (message?.kind === 'coordinate-experiment') {
               if ((request.kind !== 'analyze-coordinates' && request.kind !== 'replay-coordinates') ||
                   message.verified !== (request.kind === 'replay-coordinates') || message.experiment?.record?.method?.id !== PROTEIN_COORDINATE_METHOD.id) {
@@ -372,6 +433,13 @@ export class ProteinEvidenceSession {
         phase: 'Alignment loaded. Choose a target protein record, then analyze.' });
       else if (response.kind === 'coordinates') this.publish({ ...emptyEvidence, coordinates: response.input, origin: capturedOrigin,
         phase: 'Local mmCIF mapping validated. Inspect the chain, model and polymer offset, then analyze.' });
+      else if (response.kind === 'superposition') this.publish({ ...emptyEvidence, superposition: response.input, origin: capturedOrigin,
+        phase: 'Both structure mappings and explicit alignment rows are validated. Choose fit columns, then compare.' });
+      else if (response.kind === 'superposition-experiment') this.publish({ ...emptyEvidence, superposition: response.experiment.input,
+        superpositionAccepted: response.experiment, origin: capturedOrigin, verified: response.verified,
+        phase: response.verified ? 'Replay verified: the complete structure comparison agrees with fresh source calculations.'
+          : response.experiment.result.status === 'available' ? 'Rigid fit complete. Fit-anchor and all-matched RMSDs use the same proper transform.'
+            : 'Correspondence retained; the rigid fit is unavailable. Review the reported missing or degenerate anchors.' });
       else if (response.kind === 'coordinate-experiment') this.publish({ ...emptyEvidence, coordinates: response.experiment.input, coordinateAccepted: response.experiment,
         origin: capturedOrigin, verified: response.verified,
         phase: response.verified ? 'Replay verified: fresh local mmCIF geometry and any attached alignment agree with the complete saved result.'

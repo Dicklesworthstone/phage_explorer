@@ -100,6 +100,7 @@ export * from './analysis/abundance-comparison';
 
 // Phylodynamic Trajectory analysis
 export * from './analysis/phylodynamics';
+export * from './analysis/alignment-diversity';
 
 // Environmental & Geospatial Provenance
 export * from './analysis/environmental-provenance';
@@ -123,6 +124,7 @@ export * from './analysis/trna-reference';
 
 // Structural Epitope Clash Map / Tail Fiber Host Range Analyzer
 export * from './analysis/tail-fiber-structure';
+export * from './analysis/protein-superposition';
 
 // Capsid Packaging & Ejection Energetics Simulator
 export * from './analysis/capsid-energetics';
@@ -133,6 +135,8 @@ export * from './analysis/burst-kinetics';
 // Measured extracellular growth curves, descriptive fits, and reproducible experiments
 export * from './analysis/one-step-growth';
 export * from './analysis/plaque-growth';
+export * from './analysis/growth-inference';
+export * from './analysis/growth-profile';
 
 // Host-Phage Protein Interaction & Effector Docking Map
 export * from './analysis/host-interactions';

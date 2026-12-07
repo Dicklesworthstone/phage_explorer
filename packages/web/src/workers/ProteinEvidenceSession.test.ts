@@ -5,6 +5,7 @@ import { analysisJson, createAnalysisRecord, serializeAnalysisRecord } from '../
 import { parseProteinReferenceBundle, parseProteinAlignmentFasta, PROTEIN_ALIGNMENT_LIMITS, prepareProteinCoordinateInput, PROTEIN_COORDINATE_LIMITS, validateProteinCoordinateInput } from '../../../core/src/protein-reference';
 import { importLocalGenomes } from '../../../core/src/genome-import';
 import { type ProteinStructureOptions } from '../../../core/src/analysis/tail-fiber-structure';
+import { type ProteinSuperpositionInput } from '../../../core/src/analysis/protein-superposition';
 import { replaySavedResearch } from '../db/research-storage';
 import {
   ProteinEvidenceSession, executeProteinEvidenceRequest, readProteinEvidenceFile, captureProteinGenomicCds,
@@ -130,6 +131,66 @@ function workspace() {
   const session = new ProteinEvidenceSession(() => { const worker = new WorkerProbe(); workers.push(worker); return worker; });
   session.activate(); session.setScope(scope); return { workers, session, scope };
 }
+
+function superpositionInput(): ProteinSuperpositionInput {
+  const header = 'data_comparison\nloop_\n' + ['group_PDB','type_symbol','label_atom_id','label_alt_id','label_comp_id',
+    'label_asym_id','label_seq_id','auth_asym_id','auth_seq_id','pdbx_PDB_ins_code','Cartn_x','Cartn_y','Cartn_z','occupancy','pdbx_PDB_model_num']
+    .map(name => '_atom_site.' + name).join('\n') + '\n';
+  const prepare = (id: string, points: number[][]) => prepareProteinCoordinateInput(header + points.map((p, i) =>
+    'ATOM C CA . ALA A ' + (i + 1) + ' Z ' + (i + 11) + ' ? ' + p.join(' ') + ' 1 1').join('\n') + '\n#\n',
+    '>' + id + '\nAAAA', id + '.cif', { labelAsymId: 'A', proteinStart: 1 });
+  return { format: 'phage-explorer-protein-superposition', version: 1, name: 'Worker structural displacement',
+    reference: prepare('reference', [[0,0,0],[3,0,0],[0,4,0],[2,2,2]]), mobile: prepare('mobile', [[10,-5,7],[10,-2,7],[6,-5,7],[8,-3,17]]),
+    alignment: { input: parseProteinAlignmentFasta('>reference\nAAAA\n>mobile\nAAAA', 'explicit.faa'), referenceProteinId: 'reference', mobileProteinId: 'mobile' } };
+}
+
+describe('owned structural-superposition worker journey', () => {
+  it('validates both mappings, fits explicit anchors and freshly replays exact identities in disposable workers', async () => {
+    const input = superpositionInput(), scope = {}, session = new ProteinEvidenceSession(() => new Worker(new URL('./protein-evidence.worker.ts', import.meta.url), { type: 'module' }));
+    session.activate(); session.setScope(scope);
+    try {
+      assert.equal(await session.run(scope, { kind: 'inspect-superposition', input }, origin), true, session.getSnapshot().error ?? '');
+      assert.deepEqual(session.getSnapshot().superposition, input);
+      assert.equal(await session.run(scope, { kind: 'analyze-superposition', input, options: { fitColumns: [3,1,2] } }, origin), true, session.getSnapshot().error ?? '');
+      const experiment = session.getSnapshot().superpositionAccepted!;
+      assert.deepEqual(experiment.options.fitColumns, [1,2,3]); assert.ok(experiment.result.fitRmsdAngstrom! < 1e-12);
+      assert.ok(Math.abs(experiment.result.matchedRmsdAngstrom! - 4) < 1e-12);
+      assert.equal(await session.run(scope, { kind: 'replay-superposition', content: serializeAnalysisRecord(experiment.record) },
+        { kind: 'saved-experiment', name: 'saved-superposition.json' }), true, session.getSnapshot().error ?? '');
+      assert.equal(session.getSnapshot().verified, true); assert.deepEqual(session.getSnapshot().superpositionAccepted, experiment);
+      session.setScope({ changed: true }); assert.equal(session.getSnapshot().superpositionAccepted, null); assert.equal(session.getSnapshot().superposition, null);
+    } finally { session.deactivate(); }
+  }, 15000);
+
+  it('rejects mismatched source replies and retires an in-flight comparison after a scope change', async () => {
+    const { session, workers, scope } = workspace(), input = superpositionInput();
+    const request: ProteinEvidenceRequest = { kind: 'analyze-superposition', input, options: { fitColumns: [1,2,3] } };
+    const pending = session.run(scope, request, origin); await tick();
+    const changed = structuredClone(request); if (changed.kind !== 'analyze-superposition') throw new Error('Expected comparison request');
+    changed.input.mobile.source.description = 'Different original source';
+    workers[0].emit(await executeProteinEvidenceRequest(changed));
+    assert.equal(await pending, false); assert.match(session.getSnapshot().error!, /submitted sources/);
+    const next = session.run(scope, request, origin); await tick(); const late = workers[1].onmessage;
+    session.setScope({ replaced: true }); assert.equal(await next, false);
+    late?.({ data: await executeProteinEvidenceRequest(request) } as MessageEvent<ProteinEvidenceMessage>);
+    await tick(); assert.equal(session.getSnapshot().superpositionAccepted, null); assert.equal(workers[1].terminated, 1);
+    session.deactivate();
+  });
+
+  it('keeps an accepted result after rejected replay and cannot assert current-genome identity', async () => {
+    const input = superpositionInput(), reply = await executeProteinEvidenceRequest({ kind: 'analyze-superposition', input, options: {} });
+    if (reply.kind !== 'superposition-experiment') throw new Error('Expected comparison');
+    const { session, workers, scope } = workspace();
+    const first = session.run(scope, { kind: 'analyze-superposition', input, options: {} }, origin); await tick(); workers[0].emit(reply); assert.equal(await first, true);
+    const bad = structuredClone(reply.experiment.record); (bad.fields.comparison.value as any).matchedRmsdAngstrom = 0;
+    await assert.rejects(executeProteinEvidenceRequest({ kind: 'replay-superposition', content: serializeAnalysisRecord(await createAnalysisRecord(bad)) }), /Fresh|differ/);
+    assert.equal(await session.run(scope, { kind: 'replay-superposition', content: '{}' }, { kind: 'saved-experiment', name: 'bad.json' }), false);
+    assert.deepEqual(session.getSnapshot().superpositionAccepted, reply.experiment);
+    assert.equal(await session.run(scope, { kind: 'analyze-superposition', input, options: {} },
+      { kind: 'current-cds', genomeAccession: 'invented', geneId: 1, proteinAccession: 'invented' }), false);
+    assert.match(session.getSnapshot().error!, /standalone/); session.deactivate();
+  });
+});
 
 describe('protein evidence worker operations', () => {
   it('loads the exact portable reference without running geometry', async () => {

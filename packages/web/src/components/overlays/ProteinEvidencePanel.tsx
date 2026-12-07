@@ -11,6 +11,7 @@ import { replaySavedResearch } from '../../db/research-storage';
 import { useLocalGenomes } from '../../db/local-genomes';
 import { usePhageStore } from '../../store';
 import { SavedResearchPanel } from './SavedResearchPanel';
+import { ProteinSuperpositionPanel } from './ProteinSuperpositionPanel';
 import { OverlayStatCard, OverlayStatGrid } from './primitives';
 
 function download(text: string, filename: string, type: string): void {
@@ -749,6 +750,7 @@ export function ProteinEvidencePanel({ repository, phage, selectedGeneId, inputs
       {' '}Results report mapped observations and missing coverage; they do not establish affinity, host range or mutation effects.</p>
     <ProteinAlignmentWorkbench context={context} />
     <ProteinCoordinateWorkbench context={context} repository={repository} phage={phage} selectedGeneId={selectedGeneId} onNavigateToGenome={onNavigateToGenome} />
+    <ProteinSuperpositionPanel context={context} />
     <div style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap' }}>
       <label>Load protein reference JSON <input aria-label="Load protein reference JSON" type="file" accept=".json,application/json" disabled={busy}
         onChange={event => { const file = event.currentTarget.files?.[0]; event.currentTarget.value = ''; if (file) read(file, 'reference'); }} /></label>

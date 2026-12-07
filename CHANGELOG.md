@@ -6,6 +6,23 @@ All notable changes to [Phage Explorer](https://github.com/Dicklesworthstone/pha
 
 ## Unreleased
 
+### Proper rigid comparison of supplied protein structures
+
+- Fit a proper unit-scale rotation and translation between explicitly aligned
+  C-alpha pairs from two independently positioned coordinate sources. Support
+  all observed pairs or an explicit anchor subset, and retain fit-anchor RMSD,
+  all-matched RMSD, the transform and every residue displacement.
+- Keep the original mmCIF files, full protein sequences, alignment attribution,
+  source selections and missing observations. Nonunique or degenerate fits
+  remain unavailable; no reflection, scale adjustment or automatic trimming is
+  used. Independent rotation/reflection controls cover the numerical solver.
+- Add browser preparation, comparison, complete local saving and fresh replay,
+  plus `protein-structure prepare-comparison|compare` and native replay/export.
+  Register the new structure, aligned-diversity and joint-growth methods in
+  shared experiment replay and local storage.
+  [Workflow and limitations](README.md#compare-two-aligned-protein-structures);
+  [numerical core](https://github.com/Dicklesworthstone/phage_explorer/commit/f04c58cd9aff6876bd70588d7e6e0f15b4551e9c).
+
 ### Compose captured experiments across research workflows
 
 - Add `research.replayExperiment` to browser/native recordings and command plans.

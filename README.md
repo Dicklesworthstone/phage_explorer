@@ -2277,6 +2277,54 @@ These sampled areas describe the supplied model; they do not establish affinity,
 mutation effects, an experimental interaction or biological assembly. The shipped
 C-alpha-only reference snapshots cannot provide this heavy-atom calculation.
 
+#### Compare two aligned protein structures
+
+The **Compare two aligned protein structures** panel in the same workbench
+accepts two exported coordinate inputs and an attributed protein alignment.
+Select the reference and mobile alignment rows explicitly; each complete
+ungapped row must exactly match its corresponding supplied protein. The same
+row can represent two conformations of one protein. Each structure keeps its
+own chain, model, conformer, protein offset, original mmCIF and source citation.
+
+The comparison fits one proper rigid rotation and translation from mobile to
+reference with equal weights for observed C-alpha pairs and fixed unit scale.
+Leave **Fit alignment columns** blank to use every observed pair, or supply
+one-based columns such as `1,2,3,4` to fit a selected domain and measure the rest
+under that same transform. Results distinguish fit-anchor RMSD, all-matched
+RMSD, and each residue's displacement in Å. A residue outside the fit selection
+can therefore reveal a conformational difference that fitting every residue
+would partly absorb.
+
+```bash
+phage-explorer protein-structure prepare-comparison reference-input.json \
+  --mobile mobile-input.json --alignment homologs.aligned.faa \
+  --reference-row reference --mobile-row mobile \
+  --alignment-source "Supplied homolog alignment and its method" \
+  --output comparison-input.json
+phage-explorer protein-structure compare comparison-input.json \
+  --fit-columns 1,2,3,4 --output comparison.json
+phage-explorer protein-structure replay comparison.json \
+  --format residues --output displacement.tsv
+phage-explorer workflow replay-experiment --input comparison.json \
+  --output verified-comparison.json
+```
+
+At least three noncollinear anchor pairs and a unique proper rotation are
+required. Coplanar anchors are supported. Explicitly requested missing anchors,
+collinear coordinates, or a nonunique rotation produce an unavailable fit with
+coverage and reasons. Gaps and missing atoms remain visible in the full residue
+table and TSV. No scale change, reflection, automatic sequence alignment or
+outlier trimming is performed. Geometric agreement does not establish binding,
+host range or mutation effects.
+
+Save and reopen a complete comparison in the browser, export it, or replay it
+through either native command above. Fresh replay recomputes the transform and
+every displacement from the original inputs. Inputs are bounded to 4 MiB per
+coordinate file, 2 MiB for the alignment, 8 MiB combined, and 10 MiB per complete
+saved experiment. The new method is `supplied-protein-rigid-superposition`,
+version 1, using the proper-rotation specialization of
+[Horn's unit-quaternion least-squares method](https://people.csail.mit.edu/bkph/papers/Absolute_Orientation.pdf).
+
 ### Parsimonious host-model flux
 
 The sourced host-model workbench accepts an explicitly attributed COBRA JSON

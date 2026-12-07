@@ -6,9 +6,61 @@ import snapshot from '../../../../data/protein-references/lambda-lamb-v1.json';
 import { createAnalysisRecord, parseAnalysisRecord, serializeAnalysisRecord } from '../../../core/src/analysis-result';
 import { replayAnalysisRecord } from '../../../core/src/analysis-replay';
 import { runTerminalResearchWorker } from '../../../../scripts/research-workflow';
+import { prepareProteinCoordinateInput } from '../../../core/src/protein-reference';
 import { executeProteinStructureJob, runProteinStructureJob, parseProteinStructureCommand, runProteinStructureCommand } from './protein-structure';
 
 const reference=JSON.stringify(snapshot);
+
+function comparisonCoordinates(id: string, shifted: boolean) {
+  const points = shifted ? [[10,-5,7],[10,-2,7],[6,-5,7],[8,-3,17]] : [[0,0,0],[3,0,0],[0,4,0],[2,2,2]];
+  const cif = 'data_' + id + '\nloop_\n' + ['group_PDB','type_symbol','label_atom_id','label_alt_id','label_comp_id',
+    'label_asym_id','label_seq_id','auth_asym_id','auth_seq_id','pdbx_PDB_ins_code','Cartn_x','Cartn_y','Cartn_z','occupancy','pdbx_PDB_model_num']
+    .map(name => '_atom_site.' + name).join('\n') + '\n' + points.map((point, i) => 'ATOM C CA . ALA A ' + (i + 1) + ' Z ' + (i - 2) + ' ? ' + point.join(' ') + ' 1 1').join('\n') + '\n#\n';
+  return prepareProteinCoordinateInput(cif, '>' + id + '\nAAAA', id + '.cif', { labelAsymId: 'A', proteinStart: 1 });
+}
+
+describe('native protein superposition journey', () => {
+  it('parses explicit source/row preparation and immutable fit settings without contact-option leakage', () => {
+    const prepared = parseProteinStructureCommand(['prepare-comparison','ref.json','--mobile','mobile.json','--alignment','shared.faa',
+      '--reference-row','reference','--mobile-row','mobile','--alignment-source','Supplied correspondence','--alignment-citation','Notebook 42'])!;
+    assert.deepEqual(prepared.comparisonPreparation, { mobile: 'mobile.json', alignment: 'shared.faa', referenceProteinId: 'reference', mobileProteinId: 'mobile',
+      source: { kind: 'local', description: 'Supplied correspondence', reference: 'Notebook 42' } });
+    assert.deepEqual(parseProteinStructureCommand(['compare','input.json','--fit-columns','3,1,2','--format','residues'])!.comparisonOptions, { fitColumns: [3,1,2] });
+    assert.deepEqual(parseProteinStructureCommand(['compare','input.json'])!.comparisonOptions, { fitColumns: null });
+    for (const args of [
+      ['compare','input.json','--fit-columns','1,1,2'], ['compare','input.json','--fit-columns','1,2.5,3'],
+      ['compare','input.json','--surface'], ['compare','input.json','--format','contacts'], ['replay','saved.json','--fit-columns','1,2,3'],
+      ['prepare-comparison','-','--mobile','-','--alignment','msa.faa','--reference-row','r','--mobile-row','m'],
+      ['prepare-comparison','ref.json','--mobile','m.json','--alignment','msa.faa','--mobile-row','m'],
+    ]) assert.throws(() => parseProteinStructureCommand(args));
+  });
+
+  it('prepares both original files, inspects, fits a subset, exports all displacements and replays through the actual native worker', async () => {
+    const reference = comparisonCoordinates('reference', false), mobile = comparisonCoordinates('mobile', true);
+    const prepared = await runProteinStructureJob({ operation: 'prepare-comparison', input: { name: 'reference.json', text: JSON.stringify(reference) },
+      comparisonPreparation: { mobileText: JSON.stringify(mobile), alignmentText: '>reference\nAAAA\n>mobile\nAAAA', alignmentName: 'shared.faa',
+        referenceProteinId: 'reference', mobileProteinId: 'mobile', source: { kind: 'local', description: 'Original alignment', reference: 'Notebook 42' } } });
+    const input = JSON.parse(prepared.content); assert.deepEqual(input.reference, reference); assert.deepEqual(input.mobile, mobile);
+    const inspected = await runProteinStructureJob({ operation: 'inspect', input: { name: 'comparison.json', text: prepared.content } });
+    assert.equal(inspected.content, prepared.content);
+    let stdout = '', stderr = '';
+    const code = await runProteinStructureCommand(['compare','-','--fit-columns','1,2,3'], { stdin: Readable.from([prepared.content]),
+      stdout: new Writable({ write(chunk,_encoding,done) { stdout += chunk.toString(); done(); } }),
+      stderr: new Writable({ write(chunk,_encoding,done) { stderr += chunk.toString(); done(); } }) });
+    assert.equal(code, 0, stderr);
+    const record = await parseAnalysisRecord(stdout), result = record.fields.comparison.value as any;
+    assert.equal(record.method.id, 'supplied-protein-rigid-superposition'); assert.deepEqual(record.parameters.fitColumns, [1,2,3]);
+    assert.ok(result.fitRmsdAngstrom < 1e-12); assert.ok(Math.abs(result.matchedRmsdAngstrom - 4) < 1e-12);
+    assert.ok(Math.abs(result.residues[3].displacementAngstrom - 8) < 1e-12);
+    const replay = await runProteinStructureJob({ operation: 'replay', input: { name: 'saved.json', text: stdout } });
+    assert.equal(replay.verified, true); assert.equal(replay.identity, record.resultId);
+    assert.ok(replay.residues!.includes('displacement_angstrom')); assert.ok(replay.residues!.includes('Notebook 42'));
+    assert.equal(replay.contacts, null);
+    const forged = structuredClone(record); (forged.fields.comparison.value as any).matchedRmsdAngstrom = 0;
+    await assert.rejects(runProteinStructureJob({ operation: 'replay', input: { name: 'forged.json', text: serializeAnalysisRecord(await createAnalysisRecord(forged)) } }), /Fresh|differ/);
+    await assert.rejects(executeProteinStructureJob({ operation: 'compare', input: { name: 'comparison.json', text: prepared.content }, options: { contactCutoffAngstrom: 8 } }), /without contact/);
+  }, 20000);
+});
 
 describe('protein-structure command contracts',()=>{
   it('parses settings and prevents changing replayed evidence',()=>{

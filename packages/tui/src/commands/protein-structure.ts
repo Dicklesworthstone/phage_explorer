@@ -5,12 +5,15 @@ import { lstat, writeFile } from 'node:fs/promises';
 import type { Readable, Writable } from 'node:stream';
 import { Worker } from 'node:worker_threads';
 import { parseProteinReferenceBundle, prepareProteinCoordinateInput, parseProteinCoordinates, PROTEIN_COORDINATE_LIMITS,
-  parseProteinAlignmentFasta, PROTEIN_ALIGNMENT_LIMITS, type ProteinCoordinateInput, type ProteinAlignmentInput } from '../../../core/src/protein-reference';
+  parseProteinAlignmentFasta, PROTEIN_ALIGNMENT_LIMITS, validateProteinCoordinateCds, type ProteinCoordinateInput, type ProteinAlignmentInput } from '../../../core/src/protein-reference';
 import {
   createProteinStructureExperiment, replayProteinStructureExperiment,
   exportProteinStructureTsv, createProteinCoordinateExperiment, replayProteinCoordinateExperiment, exportProteinCoordinateTsv,
   PROTEIN_COORDINATE_METHOD, type ProteinStructureOptions,
 } from '../../../core/src/analysis/tail-fiber-structure';
+import { createProteinSuperpositionExperiment, replayProteinSuperpositionExperiment, exportProteinSuperpositionTsv,
+  validateProteinSuperpositionInput, PROTEIN_SUPERPOSITION_METHOD, PROTEIN_SUPERPOSITION_LIMITS,
+  type ProteinSuperpositionOptions } from '../../../core/src/analysis/protein-superposition';
 import { serializeAnalysisRecord } from '../../../core/src/analysis-result';
 import { readAbundanceFile, readAbundanceStdin } from './abundance';
 
@@ -19,8 +22,10 @@ const RECORD_LIMIT = 10 * 1024 * 1024;
 export const PROTEIN_STRUCTURE_HELP = `Mapped protein reference evidence (local files only; no catalog/network required)
 
   phage-explorer protein-structure prepare STRUCTURE_CIF --sequence PROTEIN_FASTA --chain LABEL --protein-start N
+  phage-explorer protein-structure prepare-comparison REFERENCE_JSON --mobile MOBILE_JSON --alignment FASTA --reference-row ID --mobile-row ID
   phage-explorer protein-structure inspect INPUT_JSON
   phage-explorer protein-structure analyze INPUT_JSON [settings]
+  phage-explorer protein-structure compare COMPARISON_JSON [--fit-columns 1,2,3,4]
   phage-explorer protein-structure replay SAVED_ANALYSIS
 
 Prepare settings (standalone local mmCIF; no complex/embedding metadata needed):
@@ -48,6 +53,19 @@ Analyze settings:
   --surface                calculate solvent-accessible area from supplied heavy atoms
   --probe-radius ANGSTROM  solvent probe radius (0..5; default 1.4; requires --surface)
   --surface-points N       sphere samples per atom (60..9600; default 960; requires --surface)
+
+Structure comparison:
+  prepare-comparison uses two prepared coordinate inputs and one attributed aligned
+  protein FASTA. --reference-row and --mobile-row explicitly select the exact full
+  protein sequences; --alignment-source, --alignment-citation and --alignment-demo
+  describe this alignment. Both coordinate files retain their own source and mappings.
+  compare fits a proper unit-scale rigid transform from mobile to reference.
+  --fit-columns LIST       comma-separated one-based alignment columns (default all
+                           pairs with two observed C-alpha atoms)
+  Output is json or residues TSV. Selected missing atoms, collinear anchors or a
+  nonunique rotation produce an unavailable fit with explicit coverage. RMSD over
+  fit anchors and all matched pairs use the same transform. No reflection, scaling,
+  automatic alignment or outlier trimming is applied. replay verifies comparisons too.
 
 Common options:
   --format json|residues|contacts|surface   analyze/replay output (default json)
@@ -83,22 +101,29 @@ area does not establish affinity, mutation effects or a biological assembly. Mis
 atoms, chains and assembly copies are never invented.
 `;
 
-export type ProteinStructureOperation = 'prepare' | 'inspect' | 'analyze' | 'replay';
+export type ProteinStructureOperation = 'prepare' | 'prepare-comparison' | 'inspect' | 'analyze' | 'compare' | 'replay';
 interface CoordinatePreparation {
   sequence: string; labelAsymId: string; proteinStart: number; model: number; alternateLocation: string | null;
   source: ProteinCoordinateInput['source'];
   alignment?: { file: string; proteinId: string; source: ProteinAlignmentInput['source'] };
   partners?: string;
 }
+interface ComparisonPreparation {
+  mobile: string; alignment: string; referenceProteinId: string; mobileProteinId: string;
+  source: ProteinAlignmentInput['source'];
+}
 export interface ProteinStructureCommand {
   operation: ProteinStructureOperation; input: string; output?: string;
   format: 'json' | 'residues' | 'contacts' | 'surface'; options: ProteinStructureOptions; preparation?: CoordinatePreparation;
+  comparisonOptions?: ProteinSuperpositionOptions; comparisonPreparation?: ComparisonPreparation;
 }
 export interface ProteinStructureJob {
   operation: ProteinStructureOperation; input: { name: string; text: string }; options?: ProteinStructureOptions;
   preparation?: Omit<CoordinatePreparation, 'sequence' | 'alignment' | 'partners'> & { proteinFasta: string;
     partners?: ProteinCoordinateInput['partners'];
     alignment?: { fasta: string; name: string; proteinId: string; source: ProteinAlignmentInput['source'] } };
+  comparisonOptions?: ProteinSuperpositionOptions;
+  comparisonPreparation?: Omit<ComparisonPreparation, 'mobile' | 'alignment'> & { mobileText: string; alignmentText: string; alignmentName: string };
 }
 export interface ProteinStructureJobResult {
   content: string; residues: string | null; contacts: string | null; identity: string | null; verified: boolean;
@@ -121,10 +146,29 @@ function requireText(value: unknown, limit: number, label: string): asserts valu
 }
 export async function executeProteinStructureJob(job: ProteinStructureJob,
   progress: (message: string) => void = () => {}): Promise<ProteinStructureJobResult> {
-  if (!job || !['prepare','inspect','analyze','replay'].includes(job.operation) || !job.input || typeof job.input.name !== 'string') {
+  if (!job || !['prepare','prepare-comparison','inspect','analyze','compare','replay'].includes(job.operation) || !job.input || typeof job.input.name !== 'string') {
     throw new Error('Unsupported protein structure job.');
   }
-  requireText(job.input.text,job.operation === 'replay' ? RECORD_LIMIT : PROTEIN_COORDINATE_LIMITS.bytes,'Protein input');
+  requireText(job.input.text,job.operation === 'replay' ? RECORD_LIMIT : ['compare','inspect'].includes(job.operation)
+    ? PROTEIN_SUPERPOSITION_LIMITS.inputBytes : PROTEIN_COORDINATE_LIMITS.bytes,'Protein input');
+  if (job.comparisonOptions && job.operation !== 'compare') throw new Error('Fit settings apply only to compare; replay retains its saved settings.');
+  if (job.comparisonPreparation && job.operation !== 'prepare-comparison') throw new Error('Comparison source files apply only to prepare-comparison.');
+  if (job.operation === 'prepare-comparison') {
+    if (!job.comparisonPreparation || job.preparation || job.options && Object.keys(job.options).length) throw new Error('prepare-comparison requires two coordinate inputs, an alignment and explicit row IDs without geometry settings.');
+    const preparation = job.comparisonPreparation;
+    requireText(preparation.mobileText, PROTEIN_COORDINATE_LIMITS.bytes, 'Mobile coordinate input');
+    requireText(preparation.alignmentText, PROTEIN_ALIGNMENT_LIMITS.bytes, 'Comparison alignment');
+    progress('Validating both coordinate inputs and their exact supplied alignment correspondence');
+    const input = validateProteinSuperpositionInput({ format: 'phage-explorer-protein-superposition', version: 1,
+      name: job.input.name + ' structural comparison', reference: JSON.parse(job.input.text.replace(/^\uFEFF/, '')),
+      mobile: JSON.parse(preparation.mobileText.replace(/^\uFEFF/, '')), alignment: {
+        input: parseProteinAlignmentFasta(preparation.alignmentText, preparation.alignmentName, preparation.source),
+        referenceProteinId: preparation.referenceProteinId, mobileProteinId: preparation.mobileProteinId } });
+    parseProteinCoordinates(input.reference); parseProteinCoordinates(input.mobile);
+    await validateProteinCoordinateCds(input.reference); await validateProteinCoordinateCds(input.mobile);
+    const content = JSON.stringify(input, null, 2); requireText(content, PROTEIN_SUPERPOSITION_LIMITS.inputBytes, 'Prepared comparison');
+    return { content, residues: null, contacts: null, identity: null, verified: false };
+  }
   if (job.operation === 'prepare') {
     if (!job.preparation || job.options && Object.keys(job.options).length) throw new Error('prepare requires one protein FASTA and explicit mapping, without analysis settings.');
     const { proteinFasta, source, alignment, partners, ...mapping } = job.preparation;
@@ -140,6 +184,11 @@ export async function executeProteinStructureJob(job: ProteinStructureJob,
   if (job.operation === 'replay') {
     if (job.options && Object.keys(job.options).length) throw new Error('Replay cannot override saved protein structure settings.');
     progress('Recomputing saved protein evidence');
+    if (JSON.parse(content)?.method?.id === PROTEIN_SUPERPOSITION_METHOD.id) {
+      const experiment = await replayProteinSuperpositionExperiment(content);
+      return { content: serializeAnalysisRecord(experiment.record), residues: exportProteinSuperpositionTsv(experiment.record),
+        contacts: null, identity: experiment.record.resultId, verified: true };
+    }
     if (JSON.parse(content)?.method?.id === PROTEIN_COORDINATE_METHOD.id) {
       const experiment=await replayProteinCoordinateExperiment(content);
       return {content:serializeAnalysisRecord(experiment.record),residues:exportProteinCoordinateTsv(experiment.record,'residues'),
@@ -151,6 +200,19 @@ export async function executeProteinStructureJob(job: ProteinStructureJob,
       contacts:exportProteinStructureTsv(experiment.record,'contacts'),identity:experiment.record.resultId,verified:true};
   }
   const value: unknown = JSON.parse(content);
+  if (job.operation === 'compare' || (value as { format?: unknown } | null)?.format === 'phage-explorer-protein-superposition') {
+    if (job.operation !== 'compare' && job.operation !== 'inspect' || job.options && Object.keys(job.options).length) throw new Error('Use compare for a prepared structural comparison, without contact/surface settings.');
+    const input = validateProteinSuperpositionInput(value);
+    if (job.operation === 'inspect') {
+      parseProteinCoordinates(input.reference); parseProteinCoordinates(input.mobile);
+      await validateProteinCoordinateCds(input.reference); await validateProteinCoordinateCds(input.mobile);
+      return { content: JSON.stringify(input, null, 2), residues: null, contacts: null, identity: null, verified: false };
+    }
+    progress('Fitting the explicit aligned C-alpha subset and measuring every matched pair under the same proper rigid transform');
+    const experiment = await createProteinSuperpositionExperiment(input, job.comparisonOptions ?? {});
+    return { content: serializeAnalysisRecord(experiment.record), residues: exportProteinSuperpositionTsv(experiment.record),
+      contacts: null, identity: experiment.record.resultId, verified: false };
+  }
   if ((value as {format?:unknown} | null)?.format === 'phage-explorer-protein-coordinates') {
     progress('Validating local mmCIF coordinates and explicit residue correspondence');
     const { input } = parseProteinCoordinates(value);
@@ -217,16 +279,43 @@ export function parseProteinStructureCommand(args: string[]): ProteinStructureCo
     source:{type:'string'},citation:{type:'string'},demo:{type:'boolean'},partners:{type:'string'},
     alignment:{type:'string'},'alignment-target':{type:'string'},'alignment-source':{type:'string'},
     'alignment-citation':{type:'string'},'alignment-demo':{type:'boolean'},
+    mobile:{type:'string'},'reference-row':{type:'string'},'mobile-row':{type:'string'},'fit-columns':{type:'string'},
     format:{type:'string'},output:{type:'string'},help:{type:'boolean',short:'h'},
   }});
   if (values.help || args.length===0) return null;
   const [operation,input]=positionals;
-  if (positionals.length!==2 || !['prepare','inspect','analyze','replay'].includes(operation)) {
-    throw new Error('Expected protein-structure prepare|inspect|analyze|replay INPUT. See protein-structure --help.');
+  if (positionals.length!==2 || !['prepare','prepare-comparison','inspect','analyze','compare','replay'].includes(operation)) {
+    throw new Error('Expected protein-structure prepare|prepare-comparison|inspect|analyze|compare|replay INPUT. See protein-structure --help.');
   }
   if (!input.trim() || Object.values(values).some(value=>typeof value==='string' && !value.trim())) throw new Error('Paths and setting values must not be empty.');
   const format=values.format ?? 'json';
   if (!['json','residues','contacts','surface'].includes(format)) throw new Error('--format must be json, residues, contacts or surface.');
+  if (operation === 'prepare-comparison') {
+    if (!values.mobile || !values.alignment || !values['reference-row'] || !values['mobile-row']) throw new Error('prepare-comparison requires --mobile, --alignment, --reference-row and --mobile-row.');
+    if (format !== 'json' || [values.protein, values.chain, values.scope, values.cutoff, values.separation, values.surface,
+      values['probe-radius'], values['surface-points'], values.sequence, values['protein-start'], values.model, values['alt-location'],
+      values.source, values.citation, values.demo, values.partners, values['alignment-target'], values['fit-columns']].some(value => value !== undefined)) {
+      throw new Error('prepare-comparison emits input JSON and accepts only comparison sources and alignment attribution.');
+    }
+    if ([input, values.mobile, values.alignment].filter(value => value === '-').length > 1) throw new Error('Only one comparison source can use stdin.');
+    return { operation, input, format: 'json', output: values.output === '-' ? undefined : values.output, options: {},
+      comparisonPreparation: { mobile: values.mobile, alignment: values.alignment, referenceProteinId: values['reference-row'], mobileProteinId: values['mobile-row'],
+        source: { kind: values['alignment-demo'] ? 'demo' : 'local', description: values['alignment-source'] ?? basename(values.alignment), reference: values['alignment-citation'] ?? null } } };
+  }
+  if ([values.mobile, values['reference-row'], values['mobile-row']].some(value => value !== undefined)) throw new Error('Comparison source paths and row IDs apply only to prepare-comparison.');
+  if (values['fit-columns'] !== undefined && operation !== 'compare') throw new Error('--fit-columns applies only to compare; replay cannot override saved anchors.');
+  if (operation === 'compare') {
+    const prohibited = Object.entries(values).filter(([key]) => !['fit-columns','format','output','help'].includes(key));
+    if (prohibited.length || !['json','residues'].includes(format)) throw new Error('compare accepts --fit-columns and json/residues output only; source selections are retained in its input.');
+    let fitColumns: number[] | null = null;
+    if (values['fit-columns'] !== undefined) {
+      if (!/^[1-9]\d*(,[1-9]\d*)*$/.test(values['fit-columns'])) throw new Error('--fit-columns must be comma-separated positive one-based columns.');
+      fitColumns = values['fit-columns'].split(',').map(Number);
+      if (fitColumns.some(value => !Number.isSafeInteger(value)) || new Set(fitColumns).size !== fitColumns.length) throw new Error('--fit-columns must contain unique safe integer columns.');
+    }
+    return { operation, input, format: format as 'json' | 'residues', output: values.output === '-' ? undefined : values.output,
+      options: {}, comparisonOptions: { fitColumns } };
+  }
   if (operation==='prepare') {
     if (!values.sequence || !values.chain || values.chain==='none' || values['protein-start']===undefined) {
       throw new Error('prepare requires --sequence PROTEIN_FASTA, --chain LABEL and --protein-start N.');
@@ -318,11 +407,21 @@ export async function runProteinStructureCommand(args: string[],io: ProteinStruc
     check(io.signal);
     const destination=command.output?resolve(command.output):undefined;
     if(destination) await assertNewOutput(destination);
-    const limit=command.operation==='replay'?RECORD_LIMIT:PROTEIN_COORDINATE_LIMITS.bytes;
+    const limit=command.operation==='replay'?RECORD_LIMIT:['compare','inspect'].includes(command.operation)
+      ?PROTEIN_SUPERPOSITION_LIMITS.inputBytes:PROTEIN_COORDINATE_LIMITS.bytes;
     const content=command.input==='-'?await readAbundanceStdin(io.stdin,limit,io.signal):await readAbundanceFile(command.input,limit,io.signal);
     check(io.signal);
     const progress=(message:string)=>{void writeStream(io.stderr,JSON.stringify({operation:command!.operation,phase:clean(message)})+'\n').catch(()=>{});};
     let preparation: ProteinStructureJob['preparation'];
+    let comparisonPreparation: ProteinStructureJob['comparisonPreparation'];
+    if (command.comparisonPreparation) {
+      const { mobile, alignment, ...settings } = command.comparisonPreparation;
+      const mobileText = mobile === '-' ? await readAbundanceStdin(io.stdin, PROTEIN_COORDINATE_LIMITS.bytes, io.signal)
+        : await readAbundanceFile(mobile, PROTEIN_COORDINATE_LIMITS.bytes, io.signal);
+      const alignmentText = alignment === '-' ? await readAbundanceStdin(io.stdin, PROTEIN_ALIGNMENT_LIMITS.bytes, io.signal)
+        : await readAbundanceFile(alignment, PROTEIN_ALIGNMENT_LIMITS.bytes, io.signal);
+      comparisonPreparation = { ...settings, mobileText, alignmentText, alignmentName: alignment === '-' ? 'stdin comparison alignment' : basename(alignment) };
+    }
     if(command.preparation) {
       const {sequence,alignment,partners,...settings}=command.preparation;
       const proteinFasta=sequence==='-'?await readAbundanceStdin(io.stdin,PROTEIN_COORDINATE_LIMITS.proteinBytes,io.signal)
@@ -346,12 +445,13 @@ export async function runProteinStructureCommand(args: string[],io: ProteinStruc
     check(io.signal);
     const result=await (io.execute??runProteinStructureJob)({operation:command.operation,
       input:{name:command.input==='-'?'stdin protein input':basename(command.input),text:content},
-      options:command.options,...(preparation?{preparation}:{})},io.signal,progress);
+      options:command.options,...(preparation?{preparation}:{}), ...(comparisonPreparation ? { comparisonPreparation } : {}),
+      ...(command.comparisonOptions ? { comparisonOptions: command.comparisonOptions } : {})},io.signal,progress);
     check(io.signal);
     const output=command.format==='json'?result.content+'\n':result[command.format];
     if(output===null || output===undefined) throw new Error(command.format==='surface'
       ? 'Surface TSV requires a coordinate experiment analyzed with --surface, or a saved surface experiment.'
-      : 'TSV export requires an analyzed or replayed protein reference.');
+      : 'The requested TSV section is unavailable. Structural comparisons provide residues TSV; input inspection does not produce analysis tables.');
     if(destination) await writeFile(destination,output,{encoding:'utf8',flag:'wx',mode:0o600});
     else await writeStream(io.stdout,output);
     return 0;

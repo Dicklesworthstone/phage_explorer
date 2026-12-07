@@ -3,6 +3,8 @@ import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import createReconciler from 'react-reconciler';
 import { ConcurrentRoot, DefaultEventPriority, NoEventPriority } from 'react-reconciler/constants';
 import { importLocalGenomes } from '../../../../core/src/genome-import';
+import { prepareProteinCoordinateInput, parseProteinAlignmentFasta } from '../../../../core/src/protein-reference';
+import type { ProteinSuperpositionInput } from '../../../../core/src/analysis/protein-superposition';
 import type { PhageFull } from '../../../../core/src/types';
 import { ProteinEvidencePanel } from './ProteinEvidencePanel';
 import { usePhageStore } from '../../store';
@@ -251,5 +253,62 @@ describe('mounted selected CDS → local coordinates → genomic navigation', ()
     expect(labelled('Local mmCIF geometry results').textContent).toContain('12–13 (-); 7–7 (-)');
     await settle(() => invoke(labelled('Go to genomic codon 1'), 'onClick')); await waitFor(() => navigated === 1);
     expect(usePhageStore.getState().scrollPosition).toBe(12); expect(usePhageStore.getState().viewMode).toBe('dna');
+  });
+});
+
+function comparisonDocument(): ProteinSuperpositionInput {
+  const header = 'data_comparison\nloop_\n' + ['group_PDB','type_symbol','label_atom_id','label_alt_id','label_comp_id',
+    'label_asym_id','label_seq_id','auth_asym_id','auth_seq_id','pdbx_PDB_ins_code','Cartn_x','Cartn_y','Cartn_z','occupancy','pdbx_PDB_model_num']
+    .map(name => '_atom_site.' + name).join('\n') + '\n';
+  const make = (id: string, points: number[][]) => prepareProteinCoordinateInput(header + points.map((p, i) =>
+    'ATOM C CA . ALA A ' + (i + 1) + ' Z ' + (i - 2) + ' ? ' + p.join(' ') + ' 1 1').join('\n') + '\n#\n',
+    '>' + id + '\nAAAA', id + '.cif', { labelAsymId: 'A', proteinStart: 1 });
+  return { format: 'phage-explorer-protein-superposition', version: 1, name: 'Anchor subset comparison',
+    reference: make('reference', [[0,0,0],[3,0,0],[0,4,0],[2,2,2]]), mobile: make('mobile', [[10,-5,7],[10,-2,7],[6,-5,7],[8,-3,17]]),
+    alignment: { input: parseProteinAlignmentFasta('>reference\nAAAA\n>mobile\nAAAA', 'comparison.faa'), referenceProteinId: 'reference', mobileProteinId: 'mobile' } };
+}
+const hasComparison = () => container.all().some(node => node.props['aria-label'] === 'Protein superposition results');
+
+describe('mounted two-structure comparison workflow', () => {
+  it('imports two exact coordinate sources and their alignment, fits anchors, exports every displacement and replays', async () => {
+    await setup(); const input = comparisonDocument();
+    await file('Reference coordinate input JSON', JSON.stringify(input.reference), 'reference.json');
+    await file('Mobile coordinate input JSON', JSON.stringify(input.mobile), 'mobile.json');
+    await file('Comparison aligned protein FASTA', '>reference\nAAAA\n>mobile\nAAAA', 'comparison.faa');
+    await value('Reference alignment row ID', 'reference'); await value('Mobile alignment row ID', 'mobile');
+    await value('Comparison name', 'Anchor subset comparison'); await value('Comparison alignment source', 'Supplied conformational correspondence');
+    await settle(() => invoke(button('Review structure comparison mappings'), 'onClick'));
+    await waitFor(() => container.textContent.includes('Validated comparison Anchor subset comparison'));
+    await settle(() => invoke(button('Export prepared superposition input JSON'), 'onClick'));
+    const prepared = JSON.parse(await downloads[0].blob.text());
+    expect(prepared.reference.structure.content).toBe(input.reference.structure.content);
+    expect(prepared.mobile.structure.content).toBe(input.mobile.structure.content);
+    await value('Fit alignment columns', '1,2,3');
+    await settle(() => invoke(button('Compare supplied protein structures'), 'onClick')); await waitFor(hasComparison);
+    expect(labelled('Protein superposition results').textContent).toContain('All-matched RMSD (Å)');
+    await settle(() => { invoke(button('Export superposition experiment JSON'), 'onClick'); invoke(button('Export superposition residue TSV'), 'onClick'); });
+    const content = await downloads[1].blob.text(), record = JSON.parse(content), result = record.fields.comparison.value;
+    expect(result.fitRmsdAngstrom).toBeLessThan(1e-12); expect(result.matchedRmsdAngstrom).toBeCloseTo(4, 11);
+    expect(result.residues[3].fitSelected).toBe(false); expect(result.residues[3].displacementAngstrom).toBeCloseTo(8, 11);
+    expect(record.inputs[0].data.alignment.input.source.description).toBe('Supplied conformational correspondence');
+    expect(await downloads[2].blob.text()).toContain('displacement_angstrom');
+    await file('Replay superposition experiment JSON', content, 'saved-comparison.json');
+    await waitFor(() => labelled('Protein superposition results').textContent.includes('Fresh replay verified.'));
+    expect(labelled('Fit alignment columns').props.value).toBe('1,2,3');
+    expect(requests.map(request => request.kind)).toEqual(['inspect-superposition','analyze-superposition','replay-superposition']);
+  });
+
+  it('retires exports when anchors or the view source change, and displays an unavailable underconstrained fit', async () => {
+    const { genome, repository } = await setup();
+    await file('Load prepared superposition input JSON', JSON.stringify(comparisonDocument()), 'prepared.json');
+    await waitFor(() => container.textContent.includes('Validated comparison Anchor subset comparison'));
+    await settle(() => invoke(button('Compare supplied protein structures'), 'onClick')); await waitFor(hasComparison);
+    await value('Fit alignment columns', '1,2');
+    expect(hasComparison()).toBe(false); expect(container.textContent).not.toContain('Export superposition experiment JSON');
+    await settle(() => invoke(button('Compare supplied protein structures'), 'onClick')); await waitFor(hasComparison);
+    expect(labelled('Protein superposition results').textContent).toContain('At least three paired observed C-alpha atoms');
+    expect(labelled('Protein superposition results').textContent).toContain('unavailable');
+    await render({ ...genome.phage }, { ...repository });
+    expect(hasComparison()).toBe(false); expect(container.textContent).not.toContain('Validated comparison Anchor subset comparison');
   });
 });
