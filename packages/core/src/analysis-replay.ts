@@ -249,6 +249,11 @@ export async function replayAnalysisRecord(
   } else if (saved.method.id === 'reference-codon-adaptation') {
     const { replayReferenceCodonExperiment } = await import('./analysis/codon-reference');
     fresh = (await replayReferenceCodonExperiment(content)).record;
+  } else if (saved.method.id === 'reference-codon-pair-adaptation') {
+    const { replayReferenceCodonPairExperiment, exportReferenceCodonPairTable } = await import('./analysis/codon-pair-reference');
+    const experiment = await replayReferenceCodonPairExperiment(content);
+    fresh = experiment.record;
+    table = () => exportReferenceCodonPairTable(experiment);
   } else if (saved.method.id === PERIODICITY_METHOD.id) {
     const { replayPeriodicityRecord, exportPeriodicityTsv } = await import('./analysis/periodicity');
     fresh = (await replayPeriodicityRecord(content)).record;

@@ -39,6 +39,17 @@ export interface CodonReferenceCorpus {
     unmappedCds: number; codons: number; terminalStops: number };
   record: AnalysisRecord;
 }
+/** Adjacent sense-codon observations from the same accepted transcripts as the
+ * original corpus. Kept outside its saved v1–v3 schema so existing CAI/corpus
+ * experiments retain their exact evidence identity.
+ */
+export interface CodonReferencePairCensus {
+  corpus: CodonReferenceCorpus;
+  pairCounts: Record<string, number>;
+  genes: Array<{ contentId: string; geneId: number; senseCodons: number; pairs: number }>;
+  senseCodons: number;
+  sensePairs: number;
+}
 const object = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
 function printable(value: unknown, maximum: number, name: string): string {
   if (typeof value !== 'string' || !value.trim() || value.length > maximum || /[\u0000-\u001f\u007f-\u009f]/.test(value)) {
@@ -72,7 +83,8 @@ const LIMITATIONS = [
   'Replay reparses original source and recounts before comparing full evidence identity. A checksum neither authenticates the author nor validates the biological choice of a reference corpus.',
 ];
 
-export async function createCodonReferenceCorpus(input: GenomeInput, settings: CodonCorpusOptions): Promise<CodonReferenceCorpus> {
+async function censusCodonReferenceCorpus(input: GenomeInput, settings: CodonCorpusOptions,
+  pairs?: Omit<CodonReferencePairCensus, 'corpus'>): Promise<CodonReferenceCorpus> {
   // Capture all mutable values before the parser's first hashing await.
   if (!object(input) || Object.keys(input).some(key => key !== 'name' && key !== 'text') || typeof input.text !== 'string'
       || input.text.length > GENOME_IMPORT_LIMITS.bytes) throw new Error('Supply a bounded original GenBank, embedded-FASTA GFF3 or local-bundle input.');
@@ -80,6 +92,10 @@ export async function createCodonReferenceCorpus(input: GenomeInput, settings: C
   const options = resolveCodonCorpusOptions(settings);
   const extendedCode = options.geneticCode !== 1 && options.geneticCode !== 11;
   const table = getGeneticCode(options.geneticCode).codons;
+  if (pairs) {
+    const sense = Object.keys(table).filter(codon => table[codon] !== '*').sort();
+    for (const first of sense) for (const second of sense) pairs.pairCounts[first + second] = 0;
+  }
   const parsed = await importLocalGenomes(source);
   const selected = parsed.genomes.filter(g => options.record === null || g.phage.accession === options.record || g.phage.localGenome?.contentId === options.record)
     .sort((a, b) => a.phage.localGenome!.contentId < b.phage.localGenome!.contentId ? -1 : 1);
@@ -128,12 +144,26 @@ export async function createCodonReferenceCorpus(input: GenomeInput, settings: C
         codonStart: transcript.codonStart, segments: transcript.segments, status: reasons.length ? 'excluded' : 'counted',
         codons: reasons.length ? 0 : transcript.cds!.length / 3, reasons };
       genes.push(row);
+      const pairGene = { contentId, geneId: gene.id, senseCodons: 0, pairs: 0 };
+      pairs?.genes.push(pairGene);
       if (reasons.length) {
         if (options.unavailable === 'reject') throw new Error(`CDS ${gene.id} in ${genome.phage.accession} cannot be counted: ${reasons.join(' ')}`);
         continue;
       }
       const cds = transcript.cds!;
-      for (let offset = 0; offset < cds.length; offset += 3) counts[cds.slice(offset, offset + 3)]++;
+      // Reset adjacency at every CDS boundary, including overlapping genes.
+      // A joined transcript is already spliced and phased by the shared engine.
+      let previous: string | null = null;
+      for (let offset = 0; offset < cds.length; offset += 3) {
+        const codon = cds.slice(offset, offset + 3);
+        counts[codon]++;
+        if (pairs && table[codon] !== '*') {
+          pairGene.senseCodons++;
+          if (previous !== null) { pairs.pairCounts[previous + codon]++; pairGene.pairs++; }
+          previous = codon;
+        } else previous = null;
+      }
+      if (pairs) { pairs.senseCodons += pairGene.senseCodons; pairs.sensePairs += pairGene.pairs; }
       if (table[cds.slice(-3)] === '*') terminalStops++;
     }
   }
@@ -170,6 +200,17 @@ export async function createCodonReferenceCorpus(input: GenomeInput, settings: C
       genes: field('Selected mapped CDS and explicit exclusions', genes), sources: field('Record identities and parser coverage warnings', sources),
       summary: field('Counted, excluded and unmapped CDS coverage', summary) } });
   return { reference, genes, sources, summary, record };
+}
+export async function createCodonReferenceCorpus(input: GenomeInput, settings: CodonCorpusOptions): Promise<CodonReferenceCorpus> {
+  return censusCodonReferenceCorpus(input, settings);
+}
+/** Count pairs without changing selection, exclusions, parsing, or any saved
+ * codon-corpus field. Source and pair observations share one validation pass.
+ */
+export async function createCodonReferencePairCensus(input: GenomeInput, settings: CodonCorpusOptions): Promise<CodonReferencePairCensus> {
+  const pairs: Omit<CodonReferencePairCensus, 'corpus'> = { pairCounts: {}, genes: [], senseCodons: 0, sensePairs: 0 };
+  const corpus = await censusCodonReferenceCorpus(input, settings, pairs);
+  return { corpus, ...pairs };
 }
 export async function replayCodonReferenceCorpus(content: string): Promise<CodonReferenceCorpus> {
   const saved = await parseAnalysisRecord(content, { methodId: CODON_CORPUS_METHOD.id });
