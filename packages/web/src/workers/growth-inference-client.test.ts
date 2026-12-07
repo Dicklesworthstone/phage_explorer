@@ -4,6 +4,7 @@ import { runGrowthWork, type GrowthWorker } from './growth-inference-client';
 import { executeGrowthRequest, type GrowthRequest, type GrowthWorkResult } from './growth-inference.worker';
 import { DEFAULT_GROWTH_CONDITIONS, resolveGrowthOptions } from '../../../core/src/analysis/growth-inference';
 import { serializeAnalysisRecord } from '../../../core/src/analysis-result';
+import { jointGrowthFixture, jointGrowthOptions } from '../../../core/src/analysis/joint-growth.fixture';
 
 const request: GrowthRequest = { kind:'load', name:'curve.csv', conditions:DEFAULT_GROWTH_CONDITIONS,
   content:'timeMin,type,value,sigma\n0,PFU,100000,.1\n5,PFU,95000,.1\n10,PFU,120000,.1\n15,PFU,200000,.1\n20,PFU,350000,.1\n30,PFU,1000000,.1' };
@@ -102,6 +103,7 @@ describe('growth import and fit worker operations', () => {
   it('loads without silently fitting or changing the supplied initial conditions', async () => {
     const value=await executeGrowthRequest(request);
     assert.equal(value.result,null);assert.equal(value.record,null);assert.equal(value.verified,false);
+    assert.ok(value.dataset.version === 1);
     assert.deepEqual(value.dataset.conditions,DEFAULT_GROWTH_CONDITIONS);
   });
   it('executes fitting and fresh verification using the shared core model', async () => {
@@ -115,6 +117,7 @@ describe('growth import and fit worker operations', () => {
     const lines = request.content.split('\n');
     const content = `${lines[0]},censoring\n` + lines.slice(1).map((line, i) => `${line},${i === 0 ? 'left' : 'none'}`).join('\n');
     const loaded = await executeGrowthRequest({ ...request, content });
+    assert.ok(loaded.dataset.version === 1);
     assert.equal(loaded.dataset.observations[0].value, 100000);
     assert.equal(loaded.dataset.observations[0].censoring, 'left');
     const options = resolveGrowthOptions({ starts: 1, freeParameters: ['burstSize'] });
@@ -129,6 +132,7 @@ describe('growth import and fit worker operations', () => {
     assert.equal(restored.verified, true);
     assert.equal(restored.profileRecord!.resultId, profiled.profileRecord!.resultId);
     assert.equal(restored.result!.residuals[0].standardizedResidual, null);
+    assert.ok(restored.dataset.version === 1);
     assert.equal(restored.dataset.observations[0].censoring, 'left');
   });
   it('rejects unknown operations and oversized inputs', async () => {
@@ -161,6 +165,7 @@ it('imports, fits, profiles and replays an explicit initial infected cohort with
     [time, 'PFU', 1000 + 50 * 100000 * -Math.expm1(-time / 20), .03].join(','))].join('\n');
   const loaded = await executeGrowthRequest({ kind: 'load', name: 'cohort.csv', content, conditions });
   assert.equal(loaded.result, null);
+  assert.ok(loaded.dataset.version === 1);
   assert.deepEqual(loaded.dataset.conditions, conditions);
   const options = resolveGrowthOptions({ initial: { adsorptionRate: 2e-9, latentPeriod: 20, burstSize: 20 },
     freeParameters: ['burstSize'], starts: 1 });
@@ -175,6 +180,41 @@ it('imports, fits, profiles and replays an explicit initial infected cohort with
   assert.ok(profiled.profile!.interval95);
   const restored = await executeGrowthRequest({ ...request, content: serializeAnalysisRecord(profiled.profileRecord!) });
   assert.equal(restored.verified, true);
+  assert.ok(restored.dataset.version === 1);
   assert.equal(restored.dataset.conditions.initialInfected, 100000);
   assert.equal(restored.profileRecord!.resultId, profiled.profileRecord!.resultId);
+});
+
+describe('joint growth worker input, inference and complete replay', () => {
+  it('imports independent experiments without fitting, then computes all positive paths and shared estimates', async () => {
+    const dataset = jointGrowthFixture();
+    const loaded = await executeGrowthRequest({ ...request, content: JSON.stringify(dataset) });
+    assert.equal(loaded.dataset.version, 2); assert.equal(loaded.result, null);
+    const accepted = await executeGrowthRequest({ kind: 'fit', dataset: loaded.dataset, options: jointGrowthOptions() });
+    assert.equal(accepted.record!.method.id, 'joint-mechanistic-growth-fit');
+    assert.equal(accepted.result!.experimentResults!.length, 2);
+    assert.ok(Math.abs(accepted.result!.parameters.burstSize - 50) < .0001);
+    assert.deepEqual(accepted.result!.trajectory, []);
+    assert.deepEqual(accepted.result!.experimentResults!.map(experiment => experiment.trajectory[0].infected), [1000, 2000]);
+    const fresh = await executeGrowthRequest({ ...request, content: serializeAnalysisRecord(accepted.record!) });
+    assert.equal(fresh.verified, true); assert.equal(fresh.record!.resultId, accepted.record!.resultId);
+  });
+  it('profiles the accepted joint likelihood and replays every per-experiment result', async () => {
+    const fitted = await executeGrowthRequest({ kind: 'fit', dataset: jointGrowthFixture(), options: jointGrowthOptions() });
+    const profileRequest: GrowthRequest = { kind: 'profile', dataset: fitted.dataset, options: fitted.options,
+      parameter: 'burstSize', baselineResultId: fitted.record!.resultId };
+    const profiled = await executeGrowthRequest(profileRequest);
+    assert.equal(profiled.profileRecord!.method.id, 'joint-mechanistic-growth-profile');
+    assert.ok(profiled.profile!.interval95);
+    const fresh = await executeGrowthRequest({ ...request, content: serializeAnalysisRecord(profiled.profileRecord!) });
+    assert.equal(fresh.verified, true); assert.deepEqual(fresh.result!.experimentResults, fitted.result!.experimentResults);
+    assert.equal(fresh.profileRecord!.resultId, profiled.profileRecord!.resultId);
+    await assert.rejects(executeGrowthRequest({ ...profileRequest, baselineResultId: '0'.repeat(64) }), /differ from the accepted fit/);
+    await assert.rejects(executeGrowthRequest({ ...request, content: JSON.stringify({ ...profiled.profileRecord, pvalue: .001 }) }), /Fresh growth profile/);
+  });
+  it('rejects incompatible joint provenance and correlated-error declarations before computation', async () => {
+    const mixed = jointGrowthFixture(); mixed.experiments[0].source.kind = 'local';
+    await assert.rejects(executeGrowthRequest({ ...request, content: JSON.stringify(mixed) }), /provenance/);
+    await assert.rejects(executeGrowthRequest({ ...request, content: JSON.stringify({ ...jointGrowthFixture(), errorModel: 'paired' }) }), /independent/);
+  });
 });

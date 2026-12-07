@@ -1080,6 +1080,63 @@ identities, and zero-cohort censored analyses retain version 2. A positive initi
 infected cohort uses version 3 for exact-only fits/profiles or version 4 with
 censoring, preserving the initial-population model in exported and replayed evidence.
 
+#### Fit shared parameters across independent growth experiments
+
+Import a `phage-explorer-growth` **version 2** JSON experiment set in the same
+growth-inference panel. It accepts 2–12 named experiments with unique IDs and
+6–256 observations in total, at at least three distinct times overall. Each experiment retains its own fixed starting
+populations, bacterial growth and phage decay rates, OD calibration,
+infection-stage count, observation times and known SDs. Adsorption rate, mean
+latent period and burst size are shared across experiments; any of these can
+remain fixed through the existing parameter controls.
+
+The outer object has `format`, `version`, `name`, `source`,
+`sharedParameters: { assumption, reference }`,
+`errorModel: "independent-observations"`, and `experiments`. Each experiment
+contains `id`, `name`, `source`, `conditions`, and `observations`, using the same
+condition and observation fields as a single dataset. Export individual accepted
+datasets from the panel to recover these exact fields. Give each experiment an
+ID of 1–64 letters, digits, dots, underscores or hyphens, starting with a letter
+or digit. All source kinds must be `local` or all must be `demo`.
+The [independent analytical example](packages/core/src/analysis/joint-growth.fixture.ts)
+shows a complete synthetic set; its observations are not measured biology.
+
+The **Displayed experiment and fixed conditions** selector changes the visible
+curve, residual table and editable conditions. A separate table keeps every
+experiment's likelihood contribution and quantified residual RMS visible.
+The fit sums observation likelihood contributions using their supplied SDs.
+An experiment with quantified residual RMS above 2 withholds calibrated
+intervals even when the combined residual diagnostic appears acceptable. This
+is a descriptive model/noise screen, without assigning separate residual
+degrees of freedom to individual experiments.
+
+```bash
+phage-explorer growth inspect joint-experiments.json
+phage-explorer growth fit joint-experiments.json \
+  --params fit-options.json --output joint-fit.json
+phage-explorer growth profile joint-fit.json \
+  --parameter burstSize --output joint-profile.json
+phage-explorer growth replay joint-fit.json \
+  --format residuals --output experiment-residuals.csv
+phage-explorer workflow replay-experiment --input joint-profile.json \
+  --output verified-joint-profile.json
+```
+
+`fit-options.json` accepts `initial`, `freeParameters`, `seed`, `starts` and
+`maxIterations` from the existing fitter. Residual CSV adds `experiment_id`;
+complete JSON retains every experiment's trajectory and source. Local saving,
+browser reopening and native replay support both fits and profiles. Profiles
+refit the remaining shared free parameters against every experiment at each
+candidate value. Existing single-dataset records retain their identities.
+
+Parameter sharing and independent observation errors within and across
+experiments are explicit scientific assumptions. Different starting conditions
+do not establish either assumption. Fixed-condition uncertainty, correlated
+errors and between-experiment random effects are not estimated. Initial infected
+counts remain independently supplied inputs. These methods report conditional
+fit support and local identifiability diagnostics; they do not infer a validated
+phenotype from genome sequence.
+
 ### Measured Pairwise and Third-Order Epistasis
 
 The **Epistasis explorer** accepts a supplied protein sequence, assay conditions,

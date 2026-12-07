@@ -1,6 +1,6 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
-import { DEFAULT_GROWTH_CONDITIONS, GROWTH_BOUNDS, GROWTH_PARAMETERS, resolveGrowthOptions,
-  type GrowthConditions, type GrowthParameter, type GrowthMeasurement, type GrowthFitOptions } from '../../../../core/src/analysis/growth-inference';
+import { DEFAULT_GROWTH_CONDITIONS, GROWTH_BOUNDS, GROWTH_PARAMETERS, growthInputObservations, resolveGrowthOptions,
+  type GrowthConditions, type GrowthInput, type GrowthParameter, type GrowthMeasurement, type GrowthFitOptions, type GrowthFitResult } from '../../../../core/src/analysis/growth-inference';
 import { serializeAnalysisRecord } from '../../../../core/src/analysis-result';
 import type { GrowthProfileResult } from '../../../../core/src/analysis/growth-profile';
 import type { GrowthRequest, GrowthWorkResult } from '../../workers/growth-inference.worker';
@@ -8,6 +8,7 @@ import { runGrowthWork } from '../../workers/growth-inference-client';
 import { downloadString } from '../../utils/export';
 import { useTheme } from '../../hooks/useTheme';
 import { AnalysisRecordDetails } from '../overlays/primitives/OverlayProvenance';
+import { SavedResearchPanel } from '../overlays/SavedResearchPanel';
 
 const CONDITIONS: Array<{ key: keyof GrowthConditions; label: string; min: number; max: number; step: number | 'any' }> = [
   { key: 'initialBacteria', label: 'Initial susceptible cells/mL', min: 0, max: 1e9, step: 'any' },
@@ -30,10 +31,8 @@ function conditionValues(value: ReturnType<typeof conditionStrings>): GrowthCond
   return { ...conditions, ...(initialInfected === 0 ? {} : { initialInfected }) };
 }
 
-function GrowthPlot({ accepted, measurement }: { accepted: GrowthWorkResult; measurement: GrowthMeasurement }): React.ReactElement | null {
+function GrowthPlot({ fit, measurement, experimentName }: { fit: Pick<GrowthFitResult, 'residuals' | 'trajectory'>; measurement: GrowthMeasurement; experimentName?: string }): React.ReactElement | null {
   const { theme } = useTheme();
-  const fit = accepted.result;
-  if (!fit) return null;
   const rows = fit.residuals.filter(row => row.type === measurement);
   if (!rows.length) return <p>No {measurement} measurements in this dataset.</p>;
   const transform = (v: number) => measurement === 'OD' ? v : Math.log10(v);
@@ -41,11 +40,11 @@ function GrowthPlot({ accepted, measurement }: { accepted: GrowthWorkResult; mea
   const values = [...rows.map(row => transform(row.value)), ...fit.trajectory.map(row => transform(prediction(row)))].filter(Number.isFinite);
   const low = Math.min(...values), high = Math.max(...values), span = Math.max(1e-6, high-low);
   const end = fit.trajectory.at(-1)!.timeMin;
-  const x = (t: number) => 60 + 600*t/end, y = (v: number) => 225 - 185*(transform(v)-low)/span;
+  const x = (t: number) => 60 + 600*t/(end > 0 ? end : 1), y = (v: number) => 225 - 185*(transform(v)-low)/span;
   const segments = fit.trajectory.filter(row => Number.isFinite(transform(prediction(row))))
     .map(row => `${x(row.timeMin)},${y(prediction(row))}`).join(' ');
   return <figure style={{ margin: 0 }}>
-    <svg viewBox="0 0 700 270" role="img" aria-label={`Observed and fitted ${measurement} growth curve`} style={{ width:'100%', maxHeight:320 }}>
+    <svg viewBox="0 0 700 270" role="img" aria-label={`Observed and fitted ${measurement} growth curve${experimentName ? ` for ${experimentName}` : ''}`} style={{ width:'100%', maxHeight:320 }}>
       <path d="M60 30V225H670" fill="none" stroke={theme.colors.textDim} />
       <polyline points={segments} fill="none" stroke={theme.colors.primary} strokeWidth={2} />
       {rows.map((row,i) => row.censoring === 'left'
@@ -118,11 +117,14 @@ export function GrowthInferencePanel(): React.ReactElement {
   const id = useId();
   const [accepted, setAccepted] = useState<GrowthWorkResult | null>(null);
   const [conditions, setConditions] = useState(() => conditionStrings(DEFAULT_GROWTH_CONDITIONS));
+  const [experimentConditions, setExperimentConditions] = useState<Record<string, ReturnType<typeof conditionStrings>>>({});
+  const [experimentId, setExperimentId] = useState('');
   const [initial, setInitial] = useState(() => strings(resolveGrowthOptions().initial));
   const [free, setFree] = useState<GrowthParameter[]>([...GROWTH_PARAMETERS]);
   const [seed, setSeed] = useState('42');
   const [starts, setStarts] = useState('3'), [iterations, setIterations] = useState('80');
-  const [busy, setBusy] = useState(false), [status, setStatus] = useState('No experimental data loaded.');
+  const [analysisBusy, setBusy] = useState(false), [storageBusy, setStorageBusy] = useState(false), [status, setStatus] = useState('No experimental data loaded.');
+  const busy = analysisBusy || storageBusy;
   const [error, setError] = useState<string | null>(null);
   const [profileParameter, setProfileParameter] = useState<GrowthParameter>('burstSize');
   const [measurement, setMeasurement] = useState<GrowthMeasurement>('PFU');
@@ -130,32 +132,60 @@ export function GrowthInferencePanel(): React.ReactElement {
   const controller = useRef<AbortController | null>(null);
   useEffect(() => () => { controller.current?.abort(); controller.current = null; }, []);
 
-  const perform = async (request: GrowthRequest | Promise<GrowthRequest>) => {
+  const perform = async (request: GrowthRequest | Promise<GrowthRequest>, externalSignal?: AbortSignal) => {
+    if (externalSignal?.aborted) throw new DOMException('Growth replay cancelled.', 'AbortError');
     controller.current?.abort();
     const owner = new AbortController(); controller.current = owner;
+    const abort = () => owner.abort();
+    externalSignal?.addEventListener('abort', abort, { once: true });
     setBusy(true); setError(null); setStatus('Reading local observations; the previous accepted data is unchanged.');
     try {
       const result = await runGrowthWork(request, owner.signal, message => { if (controller.current === owner) setStatus(message); });
-      if (owner.signal.aborted || controller.current !== owner) return;
-      setAccepted(result); setConditions(conditionStrings(result.dataset.conditions)); setInitial(strings(result.options.initial));
+      if (owner.signal.aborted || controller.current !== owner) {
+        if (externalSignal) throw new DOMException('Growth replay cancelled.', 'AbortError');
+        return;
+      }
+      setAccepted(result);
+      if (result.dataset.version === 1) {
+        setConditions(conditionStrings(result.dataset.conditions)); setExperimentConditions({}); setExperimentId('');
+      } else {
+        const experiments = result.dataset.experiments;
+        setExperimentConditions(Object.fromEntries(experiments.map(experiment => [experiment.id, conditionStrings(experiment.conditions)])));
+        setExperimentId(current => experiments.some(experiment => experiment.id === current) ? current : experiments[0].id);
+      }
+      setInitial(strings(result.options.initial));
       setFree(result.options.freeParameters); setProfileParameter(result.profile?.parameter ?? result.options.freeParameters[0]); setSeed(String(result.options.seed));
       setStarts(String(result.options.starts)); setIterations(String(result.options.maxIterations));
-      setMeasurement(result.dataset.observations[0].type);
+      setMeasurement(growthInputObservations(result.dataset)[0].type);
       setConfirmed(result.result !== null);
       setStatus(result.verified ? result.profile ? 'Verified: fresh fit, nuisance-refitted profile and complete result identities match.' : 'Verified: fresh fit and complete result identity match the saved experiment.'
         : result.profile ? 'Profile complete. Inspect crossings, nuisance fits and limitations before interpreting intervals.' : result.result ? 'Fit finished. Check identifiability, convergence and residuals before interpreting parameters.' : 'Data loaded. Confirm conditions, select parameters and run the fit.');
     } catch (cause) {
-      if (owner.signal.aborted || controller.current !== owner) return;
+      if (owner.signal.aborted || controller.current !== owner) {
+        if (externalSignal) throw new DOMException('Growth replay cancelled.', 'AbortError');
+        return;
+      }
       setError(cause instanceof Error ? cause.message : String(cause)); setStatus('Operation failed; the previous accepted dataset and fit were preserved.');
+      if (externalSignal) throw cause;
     } finally {
+      externalSignal?.removeEventListener('abort', abort);
       if (controller.current === owner) { controller.current = null; setBusy(false); }
     }
   };
   const cancel = () => { controller.current?.abort(); controller.current = null; setBusy(false); setError(null); setStatus('Growth work cancelled; previous accepted data and fit preserved.'); };
   const options: GrowthFitOptions = { initial: numeric(initial), freeParameters: free, seed: seed.trim() === '' ? NaN : Number(seed), starts: starts.trim() === '' ? NaN : Number(starts), maxIterations: iterations.trim() === '' ? NaN : Number(iterations) };
-  const changed = accepted && (JSON.stringify(conditionValues(conditions)) !== JSON.stringify(accepted.dataset.conditions)
+  const selectedExperiment = accepted?.dataset.version === 2 ? accepted.dataset.experiments.find(experiment => experiment.id === experimentId) ?? accepted.dataset.experiments[0] : undefined;
+  const displayedConditions = selectedExperiment ? experimentConditions[selectedExperiment.id] ?? conditionStrings(selectedExperiment.conditions) : conditions;
+  const submittedDataset = (): GrowthInput => {
+    const dataset = accepted!.dataset;
+    return dataset.version === 1 ? { ...dataset, conditions: conditionValues(conditions) }
+      : { ...dataset, experiments: dataset.experiments.map(experiment => ({ ...experiment,
+        conditions: conditionValues(experimentConditions[experiment.id] ?? conditionStrings(experiment.conditions)) })) };
+  };
+  const changed = accepted && (JSON.stringify(submittedDataset()) !== JSON.stringify(accepted.dataset)
     || JSON.stringify(options) !== JSON.stringify(accepted.options));
   const result = accepted?.result;
+  const displayedFit = result?.experimentResults?.find(experiment => experiment.id === selectedExperiment?.id) ?? result;
   const inputStyle = { width: '100%', minHeight:44, padding:'.4rem', background:'var(--color-background)', color:'inherit', border:'1px solid var(--color-border)' };
   const load = (file?: File) => {
     if (!file) return;
@@ -167,6 +197,10 @@ export function GrowthInferencePanel(): React.ReactElement {
     <h3>Fit your experimental growth observations</h3>
     <p>Data stays in this browser worker. These observations are independent of the selected catalog genome and of the forward simulation.
       No paper-derived observations, genome-based latency, or mutation predictions are invented. Export your accepted dataset/fit before leaving this view.</p>
+    <SavedResearchPanel kind="growth" suggestedName={`${accepted?.dataset.name ?? 'Growth experiment'} · ${accepted?.profile ? 'profile' : 'fit'}`}
+      capture={accepted?.record ? () => serializeAnalysisRecord(accepted.profileRecord ?? accepted.record!) : null}
+      disabled={analysisBusy} onActivityChange={setStorageBusy}
+      restore={(content, signal) => perform({ kind: 'load', content, name: 'Saved growth analysis', conditions: DEFAULT_GROWTH_CONDITIONS }, signal)} />
     <label htmlFor={`${id}-file`}>Import growth CSV, TSV, dataset JSON or saved fit</label>
     <input id={`${id}-file`} type="file" accept=".csv,.tsv,.json" disabled={busy} onChange={event => {
       const file = event.currentTarget.files?.[0]; event.currentTarget.value=''; load(file);
@@ -177,16 +211,43 @@ export function GrowthInferencePanel(): React.ReactElement {
       For example, <code>10,PFU,100,.1,left</code> means below 100 PFU/mL with log10 SD 0.1; it does not mean 100 PFU/mL was observed.
       Supply the assay limit in <code>value</code>; zero, missing values, OD censoring and unknown limits are unsupported. Replicate rows are retained.
       Limits: 6–256 observations, at least three times, 0–180 minutes.</p>
+    <details><summary>Fit several independent experiments with shared infection parameters</summary>
+      <p>Import <code>phage-explorer-growth</code> version 2 JSON with <code>name</code>, <code>source</code>,
+        {' '}<code>sharedParameters: {'{ assumption, reference }'}</code>, <code>errorModel: "independent-observations"</code>, and
+        {' '}<code>experiments: [{' { id, name, source, conditions, observations } '}]</code>.
+        Each experiment supplies its own measured conditions, observation times and SDs. Supply 2–12 unique IDs and 6–256 observations in total.
+        Sources must all be local measurements or all explicitly synthetic. You can export individual accepted datasets above to retain their source, conditions and observations.</p>
+      <p>Adsorption rate, mean latent period and burst size are shared by your explicit scientific assumption. Each experiment retains its own curve.
+        Different initial concentrations or growth conditions do not prove common biological parameters or independent noise.
+        Correlated time-series errors, shared technical measurement errors, random effects and inferred infected counts from MOI are unsupported.</p>
+    </details>
+    {accepted?.dataset.version === 2 && <section aria-label="Joint growth experiment selection">
+      <h4>{accepted.dataset.experiments.length} independent experiments</h4>
+      <p>Shared-parameter justification: {accepted.dataset.sharedParameters.assumption} {accepted.dataset.sharedParameters.reference ?? 'No sharing reference supplied.'}</p>
+      <label htmlFor={`${id}-experiment`}>Displayed experiment and fixed conditions</label>
+      <select id={`${id}-experiment`} value={selectedExperiment?.id} disabled={busy} onChange={event => {
+        setExperimentId(event.target.value);
+        const selected = accepted.dataset.version === 2 ? accepted.dataset.experiments.find(experiment => experiment.id === event.target.value) : undefined;
+        if (selected) setMeasurement(selected.observations[0].type);
+      }}>
+        {accepted.dataset.experiments.map(experiment => <option key={experiment.id} value={experiment.id}>{experiment.id} · {experiment.name} ({experiment.observations.length} observations)</option>)}
+      </select>
+      <p>{selectedExperiment?.source.description} {selectedExperiment?.source.reference ?? 'No experiment source reference supplied.'}</p>
+    </section>}
     <form onSubmit={event => {
       event.preventDefault();
       if (!accepted || !confirmed || busy) return;
-      void perform({ kind:'fit', dataset:{ ...accepted.dataset, conditions:conditionValues(conditions) }, options });
+      void perform({ kind:'fit', dataset:submittedDataset(), options });
     }}>
       <fieldset disabled={busy} style={{ display:'grid', gap:'.6rem' }}>
-        <legend>Fixed experimental conditions — defaults are not measurements</legend>
+        <legend>Fixed experimental conditions{selectedExperiment ? ` for ${selectedExperiment.id}` : ' — defaults are not measurements'}</legend>
         <div style={{ display:'grid', gridTemplateColumns:'repeat(auto-fit,minmax(210px,1fr))', gap:'.75rem' }}>
           {CONDITIONS.map(({key,label,min,max,step}) => <label key={key}>{label}<input type="number" min={min} max={max} step={step} required style={inputStyle}
-            value={conditions[key]} onChange={e => { setConditions({...conditions,[key]:e.target.value}); setConfirmed(false); }} /></label>)}
+            value={displayedConditions[key]} onChange={e => {
+              if (selectedExperiment) setExperimentConditions({ ...experimentConditions, [selectedExperiment.id]: { ...displayedConditions, [key]: e.target.value } });
+              else setConditions({...conditions,[key]:e.target.value});
+              setConfirmed(false);
+            }} /></label>)}
         </div>
         <p>Initially infected cells are an independently measured cohort entering stage 1 at time zero; leave this at zero for an initially uninfected culture.
           Susceptible cells exclude this cohort, and extracellular PFU excludes intracellular particles. OD includes intact susceptible and infected cells.
@@ -204,16 +265,16 @@ export function GrowthInferencePanel(): React.ReactElement {
         <label>Fit initialization seed<input type="number" required min={0} max={0xffffffff} step={1} value={seed} style={inputStyle} onChange={e=>setSeed(e.target.value)} /></label>
         <label>Optimizer starts<input type="number" required min={1} max={5} step={1} value={starts} style={inputStyle} onChange={e=>setStarts(e.target.value)} /></label>
         <label>Maximum iterations per start<input type="number" required min={10} max={160} step={1} value={iterations} style={inputStyle} onChange={e=>setIterations(e.target.value)} /></label>
-        <label><input type="checkbox" checked={confirmed} onChange={event=>setConfirmed(event.target.checked)} /> I have checked the fixed conditions, measurement definitions and supplied observation SDs.</label>
+        <label><input type="checkbox" checked={confirmed} onChange={event=>setConfirmed(event.target.checked)} /> I have checked the fixed conditions, measurement definitions and supplied observation SDs{accepted?.dataset.version === 2 ? ' for every experiment, the shared-parameter justification, and independent errors within and across experiments' : ''}.</label>
         <button type="submit" disabled={!accepted || !confirmed || free.length===0}>Fit experimental growth data</button>
       </fieldset>
     </form>
-    <button type="button" disabled={!busy} onClick={cancel}>Cancel growth work</button>
+    <button type="button" disabled={!analysisBusy} onClick={cancel}>Cancel growth work</button>
     <p role="status" data-testid="growth-status">{status}</p>
     {error && <p role="alert">{error}</p>}
     {accepted && <>
       <p data-testid="growth-source">{accepted.dataset.source.kind === 'demo' ? 'SYNTHETIC DATA' : 'USER-SUPPLIED DATA — not independently verified'}: {accepted.dataset.name}.
-        {' '}{accepted.dataset.observations.length} observations. {accepted.dataset.source.reference ?? 'No source reference supplied.'}</p>
+        {' '}{growthInputObservations(accepted.dataset).length} observations{accepted.dataset.version === 2 ? ` across ${accepted.dataset.experiments.length} experiments` : ''}. {accepted.dataset.source.reference ?? 'No source reference supplied.'}</p>
       {changed && <p>Draft settings differ from the accepted dataset/fit. Existing plots and exports retain the last accepted inputs and settings.</p>}
       <div style={{display:'flex',gap:'.5rem',flexWrap:'wrap'}}>
         <button type="button" disabled={busy} onClick={()=>downloadString(JSON.stringify(accepted.dataset,null,2),'growth-data.json','application/json')}>Export accepted growth dataset</button>
@@ -234,6 +295,15 @@ export function GrowthInferencePanel(): React.ReactElement {
         {' '}Quantified residual sum of squares: {result.censoring.quantifiedResidualSumSquares.toPrecision(6)};
         {' '}quantified support rank: {result.censoring.quantifiedSensitivityRank}/{accepted.options.freeParameters.length}.
         {' '}No exact residual or local Wald interval is assigned to a detection limit. The mixed objective has no residual chi-square calibration here.</p>}
+      {result.experimentResults && <section aria-label="Per-experiment growth diagnostics">
+        <p>The shared fit sums every observation's likelihood contribution. Quantified residual RMS is descriptive; each experiment is checked separately so a small incompatible experiment remains visible.</p>
+        <div style={{ overflowX: 'auto' }}><table aria-label="Growth experiment likelihood contributions"><thead><tr><th>Experiment</th><th>Rows (censored)</th><th>Objective contribution</th><th>Quantified residual RMS</th><th>Model/noise screen</th><th>Solver discrepancy</th></tr></thead>
+          <tbody>{result.experimentResults.map(experiment => <tr key={experiment.id} data-testid={`growth-experiment-${experiment.id}`}>
+            <th>{experiment.id} · {experiment.name}</th><td>{experiment.observations} ({experiment.censoredObservations})</td><td>{experiment.objective.toPrecision(6)}</td>
+            <td>{experiment.quantifiedResidualRms?.toPrecision(5) ?? 'No quantified observations'}</td><td>{experiment.fitAdequacy}</td><td>{experiment.solverDiscrepancySigma.toPrecision(3)}</td>
+          </tr>)}</tbody></table></div>
+        <p>RMS above 2 withholds calibrated intervals. No separate per-experiment degrees of freedom or chi-square test is assigned after fitting shared parameters.</p>
+      </section>}
       <table aria-label="Growth parameter inference"><thead><tr><th>Parameter</th><th>Candidate/fixed value</th><th>Local 95% interval</th><th>Status and limits</th></tr></thead>
         <tbody>{GROWTH_PARAMETERS.map(key=><tr key={key} data-testid={`growth-${key}`}><th>{LABELS[key]}</th><td>{result.estimates[key].value.toPrecision(6)}</td>
           <td>{result.estimates[key].interval95?.map(v=>v.toPrecision(6)).join(' – ')??'Unavailable / not estimated'}</td>
@@ -242,9 +312,9 @@ export function GrowthInferencePanel(): React.ReactElement {
       <select id={`${id}-measurement`} value={measurement} onChange={event=>setMeasurement(event.target.value as GrowthMeasurement)}>
         {(['PFU','CFU','OD'] as const).map(type=><option key={type}>{type}</option>)}
       </select>
-      <GrowthPlot accepted={accepted} measurement={measurement} />
+      {displayedFit && <GrowthPlot fit={displayedFit} measurement={measurement} experimentName={selectedExperiment?.name} />}
       <div style={{overflowX:'auto'}}><table aria-label="Growth observations and residuals"><thead><tr><th>Minutes</th><th>Type</th><th>Observed / limit</th><th>Predicted</th><th>Residual / SD</th>{result.censoring && <th>Censoring deviance (−2 log probability)</th>}</tr></thead>
-        <tbody>{result.residuals.filter(row=>row.type===measurement).map((row,i)=><tr key={i}><td>{row.timeMin}</td><td>{row.type}</td><td>{row.censoring === 'left' ? `< ${row.value.toPrecision(6)} (limit)` : row.value.toPrecision(6)}</td>
+        <tbody>{displayedFit?.residuals.filter(row=>row.type===measurement).map((row,i)=><tr key={i}><td>{row.timeMin}</td><td>{row.type}</td><td>{row.censoring === 'left' ? `< ${row.value.toPrecision(6)} (limit)` : row.value.toPrecision(6)}</td>
           <td>{row.predicted.toPrecision(6)}</td><td>{row.standardizedResidual?.toPrecision(5) ?? 'Not observed'}</td>
           {result.censoring && <td>{row.likelihoodDeviance?.toPrecision(6) ?? '—'}</td>}</tr>)}</tbody></table></div>
       {result.warnings.map(warning=><p key={warning}>{warning}</p>)}

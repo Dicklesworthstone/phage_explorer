@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { Readable, Writable } from 'node:stream';
 import { parseAnalysisRecord } from '../../../core/src/analysis-result';
 import { executeGrowthJob, parseGrowthCommand, runGrowthCommand, type GrowthCommandIO, type GrowthJob } from './growth';
+import { jointGrowthFixture, jointGrowthOptions } from '../../../core/src/analysis/joint-growth.fixture';
 
 const conditions = JSON.stringify({ initialBacteria: 1e7, initialPhage: 1e5, bacterialGrowthRate: 0,
   phageDecayRate: 0, odCellsPerMl: 8e8, stages: 4 });
@@ -115,5 +116,43 @@ describe('growth command', () => {
     const streams=io(csv);
     assert.equal(await runGrowthCommand(['inspect','-','--conditions','conditions.json'],{...streams,signal:controller.signal,execute:inline}),130);
     assert.equal(streams.output(),'');
+  });
+
+  it('fits and freshly profiles supplied joint experiments through the native worker and command I/O', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'phage-joint-growth-'));
+    const input = join(dir, 'joint.json'), parameters = join(dir, 'params.json'), fitPath = join(dir, 'fit.json'), profilePath = join(dir, 'profile.json');
+    await writeFile(input, JSON.stringify(jointGrowthFixture())); await writeFile(parameters, JSON.stringify(jointGrowthOptions()));
+    const fitted = io();
+    assert.equal(await runGrowthCommand(['fit', input, '--params', parameters, '--output', fitPath], fitted), 0);
+    assert.equal(fitted.output(), '');
+    const fit = await parseAnalysisRecord(await readFile(fitPath, 'utf8'));
+    assert.equal(fit.method.id, 'joint-mechanistic-growth-fit');
+    const result = fit.fields.fit.value as unknown as import('../../../core/src/analysis/growth-inference').GrowthFitResult;
+    assert.ok(Math.abs(result.parameters.burstSize - 50) < .0001);
+    assert.deepEqual(result.experimentResults!.map(experiment => experiment.conditions.initialInfected), [1000, 2000]);
+    const profiled = io();
+    assert.equal(await runGrowthCommand(['profile', fitPath, '--parameter', 'burstSize', '--output', profilePath], profiled), 0);
+    const profile = await parseAnalysisRecord(await readFile(profilePath, 'utf8'));
+    assert.equal(profile.method.id, 'joint-mechanistic-growth-profile');
+    const replayed = io();
+    assert.equal(await runGrowthCommand(['replay', profilePath], replayed), 0);
+    assert.equal((await parseAnalysisRecord(replayed.output())).resultId, profile.resultId);
+    const residuals = io();
+    assert.equal(await runGrowthCommand(['replay', fitPath, '--format', 'residuals'], residuals), 0);
+    assert.match(residuals.output(), /^experiment_id,time_min,type,observed_value/);
+    assert.equal(residuals.output().trim().split('\n').length, 7);
+    assert.match(residuals.output(), /culture-1,10,PFU/); assert.match(residuals.output(), /culture-2,30,PFU/);
+  }, 20000);
+
+  it('retains embedded joint attribution and rejects forged saved claims without publication', async () => {
+    const input = { name: 'joint.json', text: JSON.stringify(jointGrowthFixture()) };
+    const inspected = await executeGrowthJob({ operation: 'inspect', input });
+    assert.equal(JSON.parse(inspected.content).experiments.length, 2);
+    await assert.rejects(executeGrowthJob({ operation: 'fit', input, conditions, parameters: JSON.stringify(jointGrowthOptions()) }), /embeds conditions/);
+    await assert.rejects(executeGrowthJob({ operation: 'fit', input, source: { demo: false, description: 'Relabeled' } }), /source attribution/);
+    const fitted = await executeGrowthJob({ operation: 'fit', input, parameters: JSON.stringify(jointGrowthOptions()) });
+    const streams = io(JSON.stringify({ ...JSON.parse(fitted.content), confidence: .999 }));
+    assert.equal(await runGrowthCommand(['replay', '-'], streams), 1);
+    assert.equal(streams.output(), ''); assert.match(streams.errors(), /Fresh growth fit differs/);
   });
 });

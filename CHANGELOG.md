@@ -6,6 +6,25 @@ All notable changes to [Phage Explorer](https://github.com/Dicklesworthstone/pha
 
 ## Unreleased
 
+### Shared growth parameters across independent experiments
+
+- Fit 2–12 explicitly identified experiments through the common mechanistic
+  optimizer, summing their observation likelihoods while retaining separate
+  fixed conditions, trajectories, residuals and source attribution. Version-2
+  input records the parameter-sharing justification and independent-error
+  assumption; existing single-dataset identities remain unchanged.
+- Add shared-parameter likelihood profiles, stacked sensitivity diagnostics,
+  and per-experiment residual checks so a small incompatible experiment remains
+  visible. Known-SD censoring behavior and unsupported-interval states persist.
+  Closed-form weighted estimates and independent nuisance-profile controls
+  validate the shared likelihood.
+- Add browser experiment selection and condition editing, separate plotted
+  curves, local fit/profile saving and fresh reopening. Existing native growth
+  commands accept joint inputs and add experiment IDs to residual CSV. Shared
+  replay recomputes and checks complete joint fit/profile records.
+  [Input and native workflow](README.md#fit-shared-parameters-across-independent-growth-experiments);
+  [numerical core](https://github.com/Dicklesworthstone/phage_explorer/commit/f80fea26200e31ec79cfa3ca65a42c9e64849870).
+
 ### Proper rigid comparison of supplied protein structures
 
 - Fit a proper unit-scale rotation and translation between explicitly aligned

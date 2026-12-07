@@ -239,9 +239,11 @@ describe('joint growth likelihood profiles and replay', () => {
     const changedResult = structuredClone(original.result); changedResult.experimentResults![1].objective += 1;
     const fabricated = await createGrowthRecord(original.dataset, original.options, changedResult);
     await assert.rejects(replayGrowthRecord(serializeAnalysisRecord(fabricated)), /Fresh growth fit/);
+    const profileField = original.profileRecord.fields.profile;
+    assert(profileField.kind !== 'unavailable');
     const changedProfile = await createAnalysisRecord({ ...original.profileRecord,
       inputs: original.profileRecord.inputs.map(({ sha256: _sha, ...input }) => input), fields: { profile: {
-        ...original.profileRecord.fields.profile, value: analysisJson({ ...original.profile, interval95: [1, 999] }) } } });
+        ...profileField, value: analysisJson({ ...original.profile, interval95: [1, 999] }) } } });
     await assert.rejects(replayGrowthProfile(serializeAnalysisRecord(changedProfile)), /Fresh growth profile/);
     const changedInput = dataset(); changedInput.experiments[1].conditions.initialInfected = 4000;
     const changed = await createGrowthRecord(changedInput, original.options, original.result);

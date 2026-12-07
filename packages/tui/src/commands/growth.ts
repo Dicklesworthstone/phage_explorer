@@ -5,9 +5,9 @@ import { lstat, writeFile } from 'node:fs/promises';
 import type { Readable, Writable } from 'node:stream';
 import { Worker } from 'node:worker_threads';
 import {
-  GROWTH_LIMITS, GROWTH_PARAMETERS, parseGrowthData, validateGrowthDataset, validateGrowthConditions,
+  GROWTH_LIMITS, GROWTH_PARAMETERS, parseGrowthData, validateGrowthDataset, validateGrowthInput, validateGrowthConditions,
   resolveGrowthOptions, fitGrowthDataset, createGrowthRecord, replayGrowthRecord,
-  type GrowthDataset, type GrowthFitOptions, type GrowthFitResult, type GrowthParameter,
+  type GrowthInput, type GrowthFitOptions, type GrowthFitResult, type GrowthParameter,
 } from '../../../core/src/analysis/growth-inference';
 import { profileGrowthDataset, replayGrowthProfile, type GrowthProfileResult } from '../../../core/src/analysis/growth-profile';
 import { serializeAnalysisRecord } from '../../../core/src/analysis-result';
@@ -39,12 +39,25 @@ and initial-count uncertainty are not inferred. With no susceptible hosts, keep
 adsorption fixed. Canonical phage-explorer-growth JSON already embeds
 conditions/source and cannot be relabeled.
 
+Joint experiments use phage-explorer-growth version 2 JSON, containing name,
+source, sharedParameters:{assumption,reference}, errorModel:"independent-observations",
+and experiments:[{id,name,source,conditions,observations},...]. Supply 2–12 unique
+experiment IDs and 6–256 observations TOTAL. Each experiment keeps its measured
+conditions and trajectory; all share adsorption rate, latent period and burst.
+All sources must consistently be local or demo. Explicit sharing and independent
+within/across-experiment measurement errors are assumptions, not inferred facts.
+No MOI conversion, correlated-error correction or random effects are fitted.
+
 --params is a partial fit-options JSON object accepted by the core model. The fit
 uses the same bounded multistart mechanistic producer as the browser. profile first
 re-verifies the saved baseline fit, then traces the bounded nuisance-refitted
 likelihood component for one estimated parameter. replay accepts either fit or
 profile records and recomputes them before publication. Residual export includes
 observed/predicted values, censoring and standardized residual/deviance fields.
+Joint residual export also includes experiment_id; full JSON preserves each
+experiment's trajectory, likelihood contribution and descriptive residual RMS.
+An experiment with quantified RMS above 2 withholds calibrated intervals even
+when the pooled fit appears acceptable. This is not a per-experiment chi-square test.
 These conditional estimates do not by themselves establish biological latency,
 adsorption, burst size, host range or model validity.
 `;
@@ -91,9 +104,11 @@ function parseObject(text: string, label: string): Record<string, unknown> {
   return value;
 }
 function residualCsv(result: GrowthFitResult): string {
-  const header = ['time_min','type','observed_value','sigma','censoring','predicted','standardized_residual','likelihood_deviance'];
+  const joint = !!result.experimentResults;
+  const header = [...(joint ? ['experiment_id'] : []), 'time_min','type','observed_value','sigma','censoring','predicted','standardized_residual','likelihood_deviance'];
   const cell = (value: string | number | null | undefined) => value === null || value === undefined ? '' : String(value);
   return [header.join(','), ...result.residuals.map(row => [
+    ...(joint ? [row.experimentId] : []),
     row.timeMin, row.type, row.value, row.sigma, row.censoring ?? 'none', row.predicted,
     row.standardizedResidual, row.likelihoodDeviance,
   ].map(cell).join(','))].join('\n') + '\n';
@@ -116,12 +131,12 @@ function sourceOverrides(job: GrowthJob): boolean {
   return !!job.source && (job.source.name !== undefined || job.source.description !== undefined
     || job.source.reference !== undefined || job.source.demo);
 }
-function loadDataset(job: GrowthJob): GrowthDataset {
+function loadDataset(job: GrowthJob): GrowthInput {
   const text = job.input.text.replace(/^\uFEFF/, '').trim();
   if (text.startsWith('{')) {
     if (job.conditions !== undefined) throw new Error('--conditions is only for CSV/TSV input; canonical growth JSON embeds conditions.');
     if (sourceOverrides(job)) throw new Error('Canonical growth JSON retains embedded source attribution; source flags apply only to CSV/TSV import.');
-    return validateGrowthDataset(JSON.parse(text));
+    return validateGrowthInput(JSON.parse(text));
   }
   if (job.conditions === undefined) throw new Error('CSV/TSV growth input requires --conditions JSON with explicit experimental initial conditions.');
   const conditions = validateGrowthConditions(parseObject(job.conditions, 'Growth conditions'));
@@ -144,7 +159,7 @@ export async function executeGrowthJob(job: GrowthJob, progress: (message: strin
     const text = job.input.text.replace(/^\uFEFF/, '');
     const envelope: unknown = JSON.parse(text);
     const methodId = plainObject(envelope) && plainObject(envelope.method) ? envelope.method.id : undefined;
-    if (methodId === 'mechanistic-growth-profile') {
+    if (methodId === 'mechanistic-growth-profile' || methodId === 'joint-mechanistic-growth-profile') {
       progress('Recomputing saved growth likelihood profile');
       const replay = await replayGrowthProfile(text, progress);
       return { content: serializeAnalysisRecord(replay.profileRecord), residuals: residualCsv(replay.result),
