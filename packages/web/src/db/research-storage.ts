@@ -14,7 +14,7 @@ export const RESEARCH_SNAPSHOT_TYPES = {
   workflow: { title: 'command workflows', format: 'phage-explorer-commands', methods: [] },
   'workflow-results': { title: 'complete workflow results', format: 'phage-explorer-workflow-results', methods: [] },
   views: { title: 'named explorer views', format: 'phage-explorer-saved-views', methods: [] },
-  'codon-reference': { title: 'reference experiments', format: 'phage-explorer-analysis', methods: ['reference-codon-adaptation'] },
+  'codon-reference': { title: 'reference experiments', format: 'phage-explorer-analysis', methods: ['reference-codon-adaptation', 'reference-codon-pair-adaptation'] },
   'codon-selection': { title: 'aligned CDS dN/dS experiments', format: 'phage-explorer-analysis', methods: ['aligned-codon-dnds'] },
   'genome-cds': { title: 'CDS and protein exports', format: 'phage-explorer-analysis', methods: ['genome-annotated-cds-export'] },
   'protein-structure': { title: 'mapped protein experiments', format: 'phage-explorer-analysis', methods: ['mapped-protein-reference-evidence'] },

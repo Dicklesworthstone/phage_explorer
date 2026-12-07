@@ -2,7 +2,7 @@ import { describe, it } from 'bun:test';
 import assert from 'node:assert/strict';
 import { importLocalGenomes, referenceGenomeFromPhage, serializeAnalysisRecord } from '@phage-explorer/core';
 import { executeCodonReferenceRequest, runCodonReferenceTask, type CodonReferenceRequest,
-  type CodonReferenceResponse, type CodonReferenceResult, type CodonReferenceWorkerPort } from './codon-reference.worker';
+  type CodonReferenceResponse, type CodonReferenceResult, type CodonReferenceWorkerPort, type CodonScoreRequest } from './codon-reference.worker';
 
 const source = `LOCUS       WORKER_QUERY 6 bp DNA linear
 FEATURES             Location/Qualifiers
@@ -14,7 +14,7 @@ ORIGIN
 `;
 const referenceText = JSON.stringify({ format: 'phage-explorer-codon-reference', version: 1, name: 'Worker test counts',
   organism: 'Synthetic fixture', geneticCode: 11, source: { citation: 'Hand-counted numerical fixture', version: '1' }, counts: { AAA: 8, AAG: 2 } });
-async function request(): Promise<CodonReferenceRequest> {
+async function request(): Promise<CodonScoreRequest> {
   const genome = (await importLocalGenomes({ name: 'worker.gb', text: source })).genomes[0];
   return { type: 'analyze', genome: referenceGenomeFromPhage(genome.phage), sequence: genome.sequence, referenceText, options: {} };
 }

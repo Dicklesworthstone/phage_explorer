@@ -212,6 +212,49 @@ probabilities or evidence of host switching. CDS without an unambiguous adjacent
 sense-codon pair, or with a declared translation table other than 1 or 11, are
 excluded. Missing sequence or CDS produces no inferred host scores.
 
+For **source-backed codon-pair bias (CPB)**, open **Local genomes: import or
+export** → **Reference-backed codon adaptation** and select the CPB measure.
+Build a reference from imported annotated GenBank/GFF3 CDS, or load a complete
+codon-corpus experiment, then choose **Analyze codon pairs against source
+corpus**. Count-only reference JSON cannot recover adjacency and is not accepted
+for CPB. The same panel continues to provide reference-relative CAI.
+
+This method recounts adjacent sense codons in the exact accepted reference
+transcripts, derives observed/expected codon-pair log ratios, and reports each
+query CDS's mean pair score only when every consumed pair has finite reference
+support. The pooled CPB weights fully scorable genes by their pair counts.
+Observed-zero pairs, missing marginals and missing amino-acid pairs remain
+explicitly unavailable; no synthetic pair weights or pseudocounts are added.
+Joined/reverse transcripts, phase, declared genetic code, deposited translation
+agreement and excluded CDS are retained in the evidence. Query annotations must
+use the declared corpus code; an absent translation-table annotation defaults
+to table 1. Original initiator triplets use ordinary codon meanings for these
+count statistics; initiation-specific methionine is used when validating the
+deposited protein. CPB does not establish expression, infection or host range.
+
+The native workflow is database-free and uses the same method:
+
+```bash
+# Choose the declared genetic code used by your query CDS.
+phage-explorer codon-reference build-reference --genome reference.gb \
+  --name "Chosen reference CDS" --organism "Declared organism" \
+  --citation "Source accession and selection rationale" \
+  --reference-version "1" --genetic-code 1 --output corpus.json
+phage-explorer codon-reference analyze-pairs --genome query.gb \
+  --reference corpus.json --output codon-pairs.json
+phage-explorer codon-reference verify --experiment codon-pairs.json
+phage-explorer codon-reference export-pairs --experiment codon-pairs.json \
+  --output codon-pair-evidence.tsv
+```
+
+The complete JSON retains private query bases, annotations and the original
+reference-corpus record. Reopening reparses sources and recomputes every count,
+score and exclusion. TSV contains source warnings, transcript provenance,
+query-pair counts and every reference pair, distinguishing unavailable scores
+from observed zeros. Both exports are available through standalone experiment
+replay and can be composed into saved research workflows. The browser's local
+reference snapshots accept either CAI or CPB experiments.
+
 Local-file import also accepts gzip-compressed FASTA, GenBank, embedded-FASTA GFF3, catalog snapshots
 and genome bundles in both browser and terminal. Gzip members are decoded in order
 with checksum validation; damaged archives, incomplete members and trailing data

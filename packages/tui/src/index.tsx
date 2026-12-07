@@ -309,7 +309,7 @@ export async function main(args: readonly string[] = process.argv.slice(2)): Pro
       '  phage-explorer genome-cds inspect|prepare|export|replay ...\n' +
       '  phage-explorer alignment-compatibility prepare|inspect|analyze|replay ...\n' +
       '  phage-explorer pangenome inspect|inspect-annotations|build|annotate|verify|export ...\n' +
-      '  phage-explorer codon-reference inspect|analyze|verify ...\n' +
+      '  phage-explorer codon-reference inspect|analyze|analyze-pairs|verify ...\n' +
       '  phage-explorer host-range inspect|analyze|replay ...\n' +
       '  phage-explorer host-range eop inspect|analyze|replay INPUT ...\n' +
       '  phage-explorer protein-alignment inspect|analyze|replay ...\n' +

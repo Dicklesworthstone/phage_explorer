@@ -298,7 +298,7 @@ describe('saved research format routing', () => {
   it('accepts existing portable formats without relabeling analysis methods', () => {
     assert.equal(validateResearchSnapshotContent('genomes', content), new TextEncoder().encode(content).length);
     assert(validateResearchSnapshotContent('workflow', JSON.stringify({ format: 'phage-explorer-commands', version: 1 })) > 0);
-    for (const [kind, method] of [['codon-reference', 'reference-codon-adaptation'], ['pangenome', 'alignment-pangenome']] as const) {
+    for (const [kind, method] of [['codon-reference', 'reference-codon-adaptation'], ['codon-reference', 'reference-codon-pair-adaptation'], ['pangenome', 'alignment-pangenome']] as const) {
       assert(validateResearchSnapshotContent(kind, JSON.stringify({ format: 'phage-explorer-analysis', version: 1, method: { id: method } })) > 0);
     }
     for (const bad of ['null', '[]', '{}', '{', JSON.stringify({ format: 'phage-explorer-local-genomes', version: 2 })]) {
