@@ -22,6 +22,22 @@ const close = (actual: number | null, expected: number, tolerance = 1e-12): void
 const rationalD = (1 / 33) / Math.sqrt(1008 / 30855);
 
 describe('sampled aligned-genome diversity', () => {
+  it('binds rehashed worker method, source and evidence classifications to the producer contract', async () => {
+    const experiment = await createAlignmentDiversityExperiment(columns(['AAAA', 'AAAC', 'AACC', 'ACCC']));
+    await validateAlignmentDiversityExperiment(experiment);
+    for (const alter of [
+      (record: AnalysisRecord) => { record.method.implementation = 'A different scientific procedure'; },
+      (record: AnalysisRecord) => { record.inputs[0].source = 'local'; },
+      (record: AnalysisRecord) => { record.inputs[0].accession = 'invented-accession'; },
+      (record: AnalysisRecord) => { record.fields.diversity = { ...record.fields.diversity, kind: 'sequence-score', units: 'records' }; },
+      (record: AnalysisRecord) => { record.fields.diversity.limitations = ['A fabricated replacement limitation']; },
+      (record: AnalysisRecord) => { record.fields.diversity.label = 'Established positive selection'; },
+    ]) {
+      const changed = structuredClone(experiment.record); alter(changed);
+      const record = await createAnalysisRecord(changed);
+      await assert.rejects(validateAlignmentDiversityExperiment({ ...experiment, record }), /contract|inconsistent/);
+    }
+  });
   it('matches hand-enumerated pairs, site frequencies and exact n=4 Tajima coefficients', () => {
     const { result } = analyzeAlignmentDiversity(columns(['AAAA', 'AAAC', 'AACC', 'ACCC', 'CCCC', 'GGGG']));
     const row = result.overall;

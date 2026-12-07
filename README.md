@@ -1084,7 +1084,8 @@ censoring, preserving the initial-population model in exported and replayed evid
 
 Import a `phage-explorer-growth` **version 2** JSON experiment set in the same
 growth-inference panel. It accepts 2–12 named experiments with unique IDs and
-6–256 observations in total, at at least three distinct times overall. Each experiment retains its own fixed starting
+6–256 observations in total, spanning at least three distinct times overall.
+Each experiment retains its own fixed starting
 populations, bacterial growth and phage decay rates, OD calibration,
 infection-stage count, observation times and known SDs. Adsorption rate, mean
 latent period and burst size are shared across experiments; any of these can
@@ -2619,6 +2620,78 @@ retaining censoring, declared initial infected cohorts and unavailable uncertain
 Region and skyline records offer TSV through `workflow replay-experiment`;
 mechanistic growth fits and profiles retain complete JSON. These methods can share
 one browser/native tape and complete results archive without a selected genome.
+
+### Measure diversity in an aligned haploid cohort
+
+In the dated-tree workspace, open **Measure diversity in an aligned cohort**.
+Supply an aligned DNA FASTA, its source and alignment-method attribution, and
+an explicit description of the sampled haploid genomes. Each row represents
+one sampled genome; identical haplotypes remain separate observations. This
+analysis accepts 2–64 samples and does not require a dated tree. The browser can
+also open prepared input JSON or freshly replay a complete saved experiment.
+
+Whole-interval and original-coordinate window results include:
+
+- Mean pairwise nucleotide differences and per-retained-site diversity, π.
+- Segregating-site count, Watterson's θ = S/a₁, and θ per retained site.
+- A folded biallelic site-frequency spectrum, with minor-allele copy-count bins
+  that include singletons and retain the actual number of sampled genomes.
+- Conditional Tajima's D, its sample-size coefficients and an explicit status
+  whenever D is unavailable.
+
+A gap or ambiguous base in any sample removes that entire column from every
+statistic, keeping a constant sample size across retained sites. Complete
+invariant sites remain in the per-site denominators. The default policy keeps
+complete multiallelic sites in descriptive π, S and θ, omits them from the
+biallelic folded spectrum, and withholds D for affected intervals. The explicit
+**exclude** policy removes those columns from every statistic and reports the
+resulting ascertainment limitation. The full original-column mask is retained.
+
+```bash
+phage-explorer alignment-diversity prepare sampled.aligned.fasta \
+  --name "Sampled phage cohort" --source-kind local \
+  --source-reference "Sampling study and original sequences" --source-version 1 \
+  --alignment-method "Declared aligner and version" \
+  --alignment-reference "Alignment procedure and parameters" \
+  --homologous --haploid --sampling "One haploid genome per sampled isolate" \
+  --output cohort-input.json
+phage-explorer alignment-diversity analyze cohort-input.json \
+  --window-columns 1000 --step-columns 500 --output diversity.json
+phage-explorer alignment-diversity replay diversity.json \
+  --format tsv --output diversity-windows.tsv
+phage-explorer alignment-diversity replay diversity.json \
+  --format sfs --output folded-spectrum.tsv
+phage-explorer alignment-diversity replay diversity.json \
+  --format sites --output original-columns.tsv
+phage-explorer workflow replay-experiment --input diversity.json \
+  --output verified-diversity.json
+```
+
+Native `--start` and `--end` select a zero-based, half-open original alignment
+interval. Browser labels and TSV endpoints are one-based and inclusive. Windows
+start at regular steps and stop when the first window reaches the selected end;
+that final window is truncated if necessary. Whole-interval estimates pool site
+counts; they do not average overlapping window estimates. Use
+`--multiallelic exclude` only when that explicit site policy is appropriate.
+`--format alignment-fasta` recovers the original supplied FASTA text.
+
+Save accepted experiments locally, export complete JSON and tables, or reopen
+them in either interface. Every replay recomputes the statistics from the
+retained original alignment, source declaration and selected settings. Limits
+are 2 MiB for input including attribution, 500,000 alignment columns, 1,024
+windows, and 10 MiB per saved record. Native text exports allow up to 32 MiB so
+the complete original-column table remains available for long alignments;
+selections exceeding the work budget fail explicitly.
+
+Tajima's D requires at least four sampled genomes, retained sites, segregating
+sites and an eligible site policy. An invariant interval has zero descriptive
+diversity but unavailable D. D uses the conditional variance of the neutral
+constant-size, randomly sampled single-population, infinite-sites model without
+recombination. Those assumptions are not established by the supplied alignment.
+The implementation assigns no p-value, selection category or demographic
+history. Population structure, recombination and site ascertainment remain
+relevant to interpretation. See
+[Tajima's original method](https://pmc.ncbi.nlm.nih.gov/articles/PMC1203831/).
 
 ### Compute a conditional coalescent skyline in the browser
 

@@ -6,6 +6,23 @@ All notable changes to [Phage Explorer](https://github.com/Dicklesworthstone/pha
 
 ## Unreleased
 
+### Aligned haploid cohort diversity and conditional Tajima's D
+
+- Compute exact unordered-pair diversity, segregating sites, Watterson's theta,
+  folded biallelic frequency spectra and conditional Tajima's D from explicitly
+  sampled haploid alignments. Preserve duplicate haplotypes, invariant-site
+  denominators and original coordinates through complete-column missingness
+  and an explicit multiallelic policy.
+- Add bounded overlapping windows and whole-interval estimates with distinct
+  unavailable states. Prefix counts avoid rescanning each window; independent
+  arithmetic controls and a 500,000-column conserved alignment cover numerical
+  behavior and the long-input path. No selection labels or p-values are assigned.
+- Add attributed FASTA preparation, browser charts and original-column/window
+  tables, local saving, fresh replay and TSV/SFS/site/FASTA exports. Add the
+  `alignment-diversity` public command and embed its worker in standalone builds.
+  [Input and workflow](README.md#measure-diversity-in-an-aligned-haploid-cohort);
+  [numerical core](https://github.com/Dicklesworthstone/phage_explorer/commit/1bf1e382ab3feba70eff22ee70dff52ecad274bf).
+
 ### Shared growth parameters across independent experiments
 
 - Fit 2–12 explicitly identified experiments through the common mechanistic

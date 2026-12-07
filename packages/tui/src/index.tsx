@@ -208,6 +208,11 @@ export async function main(args: readonly string[] = process.argv.slice(2)): Pro
     await runCompatibilityProcess(args.slice(1));
     return;
   }
+  if (args[0] === 'alignment-diversity') {
+    const { runAlignmentDiversityProcess } = await import('./commands/alignment-diversity');
+    await runAlignmentDiversityProcess(args.slice(1));
+    return;
+  }
   if (args[0] === 'codon-selection') {
     const { runCodonSelectionProcess } = await import('./commands/codon-selection');
     await runCodonSelectionProcess(args.slice(1));
@@ -308,12 +313,13 @@ export async function main(args: readonly string[] = process.argv.slice(2)): Pro
       '  phage-explorer comparison inspect|run|regions|replay ...\n' +
       '  phage-explorer genome-cds inspect|prepare|export|replay ...\n' +
       '  phage-explorer alignment-compatibility prepare|inspect|analyze|replay ...\n' +
+      '  phage-explorer alignment-diversity prepare|inspect|analyze|replay ...\n' +
       '  phage-explorer pangenome inspect|inspect-annotations|build|annotate|verify|export ...\n' +
       '  phage-explorer codon-reference inspect|analyze|analyze-pairs|analyze-trna|verify ...\n' +
       '  phage-explorer host-range inspect|analyze|replay ...\n' +
       '  phage-explorer host-range eop inspect|analyze|replay INPUT ...\n' +
       '  phage-explorer protein-alignment inspect|analyze|replay ...\n' +
-      '  phage-explorer protein-structure prepare|inspect|analyze|replay ...\n' +      '  phage-explorer protein-interaction inspect|analyze|replay ...\n' +      '  phage-explorer ancestral prepare|inspect|analyze|replay ...\n' +      '  phage-explorer mosaic prepare|inspect|analyze|replay ...\n' +      '  phage-explorer codon-selection prepare|inspect|analyze|replay ...\n' +      '  phage-explorer cds-consequences prepare|inspect|analyze|replay ...\n' +
+      '  phage-explorer protein-structure prepare|prepare-comparison|inspect|analyze|compare|replay ...\n' +      '  phage-explorer protein-interaction inspect|analyze|replay ...\n' +      '  phage-explorer ancestral prepare|inspect|analyze|replay ...\n' +      '  phage-explorer mosaic prepare|inspect|analyze|replay ...\n' +      '  phage-explorer codon-selection prepare|inspect|analyze|replay ...\n' +      '  phage-explorer cds-consequences prepare|inspect|analyze|replay ...\n' +
       '  phage-explorer growth inspect|fit|profile|replay ...\n' +      '  phage-explorer pfu-growth inspect|fit|replay ...\n' +      '  phage-explorer plaque-growth inspect|fit|replay ...\n' +      '  phage-explorer resistance-sim run|replay ...\n' +      '  phage-explorer spacer inspect|analyze|replay ...\n' +
       '  phage-explorer epistasis inspect|analyze|replay ...\n' +
       '  phage-explorer environment inspect|analyze|replay|from-abundance ...\n' +

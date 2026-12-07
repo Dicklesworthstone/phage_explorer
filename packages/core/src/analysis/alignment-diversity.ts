@@ -190,15 +190,19 @@ export function analyzeAlignmentDiversity(raw: unknown, settings?: unknown, sign
   return { input, result: { options, samples: taxa.map(taxon => taxon.id), sampleSize: n, alignmentColumns: length,
     comparisonsPerSite: n * (n - 1) / 2, coefficients: factors, columnStates: states.join(''), overall, windows, warnings } };
 }
-export async function createAlignmentDiversityExperiment(raw: unknown, settings?: unknown, signal?: AbortSignal): Promise<AlignmentDiversityExperiment> {
-  const { input, result } = analyzeAlignmentDiversity(raw, settings, signal), options = result.options;
+function diversityRecord(input: AlignmentDiversityInput, result: AlignmentDiversityResult): Promise<AnalysisRecord> {
+  const options = result.options;
   const context = { label: 'Aligned sampled-genome diversity and conditional Tajima D', value: analysisJson(result), units: 'records' as const,
     coverage: { available: result.overall.retainedColumns, total: options.end - options.start, unit: 'bases' as const }, limitations: result.warnings };
-  const record = await createAnalysisRecord({ method: ALIGNMENT_DIVERSITY_METHOD,
+  return createAnalysisRecord({ method: ALIGNMENT_DIVERSITY_METHOD,
     inputs: [{ id: 'alignment', accession: null, source: input.source.kind, description: 'Exact sampled haploid alignment, sampling provenance and explicit homology declaration.', data: analysisJson(input) }],
     parameters: { ...options }, seed: null, references: REFERENCES,
     fields: { diversity: input.source.kind === 'demo' ? { ...context, kind: 'demo', assumptions: ['Synthetic haploid sequence samples under the recorded sampling and site policies.'] }
       : { ...context, kind: 'sequence-score' } } });
+}
+export async function createAlignmentDiversityExperiment(raw: unknown, settings?: unknown, signal?: AbortSignal): Promise<AlignmentDiversityExperiment> {
+  const { input, result } = analyzeAlignmentDiversity(raw, settings, signal), options = result.options;
+  const record = await diversityRecord(input, result);
   signal?.throwIfAborted();
   return { input, options, result, record };
 }
@@ -226,6 +230,9 @@ export async function validateAlignmentDiversityExperiment(value: AlignmentDiver
     || value.result.sampleSize !== taxa.length || !same(value.result.samples, taxa.map(taxon => taxon.id))
     || value.result.alignmentColumns !== taxa[0].sequence.length || value.result.columnStates.length !== options.end - options.start
     || /[^RVMX]/.test(value.result.columnStates) || value.result.windows.length !== windowCount(options)) throw new Error('Diversity worker returned inconsistent source, options or result evidence.');
+  // Hashes bind values but do not authenticate evidence labels. Rebuild all
+  // method, source, coverage and limitations metadata without rescanning DNA.
+  if (serializeAnalysisRecord(await diversityRecord(input, value.result)) !== serializeAnalysisRecord(record)) throw new Error('Diversity worker changed the method, source classification or evidence contract.');
   return { input, options, result: value.result, record };
 }
 function metadata(experiment: AlignmentDiversityExperiment): string {

@@ -228,6 +228,125 @@ it('replays a portable circular-repeat workflow through the launcher and its own
   assert(!(await readdir(cwd)).includes('rejected.json'));
 });
 
+/** Analytic controls through the actual public launcher and its owned workers.
+ * Expected values come from pair counting, literal geometry and a closed-form
+ * one-stage release model, independently of the corresponding producers.
+ */
+async function advancedResearchCommands(cwd: string, invoke: (args: string[]) => Promise<Output>): Promise<void> {
+  const path = (name: string) => join(cwd, name);
+  const writeJson = (name: string, value: unknown) => writeFile(path(name), JSON.stringify(value), { flag: 'wx' });
+  const accepted = async (args: string[]) => {
+    const result = await invoke(args);
+    assert.equal(result.code, 0, result.stderr);
+    return result;
+  };
+  const readJson = async (name: string) => JSON.parse(await readFile(path(name), 'utf8'));
+  const close = (actual: number, expected: number, tolerance = 1e-9) => {
+    assert(Number.isFinite(actual) && Math.abs(actual - expected) <= tolerance, `${actual} differs from ${expected}`);
+  };
+
+  await writeJson('diversity-input.json', {
+    format: 'phage-explorer-alignment-diversity', version: 1, name: 'Four sampled haploid arithmetic controls',
+    source: { kind: 'demo', reference: 'Hand-counted columns; not a biological sample', version: '1', license: 'CC0' },
+    sampling: { unit: 'haploid-genomes', description: 'Four separately named synthetic sampled genomes' },
+    alignment: { fasta: '>a\nAAAAAAAA\n>b\nACAAAAAA\n>c\nACCAAAAA\n>d\nGCCAAAAA\n',
+      homologous: true, method: 'Explicit synthetic columns', reference: 'Literal arithmetic control' },
+  });
+  await accepted(['alignment-diversity', 'analyze', path('diversity-input.json'), '--window-columns', '4',
+    '--step-columns', '4', '--output', path('diversity.json')]);
+  const diversityRecord = await readJson('diversity.json'), diversity = diversityRecord.fields.diversity.value;
+  assert.equal(diversityRecord.method.id, 'aligned-dna-cohort-diversity');
+  assert.equal(diversity.sampleSize, 4); assert.equal(diversity.overall.segregatingSites, 3);
+  close(diversity.overall.meanPairwiseDifferences, 5 / 3);
+  close(diversity.overall.nucleotideDiversity, 5 / 24);
+  close(diversity.overall.wattersonTheta, 18 / 11);
+  // n=4,S=3: Tajima's contrast numerator=1/33, estimated variance=336/10285.
+  close(diversity.overall.tajimaD.value, 0.16765579503394926);
+  assert.deepEqual(diversity.overall.foldedSpectrum, [2, 1]);
+  assert.equal(diversity.windows.length, 2);
+  assert.equal(diversity.windows[1].nucleotideDiversity, 0);
+  assert.equal(diversity.windows[1].tajimaD.value, null);
+  await accepted(['alignment-diversity', 'replay', path('diversity.json'), '--format', 'sfs', '--output', path('diversity-sfs.tsv')]);
+
+  const { prepareProteinCoordinateInput, parseProteinAlignmentFasta } = await import('../../../core/src/protein-reference');
+  const source = { kind: 'demo' as const, description: 'Hand-written Cartesian geometry; not a biological structure', reference: null };
+  const headers = ['group_PDB', 'type_symbol', 'label_atom_id', 'label_alt_id', 'label_comp_id', 'label_asym_id',
+    'label_seq_id', 'auth_asym_id', 'auth_seq_id', 'pdbx_PDB_ins_code', 'Cartn_x', 'Cartn_y', 'Cartn_z', 'occupancy', 'pdbx_PDB_model_num'];
+  const coordinateInput = (id: string, points: number[][]) => prepareProteinCoordinateInput(
+    'data_' + id + '\nloop_\n' + headers.map(name => '_atom_site.' + name).join('\n') + '\n'
+      + points.map((point, i) => `ATOM C CA . ALA A ${i + 1} X ${i + 10} ? ${point.join(' ')} 1 1`).join('\n') + '\n#\n',
+    '>' + id + '\nAAAAA\n', id, { labelAsymId: 'A', proteinStart: 1 }, source);
+  await writeJson('superposition-input.json', {
+    format: 'phage-explorer-protein-superposition', version: 1, name: 'Rigid core and displaced fifth residue',
+    reference: coordinateInput('reference', [[0, 0, 0], [2, 0, 0], [0, 3, 0], [0, 0, 5], [1, 1, 1]]),
+    mobile: coordinateInput('mobile', [[10, -4, 3], [10, -2, 3], [7, -4, 3], [10, -4, 8], [9, -3, 5]]),
+    alignment: { input: parseProteinAlignmentFasta('>reference\nAAAAA\n>mobile\nAAAAA\n', 'Declared pair correspondence', source),
+      referenceProteinId: 'reference', mobileProteinId: 'mobile' },
+  });
+  await accepted(['protein-structure', 'compare', path('superposition-input.json'), '--fit-columns', '1,2,3,4',
+    '--output', path('superposition.json')]);
+  const structureRecord = await readJson('superposition.json'), structure = structureRecord.fields.comparison.value;
+  assert.equal(structureRecord.method.id, 'supplied-protein-rigid-superposition');
+  assert.equal(structure.status, 'available'); close(structure.fitRmsdAngstrom, 0);
+  close(structure.matchedRmsdAngstrom, 1 / Math.sqrt(5)); close(structure.transform.determinant, 1);
+  close(structure.residues[4].displacementAngstrom, 1);
+  assert.equal(structure.coverage.fitObservedPairs, 4); assert.equal(structure.coverage.matchedCoordinatePairs, 5);
+  await accepted(['protein-structure', 'replay', path('superposition.json'), '--format', 'residues', '--output', path('superposition-residues.tsv')]);
+
+  const growthSource = { kind: 'demo', description: 'Closed-form independent one-stage release controls', reference: null };
+  await writeJson('joint-growth-input.json', {
+    format: 'phage-explorer-growth', version: 2, name: 'Shared burst size across different measured initial cohorts', source: growthSource,
+    sharedParameters: { assumption: 'The synthetic cohorts share the same kinetic parameters', reference: 'Closed-form stage-1 release arithmetic' },
+    errorModel: 'independent-observations',
+    experiments: [1000, 2000].map((initialInfected, i) => ({ id: 'cohort-' + (i + 1), name: 'Initial cohort ' + initialInfected, source: growthSource,
+      conditions: { initialBacteria: 0, initialPhage: 0, initialInfected, bacterialGrowthRate: 0, phageDecayRate: 0, odCellsPerMl: 8e8, stages: 1 },
+      observations: [10, 20, 30].map(timeMin => ({ timeMin, type: 'PFU', value: 50 * initialInfected * (1 - Math.exp(-timeMin / 10)), sigma: 0.1 })),
+    })),
+  });
+  await writeJson('joint-growth-params.json', { initial: { adsorptionRate: 1e-9, latentPeriod: 10, burstSize: 30 },
+    freeParameters: ['burstSize'], seed: 7, starts: 1, maxIterations: 60 });
+  await accepted(['growth', 'fit', path('joint-growth-input.json'), '--params', path('joint-growth-params.json'), '--output', path('joint-growth.json')]);
+  const growthRecord = await readJson('joint-growth.json'), growth = growthRecord.fields.fit.value;
+  assert.equal(growthRecord.method.id, 'joint-mechanistic-growth-fit');
+  assert.equal(growth.converged, true); close(growth.parameters.burstSize, 50, 0.001);
+  assert.equal(growth.degreesOfFreedom, 5); assert.equal(growth.sensitivityRank, 1);
+  assert.equal(growth.experimentResults.length, 2); assert.equal(growth.trajectory.length, 0);
+  assert.equal(growth.residuals.length, 6);
+  assert.deepEqual([...new Set(growth.residuals.map((row: { experimentId: string }) => row.experimentId))], ['cohort-1', 'cohort-2']);
+  assert(growth.objective < 1e-7);
+  await accepted(['growth', 'profile', path('joint-growth.json'), '--parameter', 'burstSize', '--output', path('joint-profile.json')]);
+  const profileRecord = await readJson('joint-profile.json'), profile = profileRecord.fields.profile.value;
+  assert.equal(profileRecord.method.id, 'joint-mechanistic-growth-profile');
+  assert.equal(profile.baselineResultId, growthRecord.resultId); assert(profile.interval95);
+  const halfWidth = Math.sqrt(3.841458820694124) * 0.1 / Math.sqrt(6);
+  close(profile.interval95[0], 50 * 10 ** -halfWidth, 0.01);
+  close(profile.interval95[1], 50 * 10 ** halfWidth, 0.01);
+  await accepted(['growth', 'replay', path('joint-growth.json'), '--format', 'residuals', '--output', path('joint-residuals.csv')]);
+  assert((await readFile(path('joint-residuals.csv'), 'utf8')).includes('cohort-2'));
+
+  for (const name of ['diversity', 'superposition', 'joint-growth', 'joint-profile']) {
+    const verified = await accepted(['workflow', 'replay-experiment', '--input', path(name + '.json'),
+      '--output', path(name + '-verified.json')]);
+    assert.equal(JSON.parse(verified.stdout).verified, true);
+    assert.deepEqual(await readJson(name + '-verified.json'), await readJson(name + '.json'));
+    if (name === 'diversity' || name === 'superposition') {
+      await accepted(['workflow', 'replay-experiment', '--input', path(name + '.json'), '--format', 'tsv', '--output', path(name + '-evidence.tsv')]);
+      assert((await readFile(path(name + '-evidence.tsv'), 'utf8')).length > 200);
+    }
+  }
+  const forged = { ...structureRecord, claimedBindingAffinity: 0.99 };
+  await writeJson('superposition-forged.json', forged);
+  const rejected = await invoke(['workflow', 'replay-experiment', '--input', path('superposition-forged.json'), '--output', path('forgery-rejected.json')]);
+  assert.equal(rejected.code, 1); assert.equal(rejected.stdout, '');
+  assert(!(await readdir(cwd)).includes('forgery-rejected.json'));
+  assert(!(await readdir(cwd)).some(name => name.endsWith('.db')));
+}
+
+it('computes population diversity, aligned structure differences and joint growth through the public launcher', async () => {
+  const cwd = await fixture();
+  await advancedResearchCommands(cwd, args => run(cwd, args));
+}, 90000);
+
 it('embeds research workers in a relocated executable using the production two-stage configuration', async () => {
   const { executableBuildOptions, executableCompileArgs } = await import('../../../../scripts/build');
   const staging = await fixture(), cwd = await fixture();
@@ -254,4 +373,5 @@ it('embeds research workers in a relocated executable using the production two-s
   assert.equal(JSON.parse(await readFile(output, 'utf8')).resultId, record.resultId);
   // Only the executable and user input/output were copied: no source or sidecar worker.
   assert.deepEqual((await readdir(cwd)).sort(), [binaryName, 'from-embedded-worker.json', 'workflow.json'].sort());
+  await advancedResearchCommands(cwd, args => run(cwd, args, executable, [], isolated));
 }, 120000);
