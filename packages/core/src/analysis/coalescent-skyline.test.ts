@@ -1,13 +1,14 @@
 import { describe, it } from 'bun:test';
 import assert from 'node:assert/strict';
 import { analyzeCoalescentSkyline, createSkylineExperiment, exportSkylineTsv,
-  replaySkylineExperiment, resolveSkylineOptions } from './coalescent-skyline';
+  replaySkylineExperiment, resolveSkylineOptions, type SkylineResult } from './coalescent-skyline';
 import { createDatedTreeRecord, fitDatedTree, type DatedNode, type DatedTreeResult } from './strict-clock';
 import { createAnalysisRecord, parseAnalysisRecord, serializeAnalysisRecord, type AnalysisRecord } from '../analysis-result';
 import type { TemporalDataset } from './temporal-signal';
 import { createAlignedPhylogenyExperiment } from './aligned-phylogeny';
 import { rootAlignedPhylogenyExperiment } from './phylogeny-rooting';
 import { createRootedTemporalExperiment, createRootedDatingExperiment } from './phylogeny-temporal';
+import { replayAnalysisRecord } from '../analysis-replay';
 
 const close = (actual: number, expected: number, tolerance = 1e-9): void =>
   assert.ok(Math.abs(actual - expected) <= tolerance, `${actual} differs from ${expected}`);
@@ -132,6 +133,114 @@ describe('conditional serial-sample coalescent skyline', () => {
   });
 });
 
+describe('conditional skyline likelihood support', () => {
+  it('recovers independently chosen analytic endpoints for a two-event group', () => {
+    // E=12, m=2, thetaHat=6. Ratios 2 and 1/2 give exact, separately
+    // chosen likelihood drops; no production root solver supplies the oracle.
+    const upper = analyzeCoalescentSkyline(serial(), { eventsPerGroup: 2, supportDeviance: 4 * (Math.log(2) - .5) });
+    close(upper.groups[0].likelihoodSupport!.upperScaleYears!, 12, 1e-12);
+    const lower = analyzeCoalescentSkyline(serial(), { eventsPerGroup: 2, supportDeviance: 4 * (1 - Math.log(2)) });
+    close(lower.groups[0].likelihoodSupport!.lowerScaleYears!, 3, 1e-12);
+    assert.equal(upper.uncertainty, 'conditional-likelihood-support');
+    assert.equal(upper.likelihoodSupport!.conditioning, 'fixed-dated-genealogy-and-grouping');
+    assert.equal(upper.likelihoodSupport!.scope, 'individual-group');
+    assert.equal(upper.likelihoodSupport!.calibrated, false);
+  });
+  it('matches independently evaluated 70-digit decimal likelihood roots', () => {
+    // Decimal arithmetic, direct r.ln()+1/r-1 = D/(2m), bisection in r
+    // (rather than production's double-precision log-ratio coordinate).
+    const ratios = [
+      [.31784443289937268383284473762094917, 6.305395279271691178295064548813321],
+      [.42414636877513880765696982118287201, 3.314445823668675653647314767199894],
+      [.48726076857956002370802431177010405, 2.571356347583941801418395284530755],
+    ];
+    for (const eventsPerGroup of [1, 2, 3]) {
+      const result = analyzeCoalescentSkyline(serial(), { eventsPerGroup, supportDeviance: 2 });
+      for (const group of result.groups) {
+        const support = group.likelihoodSupport!, expected = ratios[group.coalescentEvents - 1];
+        assert.equal(support.status, 'available');
+        close(support.lowerScaleYears! / group.populationScaleYears!, expected[0], 2e-14);
+        close(support.upperScaleYears! / group.populationScaleYears!, expected[1], 2e-14);
+      }
+      close(result.likelihoodSupport!.minimumRelativeLikelihood, Math.exp(-1), 1e-15);
+    }
+    // The supported 128-tip limit, with all 127 binary ancestors tied at 0:
+    // E=choose(128,2)=8128, thetaHat=64. Ties remain one actual group.
+    const rows: Array<[string, string | null, number]> = [];
+    for (let index = 0; index < 127; index++) {
+      rows.push([`N${index}`, index === 0 ? null : `N${index - 1}`, 0], [`T${index}`, `N${index}`, 1]);
+    }
+    rows.push(['T127', 'N126', 1]);
+    const maximum = analyzeCoalescentSkyline(chronology(rows), { eventsPerGroup: 1, supportDeviance: 2 }).groups[0];
+    assert.equal(maximum.coalescentEvents, 127); assert.equal(maximum.populationScaleYears, 64);
+    close(maximum.likelihoodSupport!.lowerScaleYears! / 64, .88433398772141494615806235835871469, 2e-14);
+    close(maximum.likelihoodSupport!.upperScaleYears! / 64, 1.136748113250903313099356341890008, 2e-14);
+  });
+  it('satisfies the original conditional likelihood at both endpoints over the full supported cutoff range', () => {
+    for (const supportDeviance of [.01, 2, 100]) for (const eventsPerGroup of [1, 2, 3]) {
+      const result = analyzeCoalescentSkyline(serial(), { eventsPerGroup, supportDeviance });
+      for (const group of result.groups) {
+        const logL = (theta: number) => -group.coalescentEvents * Math.log(theta) - group.lineagePairYears / theta;
+        const maximum = logL(group.populationScaleYears!);
+        for (const bound of [group.likelihoodSupport!.lowerScaleYears!, group.likelihoodSupport!.upperScaleYears!]) {
+          close(2 * (maximum - logL(bound)), supportDeviance, 2e-11);
+        }
+      }
+    }
+  });
+  it('scales with calendar units, survives translations, and widens only as the likelihood threshold is relaxed', () => {
+    const tree = serial(), original = analyzeCoalescentSkyline(tree, { eventsPerGroup: 2, supportDeviance: 2 });
+    for (const factor of [.125, 2, 1000]) {
+      const scaled = chronology(tree.nodes.map(node => [node.id, node.parentId, 3000 + (node.date - 2006) * factor]));
+      const result = analyzeCoalescentSkyline(scaled, original.options);
+      result.groups.forEach((group, index) => {
+        close(group.likelihoodSupport!.lowerScaleYears! / factor, original.groups[index].likelihoodSupport!.lowerScaleYears!, 1e-10);
+        close(group.likelihoodSupport!.upperScaleYears! / factor, original.groups[index].likelihoodSupport!.upperScaleYears!, 1e-10);
+      });
+    }
+    const narrower = analyzeCoalescentSkyline(tree, { eventsPerGroup: 2, supportDeviance: .5 });
+    const wider = analyzeCoalescentSkyline(tree, { eventsPerGroup: 2, supportDeviance: 4 });
+    for (let i = 0; i < original.groups.length; i++) {
+      assert.ok(wider.groups[i].likelihoodSupport!.lowerScaleYears! < narrower.groups[i].likelihoodSupport!.lowerScaleYears!);
+      assert.ok(wider.groups[i].likelihoodSupport!.upperScaleYears! > narrower.groups[i].likelihoodSupport!.upperScaleYears!);
+    }
+  });
+  it('uses actual event counts for tied groups and retains zero-exposure unavailability', () => {
+    const tied = chronology([['R', null, 2010], ['X', 'R', 2015], ['A', 'X', 2020], ['B', 'X', 2020],
+      ['Y', 'R', 2015], ['C', 'Y', 2020], ['D', 'Y', 2020]]);
+    const group = analyzeCoalescentSkyline(tied, { eventsPerGroup: 1, supportDeviance: 2 }).groups[0];
+    assert.equal(group.coalescentEvents, 2);
+    close(group.likelihoodSupport!.lowerScaleYears! / 15, .4241463687751388, 1e-14);
+    close(group.likelihoodSupport!.upperScaleYears! / 15, 3.3144458236686757, 1e-14);
+    const zero = analyzeCoalescentSkyline(chronology([['R', null, 2000], ['A', 'R', 2000], ['B', 'R', 2000]]), { supportDeviance: 2 });
+    assert.equal(zero.likelihoodSupport!.unavailableGroups, 1);
+    assert.deepEqual(zero.groups[0].likelihoodSupport, { lowerScaleYears: null, upperScaleYears: null, status: 'zero-exposure' });
+  });
+  it('reports numerical-range failures without zero or infinite support endpoints', () => {
+    const huge = analyzeCoalescentSkyline(chronology([['R', null, -1e300], ['A', 'R', 0], ['B', 'R', 0]]), { supportDeviance: 100 });
+    const support = huge.groups[0].likelihoodSupport!;
+    assert.equal(support.status, 'numeric-range'); assert.equal(support.upperScaleYears, null);
+    assert.ok(support.lowerScaleYears! > 0 && Number.isFinite(support.lowerScaleYears));
+    assert.equal(huge.likelihoodSupport!.unavailableGroups, 1);
+    const tiny = analyzeCoalescentSkyline(chronology([['R', null, 0], ['X', 'R', 0], ['A', 'X', Number.MIN_VALUE],
+      ['B', 'X', Number.MIN_VALUE], ['C', 'R', 0]]), { supportDeviance: 2 });
+    assert.ok(tiny.groups[0].lineagePairYears > 0);
+    assert.equal(tiny.groups[0].populationScaleYears, null); assert.equal(tiny.groups[0].status, 'numeric-range');
+    assert.deepEqual(tiny.groups[0].likelihoodSupport, { lowerScaleYears: null, upperScaleYears: null, status: 'numeric-range' });
+    const coarse = analyzeCoalescentSkyline(chronology([['R', null, 0], ['A', 'R', 8 * Number.MIN_VALUE],
+      ['B', 'R', 8 * Number.MIN_VALUE]]), { supportDeviance: 2 });
+    assert.equal(coarse.groups[0].populationScaleYears, 8 * Number.MIN_VALUE);
+    assert.deepEqual(coarse.groups[0].likelihoodSupport, { lowerScaleYears: null, upperScaleYears: null, status: 'numeric-range' });
+  });
+  it('requires an explicit bounded finite cutoff and keeps point-only options unchanged when omitted', () => {
+    assert.deepEqual(resolveSkylineOptions(), { eventsPerGroup: 1 });
+    assert.deepEqual(resolveSkylineOptions({ eventsPerGroup: 2, supportDeviance: undefined }), { eventsPerGroup: 2 });
+    for (const supportDeviance of [null, NaN, Infinity, -Infinity, 0, .009, 100.01, '2', true, {}]) {
+      assert.throws(() => resolveSkylineOptions({ supportDeviance }), /supportDeviance/);
+    }
+  });
+});
+
 function dataset(kind: 'local' | 'demo' = 'local'): TemporalDataset {
   return { format: 'phage-explorer-temporal-signal', version: 1, name: 'Analytical serial quartet',
     source: { kind, description: 'Hand-derived synthetic branch/date fixture, not empirical data', reference: null, license: 'CC0' },
@@ -153,11 +262,56 @@ describe('portable verified skyline experiments', () => {
     assert.deepEqual(result.result.groups.map(group => group.populationScaleYears), [5, 7, 8]);
     assert.deepEqual(result.record.inputs[0].data, analysisJsonForTest(source));
     assert.equal(result.record.fields.skyline.kind, 'fitted-estimate'); assert.equal(result.record.seed, null);
+    // Captured from the original v1 implementation at bfa12c3, before support was added.
+    assert.equal(result.record.method.version, '1.0.0');
+    assert.equal(result.record.cacheKey, 'b4727f85da2a8d1419e73b90926eb72ca9f46f21971a0a1e6b49254a33117c8b');
+    assert.equal(result.record.resultId, 'a4f34da24cab08db99b72915cc625369777a483d8ad200b016add89c1b11a09c');
     assert.deepEqual(await replaySkylineExperiment('\uFEFF' + serializeAnalysisRecord(result.record)), result);
     const lines = exportSkylineTsv(result.record).trim().split('\n');
     assert.equal(lines.length, 4); assert.match(lines[0], /Ne_times_generation_time_years/);
     assert.equal(lines[1].split('\t')[7], '5'); assert.equal(lines[1].split('\t')[10], source.resultId);
     assert.equal(lines[1].split('\t')[11], result.record.resultId);
+  });
+  it('replays v2 support through the generic dispatcher and exports complete sufficient statistics and bounds', async () => {
+    const source = await parent(), experiment = await createSkylineExperiment(serializeAnalysisRecord(source), { eventsPerGroup: 2, supportDeviance: 2 });
+    assert.equal(experiment.record.method.version, '2.0.0');
+    assert.deepEqual(experiment.record.parameters, { eventsPerGroup: 2, supportDeviance: 2 });
+    assert.deepEqual(experiment.parentRecord, source);
+    assert.ok(experiment.record.references.some(reference => reference.description.includes('10.1093/sysbio/syaa035')));
+    assert.deepEqual(await replaySkylineExperiment(serializeAnalysisRecord(experiment.record)), experiment);
+    const replay = await replayAnalysisRecord(serializeAnalysisRecord(experiment.record), 'tsv');
+    assert.deepEqual(replay.record, experiment.record); assert.equal(replay.exportText, exportSkylineTsv(experiment.record));
+    const [headers, row] = replay.exportText!.trim().split('\n').map(line => line.split('\t'));
+    const values = Object.fromEntries(headers.map((key, index) => [key, row[index]]));
+    assert.equal(values.lineage_pair_years, '12'); assert.equal(values.coalescent_events, '2');
+    assert.equal(values.requested_events_per_group, '2'); assert.equal(values.support_deviance, '2');
+    assert.equal(Number(values.minimum_relative_likelihood), Math.exp(-1));
+    close(Number(values.support_lower_Ne_times_generation_time_years), 6 * .4241463687751388);
+    close(Number(values.support_upper_Ne_times_generation_time_years), 6 * 3.3144458236686757);
+    assert.equal(values.support_status, 'available'); assert.equal(values.support_calibrated, 'false');
+    assert.equal(values.support_scope, 'individual-group'); assert.equal(values.support_conditioning, 'fixed-dated-genealogy-and-grouping');
+    assert.equal(values.dating_result_id, source.resultId); assert.equal(values.skyline_result_id, experiment.record.resultId);
+  });
+  it('rejects freshly hashed false support, calibration, cutoff and version claims through direct and generic replay', async () => {
+    const experiment = await createSkylineExperiment(serializeAnalysisRecord(await parent()), { supportDeviance: 2 });
+    for (const change of [
+      (saved: AnalysisRecord) => { (saved.fields.skyline.value as unknown as SkylineResult).groups[0].likelihoodSupport!.upperScaleYears = 8; },
+      (saved: AnalysisRecord) => { (saved.fields.skyline.value as unknown as { likelihoodSupport: { calibrated: boolean } }).likelihoodSupport.calibrated = true; },
+      (saved: AnalysisRecord) => { saved.parameters.supportDeviance = 4; },
+      (saved: AnalysisRecord) => { saved.fields.skyline.label = '95% credible population trajectory'; },
+      (saved: AnalysisRecord) => { saved.method.version = '1.0.0'; },
+      (saved: AnalysisRecord) => { saved.method.version = '3.0.0'; },
+      (saved: AnalysisRecord) => { delete saved.parameters.supportDeviance; },
+    ]) {
+      const saved = structuredClone(experiment.record); change(saved);
+      const content = serializeAnalysisRecord(await rehash(saved));
+      await parseAnalysisRecord(content);
+      await assert.rejects(replaySkylineExperiment(content));
+      await assert.rejects(replayAnalysisRecord(content, 'tsv'));
+    }
+    const projection = structuredClone(experiment.record);
+    (projection.fields.skyline.value as unknown as SkylineResult).groups[0].likelihoodSupport!.lowerScaleYears = 0;
+    assert.throws(() => exportSkylineTsv(projection), /TSV values differ/);
   });
   it('retains synthetic evidence as demo and explicit limitations after replay', async () => {
     const result = await createSkylineExperiment(serializeAnalysisRecord(await parent('demo')), { eventsPerGroup: 2 });
@@ -233,7 +387,7 @@ describe('portable verified skyline experiments', () => {
     }, { permutations: 24, seed: 0 });
     const dating = await createRootedDatingExperiment(serializeAnalysisRecord(diagnostic.record), {
       rateMode: 'fixed', fixedRate: .005, rateSource: 'Synthetic supplied rate' });
-    const result = await createSkylineExperiment(serializeAnalysisRecord(dating.datingRecord), { eventsPerGroup: 3 });
+    const result = await createSkylineExperiment(serializeAnalysisRecord(dating.datingRecord), { eventsPerGroup: 3, supportDeviance: 2 });
     assert.equal(result.temporal!.record.resultId, diagnostic.record.resultId);
     assert.deepEqual(result.temporal!.rootedSource, diagnostic.rootedSource);
     assert.equal(result.record.inputs[0].source, 'demo');

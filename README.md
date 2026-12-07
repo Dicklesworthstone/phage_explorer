@@ -2411,7 +2411,9 @@ In **Dated Phylogeny** (`Ctrl+Shift+Y`), fit a strict clock in the local researc
 workbench, then use **Conditional coalescent skyline from the accepted dated
 tree**. The parent must be a certified, converged fit with a fully bifurcating
 tree of 2–128 tips. Choose the number of coalescent events per group, accept the
-displayed model assumptions, and choose **Compute conditional skyline**. This
+displayed model assumptions, and choose **Compute conditional skyline**. The
+optional likelihood-support cutoff defaults to 2 in the browser and accepts
+values from 0.01 to 100. This
 replays the complete dated-tree experiment before computing the skyline; when
 present, its alignment, rooting and temporal-diagnostic parents are also verified.
 
@@ -2422,6 +2424,26 @@ stay together; sampling events change lineage exposure without becoming
 coalescences. Groups with zero exposure remain unavailable in the table, graph
 and TSV. Review the assumptions about neutral, unstructured, nonrecombining
 ancestry and the warnings beside each result.
+
+With likelihood support enabled, the shaded regions and table show the lower
+and upper population-scale values whose likelihood is at least `exp(-D/2)` of
+the group's maximum, where `D` is the selected deviance cutoff. These are
+individual-group support sets conditional on the accepted dated tree and event
+grouping. They are not calibrated confidence or Bayesian credible intervals,
+simultaneous bands, or propagation of uncertainty in sequences, topology, rooting
+and collection dates. Unsupported numerical endpoints remain explicitly
+unavailable. JSON and TSV retain the cutoff, likelihood floor, event counts,
+lineage-pair exposure, bounds, availability and complete parent identities.
+
+The native command accepts the same explicit setting:
+
+```bash
+phage-explorer phylogeny skyline --experiment fitted-dating.json \
+  --events-per-group 2 --support-deviance 2 --output skyline.json
+```
+
+Requests with a cutoff produce method version 2.0.0. Omitting it preserves the
+original version 1.0.0 point-only experiment and its replay identity.
 
 Use **Export complete skyline experiment JSON** for full parent-preserving
 replay, **Export skyline groups TSV** for the numerical table, or the skyline

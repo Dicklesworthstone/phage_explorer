@@ -239,6 +239,28 @@ describe('conditional skyline worker and parent ownership',()=>{
     assert.deepEqual(rows.slice(1).map(row=>row[7]),['5','7','8']);
     assert.equal(rows[1][10],dated.datingRecord!.resultId);assert.equal(rows[1][11],skyline.skylineRecord!.resultId);
   });
+  it('carries explicit conditional support through worker creation, complete restore and replacement',async()=>{
+    const f=sessionFixture(),dated=await acceptRequest(f,{kind:'date',dataset:skylineDataset(),options:{}});
+    const settings={eventsPerGroup:2,supportDeviance:2};
+    const request=temporalSkylineRequest(dated,settings),pending=f.session.run(request);await flush();
+    settings.supportDeviance=4;
+    const captured=f.workers.at(-1)!.request as Extract<TemporalRequest,{kind:'skyline'}>;
+    assert.equal(captured.options.supportDeviance,2);
+    const child=await executeTemporalRequest(captured);
+    f.workers.at(-1)!.send({kind:'result',value:child});assert.equal(await pending,true);
+    assert.equal(child.skylineRecord!.method.version,'2.0.0');
+    const group=child.skyline!.groups[0];
+    assert.ok(Math.abs(group.likelihoodSupport!.lowerScaleYears!-6*.4241463687751388)<1e-10);
+    assert.ok(Math.abs(group.likelihoodSupport!.upperScaleYears!-6*3.3144458236686757)<1e-10);
+    const restored=await acceptRequest(f,{kind:'import',content:serializeAnalysisRecord(child.skylineRecord!)});
+    assert.equal(restored.verified,true);assert.deepEqual(restored.skyline,child.skyline);
+    assert.deepEqual(restored.datingRecord,dated.datingRecord);
+    const narrower=await acceptRequest(f,temporalSkylineRequest(restored,{eventsPerGroup:2,supportDeviance:.5}));
+    assert.notEqual(narrower.skylineRecord!.resultId,restored.skylineRecord!.resultId);
+    assert.equal(narrower.datingRecord!.resultId,dated.datingRecord!.resultId);
+    assert.ok(narrower.skyline!.groups[0].likelihoodSupport!.upperScaleYears!<group.likelihoodSupport!.upperScaleYears!);
+    f.session.deactivate();
+  });
   it('rejects rehashed false group estimates and false embedded dating without replacing the accepted skyline',async()=>{
     const f=sessionFixture(),dated=await acceptRequest(f,{kind:'date',dataset:skylineDataset(),options:{}});
     await acceptRequest(f,temporalSkylineRequest(dated,{}));const before=f.session.getSnapshot().accepted!;

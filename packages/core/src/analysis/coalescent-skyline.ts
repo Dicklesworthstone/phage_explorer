@@ -5,6 +5,9 @@
  * exposure/m. In calendar time theta is Ne * generation-time, not Ne.
  * Serial sampling changes k but does not add a coalescent event.
  * Method: Drummond et al. (2005), doi:10.1093/molbev/msi103, equation 3.
+ * Conditional group likelihood: Parag & Donnelly (2020),
+ * doi:10.1093/sysbio/syaa035, equations 4–5. Optional support sets use
+ * relative likelihood, with no confidence or credible-interval calibration.
  * This is conditional maximum likelihood, not a Bayesian skyline analysis.
  */
 import { analysisJson, createAnalysisRecord, parseAnalysisRecord, serializeAnalysisRecord,
@@ -16,8 +19,28 @@ import type { TemporalDataset, TemporalResult } from './temporal-signal';
 export const SKYLINE_METHOD = Object.freeze({
   id: 'conditional-coalescent-skyline', version: '1.0.0', implementation: 'typescript',
 });
-export const SKYLINE_LIMITS = Object.freeze({ eventsPerGroup: DATING_LIMITS.tips - 1 });
-export interface SkylineOptions { eventsPerGroup: number }
+export const SKYLINE_SUPPORT_METHOD = Object.freeze({ ...SKYLINE_METHOD, version: '2.0.0' });
+export const SKYLINE_LIMITS = Object.freeze({ eventsPerGroup: DATING_LIMITS.tips - 1,
+  minimumSupportDeviance: .01, maximumSupportDeviance: 100 });
+export interface SkylineOptions {
+  eventsPerGroup: number;
+  /** Opt-in conditional support; omission preserves the original point-only experiment. */
+  supportDeviance?: number;
+}
+export interface SkylineGroupSupport {
+  lowerScaleYears: number | null;
+  upperScaleYears: number | null;
+  status: 'available' | 'zero-exposure' | 'numeric-range';
+}
+export interface SkylineLikelihoodSupport {
+  kind: 'relative-likelihood';
+  devianceCutoff: number;
+  minimumRelativeLikelihood: number;
+  conditioning: 'fixed-dated-genealogy-and-grouping';
+  scope: 'individual-group';
+  calibrated: false;
+  unavailableGroups: number;
+}
 export interface SkylineEvent {
   /** Years before the latest fitted sample date; calendar date is retained separately. */
   time: number;
@@ -41,8 +64,9 @@ export interface SkylineGroup {
   lineagePairYears: number;
   coalescentEvents: number;
   populationScaleYears: number | null;
-  status: 'estimated' | 'zero-exposure';
+  status: 'estimated' | 'zero-exposure' | 'numeric-range';
   coalescentNodeIds: string[];
+  likelihoodSupport?: SkylineGroupSupport;
 }
 export interface SkylineResult {
   options: SkylineOptions;
@@ -58,7 +82,8 @@ export interface SkylineResult {
   zeroExposureGroups: number;
   groups: SkylineGroup[];
   events: SkylineEvent[];
-  uncertainty: 'not-estimated';
+  uncertainty: 'not-estimated' | 'conditional-likelihood-support';
+  likelihoodSupport?: SkylineLikelihoodSupport;
   coalescentModelValidated: false;
   warnings: string[];
 }
@@ -77,12 +102,51 @@ const active = (signal?: AbortSignal): void => {
 };
 
 export function resolveSkylineOptions(value: unknown = {}): SkylineOptions {
-  if (!object(value) || Object.keys(value).some(key => key !== 'eventsPerGroup')) throw new Error('Unsupported skyline options.');
+  if (!object(value) || Object.keys(value).some(key => key !== 'eventsPerGroup' && key !== 'supportDeviance')) throw new Error('Unsupported skyline options.');
   const eventsPerGroup = value.eventsPerGroup === undefined ? 1 : value.eventsPerGroup;
   if (!Number.isSafeInteger(eventsPerGroup) || Number(eventsPerGroup) < 1 || Number(eventsPerGroup) > SKYLINE_LIMITS.eventsPerGroup) {
     throw new Error('Skyline eventsPerGroup must be an integer from 1 to 127.');
   }
-  return { eventsPerGroup: Number(eventsPerGroup) };
+  const supportDeviance = value.supportDeviance;
+  if (supportDeviance !== undefined && (typeof supportDeviance !== 'number' || !Number.isFinite(supportDeviance) ||
+    supportDeviance < SKYLINE_LIMITS.minimumSupportDeviance || supportDeviance > SKYLINE_LIMITS.maximumSupportDeviance)) {
+    throw new Error('Skyline supportDeviance must be a finite number from 0.01 to 100.');
+  }
+  return { eventsPerGroup: Number(eventsPerGroup), ...(supportDeviance === undefined ? {} : { supportDeviance }) };
+}
+
+/** Solve both branches of 2m[log(theta/thetaHat) + thetaHat/theta - 1] = D.
+ * The log ratio makes the solve independent of calendar units and exposure;
+ * expm1 retains precision near the maximum. These are individual conditional
+ * likelihood sets, not a chi-square calibration or a simultaneous band.
+ */
+function groupSupport(scale: number | null, exposure: number, count: number, cutoff: number): SkylineGroupSupport {
+  if (scale === null) return { lowerScaleYears: null, upperScaleYears: null,
+    status: exposure === 0 ? 'zero-exposure' : 'numeric-range' };
+  if (Math.abs(exposure / scale - count) > count * 1e-12) {
+    return { lowerScaleYears: null, upperScaleYears: null, status: 'numeric-range' };
+  }
+  const target = cutoff / (2 * count);
+  const loss = (logRatio: number): number => logRatio + Math.expm1(-logRatio);
+  const endpoint = (direction: -1 | 1): number | null => {
+    let near = 0, far = direction as number;
+    while (loss(far) < target) far *= 2;
+    for (let iteration = 0; iteration < 80; iteration++) {
+      const middle = near + (far - near) / 2;
+      if (middle === near || middle === far) break;
+      if (loss(middle) < target) near = middle;
+      else far = middle;
+    }
+    const value = scale * Math.exp(near + (far - near) / 2);
+    if (!Number.isFinite(value) || value <= 0 || !(direction < 0 ? value < scale : value > scale)) return null;
+    // Subnormal rounding can leave a finite endpoint far from the requested
+    // likelihood threshold. Availability also requires the stated precision.
+    const residual = Math.abs(2 * count * loss(Math.log(value / scale)) - cutoff);
+    return residual <= Math.max(1e-10, cutoff * 1e-10) ? value : null;
+  };
+  const lowerScaleYears = endpoint(-1), upperScaleYears = endpoint(1);
+  return { lowerScaleYears, upperScaleYears,
+    status: lowerScaleYears === null || upperScaleYears === null ? 'numeric-range' : 'available' };
 }
 
 function genealogy(dating: DatedTreeResult): {
@@ -165,10 +229,14 @@ export function analyzeCoalescentSkyline(dating: DatedTreeResult, settings: unkn
       lineagesBeforeSamples: k, lineagesAfterSamples: afterSamples, lineagesAfterCoalescence: lineages.size });
     // The final group may contain fewer events. Ties are never split to hit a requested size.
     if (pendingIds.length >= options.eventsPerGroup || date === tree.root.date && pendingIds.length) {
-      const scale = groupExposure > 0 ? groupExposure / pendingIds.length : null;
+      const candidate = groupExposure / pendingIds.length;
+      const scale = candidate > 0 && Number.isFinite(candidate) ? candidate : null;
       groups.push({ index: groups.length + 1, startTime: latestSampleDate - groupDate, endTime: latestSampleDate - date,
         recentDate: groupDate, olderDate: date, lineagePairYears: groupExposure, coalescentEvents: pendingIds.length,
-        populationScaleYears: scale, status: scale === null ? 'zero-exposure' : 'estimated', coalescentNodeIds: pendingIds });
+        populationScaleYears: scale, status: scale !== null ? 'estimated' : groupExposure === 0 ? 'zero-exposure' : 'numeric-range',
+        coalescentNodeIds: pendingIds,
+        ...(options.supportDeviance === undefined ? {} : {
+          likelihoodSupport: groupSupport(scale, groupExposure, pendingIds.length, options.supportDeviance) }) });
       groupDate = date; groupExposure = 0; pendingIds = [];
     }
     previousDate = date;
@@ -189,9 +257,22 @@ export function analyzeCoalescentSkyline(dating: DatedTreeResult, settings: unkn
   if (events.some(event => event.sampleNodeIds.length && event.coalescentNodeIds.length)) warnings.push('At a date shared by samples and coalescences, samples enter first and tied ancestors are consumed descendants first. Their within-date order has zero elapsed exposure.');
   if (dating.intervalTips) warnings.push('Interval-dated tips use their parent clock fit dates, not newly chosen midpoints. Date uncertainty is not propagated into this skyline.');
   if (zeroExposureGroups) warnings.push('Groups with zero lineage-pair exposure have no positive finite maximum-likelihood scale; their estimates are unavailable, never clamped to zero or one.');
+  if (groups.some(group => group.status === 'numeric-range')) warnings.push('A positive group scale is outside finite numeric precision and remains unavailable; it is not reported as zero.');
+  const likelihoodSupport: SkylineLikelihoodSupport | undefined = options.supportDeviance === undefined ? undefined : {
+    kind: 'relative-likelihood', devianceCutoff: options.supportDeviance,
+    minimumRelativeLikelihood: Math.exp(-options.supportDeviance / 2), conditioning: 'fixed-dated-genealogy-and-grouping',
+    scope: 'individual-group', calibrated: false,
+    unavailableGroups: groups.filter(group => group.likelihoodSupport?.status !== 'available').length,
+  };
+  if (likelihoodSupport) {
+    warnings.push('Each conditional support set contains scales with likelihood at least exp(-supportDeviance/2) times that group\'s maximum, with the dated genealogy and event grouping held fixed. These individual-group sets are not calibrated confidence or credible intervals and do not form a simultaneous band.');
+    if (groups.some(group => group.likelihoodSupport?.status === 'numeric-range')) warnings.push('Support endpoints outside positive finite numeric precision remain unavailable. A missing endpoint does not imply an unbounded biological scale.');
+  }
   return { options, model: 'haploid-kingman', scale: 'Ne-times-generation-time', units: 'years', latestSampleDate,
     rootDate: tree.root.date, tipCount: tree.tips.length, coalescentEvents, totalLineagePairYears,
-    tiedCoalescentDates, zeroExposureGroups, groups, events, uncertainty: 'not-estimated', coalescentModelValidated: false, warnings };
+    tiedCoalescentDates, zeroExposureGroups, groups, events,
+    uncertainty: likelihoodSupport ? 'conditional-likelihood-support' : 'not-estimated',
+    ...(likelihoodSupport ? { likelihoodSupport } : {}), coalescentModelValidated: false, warnings };
 }
 
 /** Parent replay, not imported fitted dates, establishes the complete numerical input. */
@@ -220,15 +301,17 @@ export async function createSkylineExperiment(content: string, settings: unknown
   const result = analyzeCoalescentSkyline(dating, options);
   if (dataset.source.kind === 'demo') result.warnings.unshift('Synthetic demonstration parent: this skyline is not empirical population-history evidence.');
   const context = { label: 'Conditional coalescent scale Ne × generation-time in calendar years', units: 'records' as const,
-    value: analysisJson(result), coverage: { available: result.groups.length - result.zeroExposureGroups,
+    value: analysisJson(result), coverage: { available: result.groups.filter(group => group.status === 'estimated').length,
       total: result.groups.length, unit: 'records' as const }, limitations: result.warnings };
-  const record = await createAnalysisRecord({ method: SKYLINE_METHOD,
+  const record = await createAnalysisRecord({ method: options.supportDeviance === undefined ? SKYLINE_METHOD : SKYLINE_SUPPORT_METHOD,
     inputs: [{ id: 'datingExperiment', accession: null, source: dataset.source.kind,
       description: 'Complete numerically replayed strict-clock parent, including its original topology, branch observations and collection-date evidence',
       data: analysisJson(parentRecord) }], parameters: analysisJson(options) as AnalysisRecord['parameters'], seed: null,
     references: [...parentRecord.references,
       { id: 'classic-skyline', version: 'Pybus-Rambaut-Harvey-2000', description: 'https://doi.org/10.1093/genetics/155.3.1429: fixed-genealogy skyline method family.' },
-      { id: 'serial-sample-skyline-likelihood', version: 'Drummond-et-al-2005-equation-3', description: 'https://doi.org/10.1093/molbev/msi103: serial-sampling coalescent likelihood. Only conditional group maximum likelihood is implemented; no Bayesian inference.' }],
+      { id: 'serial-sample-skyline-likelihood', version: 'Drummond-et-al-2005-equation-3', description: 'https://doi.org/10.1093/molbev/msi103: serial-sampling coalescent likelihood. Only conditional group maximum likelihood is implemented; no Bayesian inference.' },
+      ...(options.supportDeviance === undefined ? [] : [{ id: 'conditional-skyline-group-likelihood',
+        version: 'Parag-Donnelly-2020-equations-4-5', description: 'https://doi.org/10.1093/sysbio/syaa035: fixed-genealogy group log likelihood and exposure/event maximum. Relative-likelihood support is computed without confidence or credible-interval calibration.' }])],
     fields: { skyline: dataset.source.kind === 'demo' ? { ...context, kind: 'demo', assumptions: [
       'Fixed fitted bifurcating genealogy; haploid Kingman coalescent; exact recorded event grouping; calendar-year lineage exposure.' ] } :
       { ...context, kind: 'fitted-estimate', fit: { dataInput: 'datingExperiment',
@@ -241,10 +324,14 @@ export async function createSkylineExperiment(content: string, settings: unknown
 export async function replaySkylineExperiment(content: string, signal?: AbortSignal,
   progress: (phase: string) => void = () => {}): Promise<SkylineExperiment> {
   active(signal);
-  const saved = await parseAnalysisRecord(content.replace(/^\uFEFF/, ''), { methodId: SKYLINE_METHOD.id, methodVersion: SKYLINE_METHOD.version });
+  const saved = await parseAnalysisRecord(content.replace(/^\uFEFF/, ''), { methodId: SKYLINE_METHOD.id });
   active(signal);
+  const supported = saved.method.version === SKYLINE_SUPPORT_METHOD.version;
+  if (!supported && saved.method.version !== SKYLINE_METHOD.version) throw new Error('Unsupported skyline method version.');
   if (saved.inputs.length !== 1 || saved.inputs[0].id !== 'datingExperiment' || saved.seed !== null ||
-    Object.keys(saved.parameters).sort().join('|') !== 'eventsPerGroup') throw new Error('Skyline replay requires its complete dating parent and explicit event-count grouping.');
+    Object.keys(saved.parameters).sort().join('|') !== (supported ? 'eventsPerGroup|supportDeviance' : 'eventsPerGroup')) {
+    throw new Error('Skyline replay requires its complete dating parent and explicit event-count grouping and support settings for its method version.');
+  }
   const experiment = await createSkylineExperiment(serializeAnalysisRecord(saved.inputs[0].data as unknown as AnalysisRecord), saved.parameters, signal, progress);
   if (experiment.record.cacheKey !== saved.cacheKey || experiment.record.resultId !== saved.resultId ||
     serializeAnalysisRecord(experiment.record) !== serializeAnalysisRecord(saved)) {
@@ -255,7 +342,7 @@ export async function replaySkylineExperiment(content: string, signal?: AbortSig
 
 /** Projection of a verified experiment; callers must replay imported records before export. */
 export function exportSkylineTsv(record: AnalysisRecord): string {
-  if (record.method.id !== SKYLINE_METHOD.id || record.method.version !== SKYLINE_METHOD.version ||
+  if (record.method.id !== SKYLINE_METHOD.id || record.method.version !== SKYLINE_METHOD.version && record.method.version !== SKYLINE_SUPPORT_METHOD.version ||
     record.inputs.length !== 1 || record.inputs[0].id !== 'datingExperiment' || record.seed !== null ||
     !object(record.fields.skyline?.value)) throw new Error('A complete skyline experiment is required for TSV export.');
   const result = record.fields.skyline.value as unknown as SkylineResult;
@@ -264,13 +351,22 @@ export function exportSkylineTsv(record: AnalysisRecord): string {
     throw new Error('Skyline export requires its full strict-clock parent.');
   }
   const computed = analyzeCoalescentSkyline(parent.fields.dating.value as unknown as DatedTreeResult, record.parameters);
+  if (record.method.version !== (computed.likelihoodSupport ? SKYLINE_SUPPORT_METHOD.version : SKYLINE_METHOD.version)) {
+    throw new Error('Skyline support settings do not match the recorded method version.');
+  }
   if (record.inputs[0].source === 'demo') computed.warnings.unshift('Synthetic demonstration parent: this skyline is not empirical population-history evidence.');
   if (JSON.stringify(analysisJson(computed)) !== JSON.stringify(analysisJson(result))) throw new Error('Skyline TSV values differ from the recorded chronology and event grouping.');
   const clean = (value: string): string => value.replace(/[\t\r\n]/g, ' ');
   const headers = ['group', 'start_years_before_latest_sample', 'end_years_before_latest_sample', 'recent_calendar_year',
     'older_calendar_year', 'lineage_pair_years', 'coalescent_events', 'Ne_times_generation_time_years', 'status', 'coalescent_node_ids',
-    'dating_result_id', 'skyline_result_id'];
+    'dating_result_id', 'skyline_result_id', ...(result.likelihoodSupport ? ['requested_events_per_group', 'support_deviance',
+      'minimum_relative_likelihood', 'support_lower_Ne_times_generation_time_years', 'support_upper_Ne_times_generation_time_years',
+      'support_status', 'support_conditioning', 'support_scope', 'support_calibrated'] : [])];
   return [headers.join('\t'), ...result.groups.map(group => [group.index, group.startTime, group.endTime, group.recentDate,
     group.olderDate, group.lineagePairYears, group.coalescentEvents, group.populationScaleYears ?? '', group.status,
-    clean(JSON.stringify(group.coalescentNodeIds)), parent.resultId, record.resultId].join('\t'))].join('\n') + '\n';
+    clean(JSON.stringify(group.coalescentNodeIds)), parent.resultId, record.resultId,
+    ...(result.likelihoodSupport ? [result.options.eventsPerGroup, result.likelihoodSupport.devianceCutoff,
+      result.likelihoodSupport.minimumRelativeLikelihood, group.likelihoodSupport?.lowerScaleYears ?? '',
+      group.likelihoodSupport?.upperScaleYears ?? '', group.likelihoodSupport?.status,
+      result.likelihoodSupport.conditioning, result.likelihoodSupport.scope, result.likelihoodSupport.calibrated] : [])].join('\t'))].join('\n') + '\n';
 }

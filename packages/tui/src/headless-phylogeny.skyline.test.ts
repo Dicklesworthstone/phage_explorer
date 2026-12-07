@@ -59,6 +59,18 @@ describe('native conditional coalescent skyline', () => {
       type: 'skyline', experimentPath: 'dated.json', outputPath: 'skyline.json', timeoutMs: 300000, options: { eventsPerGroup: 2 } });
     assert.deepEqual(parseInstalledCommand(args('dated.json', 'skyline.json', '2')), {
       type: 'skyline', experiment: 'dated.json', output: 'skyline.json', timeoutMs: 300000, options: { eventsPerGroup: 2 } });
+    for (const cutoff of ['.01', '2', '1e2']) {
+      const argv = [...args('dated.json', 'skyline.json', '2'), '--support-deviance', cutoff];
+      const native = parsePhylogenyCommand(argv), installed = parseInstalledCommand(argv);
+      assert.equal(native.type, 'skyline'); assert.equal(installed.type, 'skyline');
+      if (native.type !== 'skyline' || installed.type !== 'skyline') throw new Error('Expected skyline parsers.');
+      assert.deepEqual(native.options, { eventsPerGroup: 2, supportDeviance: Number(cutoff) });
+      assert.deepEqual(installed.options, native.options);
+    }
+    for (const cutoff of ['0', '-1', '.009', '100.01', 'NaN', 'Infinity', '0x2', '2junk', ' 2', '1e1000']) {
+      const argv = [...args('a', 'b'), '--support-deviance', cutoff];
+      assert.throws(() => parsePhylogenyCommand(argv)); assert.throws(() => parseInstalledCommand(argv));
+    }
     for (const size of ['0', '-1', '1.5', '128', 'NaN', 'Infinity', '0x2']) {
       assert.throws(() => parsePhylogenyCommand(args('a', 'b', size)));
       assert.throws(() => parseInstalledCommand(args('a', 'b', size)));
@@ -69,6 +81,8 @@ describe('native conditional coalescent skyline', () => {
     }
     assert.throws(() => parsePhylogenyCommand(['verify', '--experiment', 'x', '--events-per-group', '2']));
     assert.throws(() => parseInstalledCommand(['replay', '--experiment', 'x', '--events-per-group', '2']));
+    assert.throws(() => parsePhylogenyCommand(['verify', '--experiment', 'x', '--support-deviance', '2']));
+    assert.throws(() => parseInstalledCommand(['replay', '--experiment', 'x', '--support-deviance', '2']));
   });
 
   it('integrates serial-sampling exposure through the actual worker and preserves complete parent evidence', async () => {
@@ -86,16 +100,21 @@ describe('native conditional coalescent skyline', () => {
     assert.equal(actual.summary.populationCounts, false); assert.equal(actual.summary.clockValidated, false);
     assert.equal(actual.summary.datingResultId, parent.record.resultId);
     assert.ok(!JSON.stringify(actual.summary).includes('PRIVATE_'));
-    const grouped = await executePhylogenyTask({ type: 'skyline', content: parent.content, options: { eventsPerGroup: 2 } }, 30000);
+    const grouped = await executePhylogenyTask({ type: 'skyline', content: parent.content, options: { eventsPerGroup: 2, supportDeviance: 2 } }, 30000);
     const result = await replaySkylineExperiment(grouped.output!);
     assert.equal(result.result.groups.length, 1); close(result.result.groups[0].populationScaleYears!, 3);
+    assert.equal(result.record.method.version, '2.0.0');
+    close(result.result.groups[0].likelihoodSupport!.lowerScaleYears!, 3 * .4241463687751388);
+    close(result.result.groups[0].likelihoodSupport!.upperScaleYears!, 3 * 3.3144458236686757);
+    assert.equal(grouped.summary.uncertainty, 'conditional-likelihood-support');
+    assert.deepEqual(grouped.summary.likelihoodSupport, result.result.likelihoodSupport);
     assert.notEqual(result.record.resultId, restored.record.resultId);
   });
 
   it('writes private JSON, verifies it, and exports exact groups, original dating and dated Newick', async () => {
     const parent = await standaloneParent(), dir = await directory(), input = join(dir, 'dated.json'), output = join(dir, 'skyline.json');
     await writeFile(input, '\uFEFF' + parent.content, { flag: 'wx' });
-    const summary = await runPhylogenyCommand(args(input, output));
+    const summary = await runPhylogenyCommand([...args(input, output), '--support-deviance', '2']);
     const content = await readFile(output, 'utf8'), experiment = await replaySkylineExperiment(content);
     assert.equal((summary as Record<string, unknown>).resultId, experiment.record.resultId);
     if (process.platform !== 'win32') assert.equal((await stat(output)).mode & 0o777, 0o600);
@@ -115,7 +134,7 @@ describe('native conditional coalescent skyline', () => {
 
   it('preserves the linked alignment/date chain and original parent exports without dropping diagnostics', async () => {
     const linked = await linkedParent();
-    const actual = await executePhylogenyTask({ type: 'skyline', content: linked.content, options: { eventsPerGroup: 2 } }, 30000);
+    const actual = await executePhylogenyTask({ type: 'skyline', content: linked.content, options: { eventsPerGroup: 2, supportDeviance: 2 } }, 30000);
     const experiment = await replaySkylineExperiment(actual.output!);
     assert.deepEqual(experiment.parentRecord, linked.parent.datingRecord);
     assert.deepEqual(experiment.temporal?.result.options, linked.parent.result.options);
@@ -176,11 +195,11 @@ describe('native conditional coalescent skyline', () => {
   it('uses the same creation and replay worker through the installed command parser', async () => {
     const parent = await standaloneParent(), dir = await directory(), input = join(dir, 'dated.json'), output = join(dir, 'skyline.json');
     await writeFile(input, parent.content, { flag: 'wx' });
-    const command = parseInstalledCommand(args(input, output, '2'));
+    const command = parseInstalledCommand([...args(input, output, '2'), '--support-deviance', '2']);
     assert.equal(command.type, 'skyline');
     if (command.type !== 'skyline') throw new Error('Expected skyline command.');
     const summary = await executePhylogenyCommand(command);
-    const expected = await createSkylineExperiment(parent.content, { eventsPerGroup: 2 });
+    const expected = await createSkylineExperiment(parent.content, { eventsPerGroup: 2, supportDeviance: 2 });
     assert.equal(summary.resultId, expected.record.resultId);
     assert.equal(await readFile(output, 'utf8'), serializeAnalysisRecord(expected.record));
     const replay = await executePhylogenyCommand({ type: 'replay', experiment: output, output: join(dir, 'verified.json') });
@@ -211,12 +230,14 @@ it('creates, replays and exports a skyline inside the relocated production execu
   const binary = join(cwd, name); await copyFile(join(staging, name), binary);
   await rename(staging, join(retained, 'retained-build'));
   const parent = await standaloneParent(); await writeFile(join(cwd, 'dating.json'), parent.content, { flag: 'wx' });
-  const result = await runProcess([binary, 'phylogeny', ...args('dating.json', 'skyline.json', '2')], cwd, true);
+  const result = await runProcess([binary, 'phylogeny', ...args('dating.json', 'skyline.json', '2'), '--support-deviance', '2'], cwd, true);
   assert.equal(result.code, 0, result.stderr);
   const saved = await readFile(join(cwd, 'skyline.json'), 'utf8');
   const record = await parseAnalysisRecord(saved);
   assert.equal(JSON.parse(result.stdout).resultId, record.resultId);
   assert.equal(JSON.parse(result.stdout).groups, 1);
+  assert.equal(record.method.version, '2.0.0');
+  assert.equal(JSON.parse(result.stdout).likelihoodSupport.minimumRelativeLikelihood, Math.exp(-1));
   const replay = await runProcess([binary, 'phylogeny', 'replay', '--experiment', 'skyline.json', '--output', 'copy.json'], cwd, true);
   assert.equal(replay.code, 0, replay.stderr); assert.equal(await readFile(join(cwd, 'copy.json'), 'utf8'), saved);
   const exported = await runProcess([binary, 'phylogeny', 'export', '--experiment', 'skyline.json', '--format', 'skyline-tsv', '--output', 'groups.tsv'], cwd, true);

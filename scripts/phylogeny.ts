@@ -37,7 +37,7 @@ bun scripts/phylogeny.ts date --experiment temporal.json --output dated.json
   [--rate-mode estimate|fixed] [--fixed-rate RATE --rate-source CITATION]
   [--minimum-rate RATE] [--maximum-rate RATE] [--iterations 1..20000]
 bun scripts/phylogeny.ts skyline --experiment fitted-dating.json --output skyline.json
-  [--events-per-group 1..127] [--timeout-ms 300000]
+  [--events-per-group 1..127] [--support-deviance 0.01..100] [--timeout-ms 300000]
 bun scripts/phylogeny.ts replay --experiment experiment.json [--output verified.json]
 bun scripts/phylogeny.ts export --experiment experiment.json --format FORMAT --output NEW_FILE
   FORMAT: newick|distances|distances-tsv|splits|splits-tsv|dated-newick|alignment-fasta|ancestral-fasta|pangenome-experiment|skyline-tsv|dating-experiment
@@ -124,8 +124,12 @@ Serial collection dates change lineage exposure; equal-time events stay together
 The grouping parameter is explicit (default one event), and true polytomies are
 rejected. Conditional lineage-pair years per event are a population scale in
 years, not an organism count or an epidemic reconstruction. Zero-exposure groups
-are unavailable. No uncertainty interval or clock validation is inferred.
-skyline-tsv exports the resulting groups; dating-experiment recovers the complete
+are unavailable. Optional --support-deviance D includes scales with conditional
+likelihood >= exp(-D/2) times each group's maximum, fixing the dated genealogy and
+grouping. This is per-group relative-likelihood support, without confidence/credible
+calibration, simultaneous coverage, tree/date uncertainty or clock validation.
+Omitting the flag preserves the original point-only experiment. skyline-tsv exports
+cutoffs, bounds/status, exposure and event counts; dating-experiment recovers the complete
 verified dated parent. The full skyline JSON retains both source and settings.
 
 Replay accepts original, rooted, ancestral, temporal, dated OR skyline experiment JSON and verifies
@@ -158,7 +162,7 @@ export function parsePhylogenyCommand(args: readonly string[]): PhylogenyCommand
     : type === 'ancestral' ? ['--experiment', '--output', '--license', '--options', '--timeout-ms']
     : type === 'temporal' ? ['--experiment', '--dates', '--output', '--name', '--source', '--reference', '--license', '--date-independent', '--demo-dates', '--permutations', '--seed', '--scheme', '--exclude']
     : type === 'date' ? ['--experiment', '--output', '--rate-mode', '--fixed-rate', '--rate-source', '--minimum-rate', '--maximum-rate', '--iterations']
-    : type === 'skyline' ? ['--experiment', '--output', '--events-per-group', '--timeout-ms']
+    : type === 'skyline' ? ['--experiment', '--output', '--events-per-group', '--support-deviance', '--timeout-ms']
     : type === 'inspect' ? ['--alignment'] : type === 'export' ? ['--experiment', '--output', '--format'] : ['--experiment', '--output'];
   const values = new Map<string, string>();
   for (let i = 0; i < rest.length; i++) {
@@ -194,8 +198,13 @@ export function parsePhylogenyCommand(args: readonly string[]): PhylogenyCommand
     }
     const events = values.get('--events-per-group') ?? '1';
     if (!/^\d+$/.test(events)) throw new Error('--events-per-group requires a positive decimal integer.');
+    const support = values.get('--support-deviance');
+    if (support !== undefined && !/^(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(support)) {
+      throw new Error('--support-deviance requires a positive decimal number from 0.01 to 100.');
+    }
     return { type, experiment: required('--experiment'), output: required('--output'), timeoutMs: Number(timeout),
-      options: resolveSkylineOptions({ eventsPerGroup: Number(events) }) };
+      options: resolveSkylineOptions({ eventsPerGroup: Number(events),
+        ...(support === undefined ? {} : { supportDeviance: Number(support) }) }) };
   }
   if (type === 'temporal') {
     if (!values.has('--date-independent')) throw new Error('Declare --date-independent for alignment/cohort selection, inference and rooting.');
@@ -368,6 +377,7 @@ export async function executePhylogenyCommand(command: Exclude<PhylogenyCommand,
     const { runPhylogenyCommand } = await import('../packages/tui/src/headless-phylogeny');
     const result = await runPhylogenyCommand(['skyline', '--experiment', command.experiment,
       '--events-per-group', String(command.options.eventsPerGroup), '--output', command.output,
+      ...(command.options.supportDeviance === undefined ? [] : ['--support-deviance', String(command.options.supportDeviance)]),
       '--timeout-ms', String(command.timeoutMs)], signal);
     if (typeof result === 'string') throw new Error('Skyline worker returned no result summary.');
     return { ...result, verified: false };

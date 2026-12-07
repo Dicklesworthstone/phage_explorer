@@ -41,7 +41,7 @@ bun run phylogeny temporal --experiment rooted.json --metadata cohort.json
 bun run phylogeny date --experiment temporal.json [--options dating-options.json]
   --output NEW_DATING.json [--timeout-ms 300000]
 bun run phylogeny skyline --experiment fitted-dating.json [--events-per-group 1..127]
-  --output NEW_SKYLINE.json [--timeout-ms 300000]
+  [--support-deviance 0.01..100] --output NEW_SKYLINE.json [--timeout-ms 300000]
 bun run phylogeny verify --experiment experiment.json [--output NEW_COPY.json]
   [--timeout-ms 300000]
 bun run phylogeny export --experiment experiment.json --format FORMAT --output NEW_FILE
@@ -154,7 +154,11 @@ than resolved arbitrarily. The conditional population scale is lineage-pair year
 divided by the observed event count; it is not a count of phages, infected hosts
 or infections. Zero-exposure groups are unavailable, not zero population. No
 confidence interval, topology/root/date uncertainty or clock validation is inferred.
-skyline-tsv exports every interval group and its exact exposure. dating-experiment
+Optional --support-deviance D reports per-group conditional likelihood support:
+likelihood >= exp(-D/2) times that group's maximum, with genealogy and grouping
+fixed. This is neither a calibrated confidence/credible interval nor a simultaneous
+band. Omit the flag for the original point-only method. skyline-tsv includes the
+cutoff, likelihood floor, bounds/status, event counts and exposure. dating-experiment
 recovers the complete verified parent record. Full skyline JSON retains that parent
 and all source evidence, and verify/export recompute the complete chain. Other
 phylogeny exports require the parent evidence needed by their existing format.
@@ -240,7 +244,7 @@ export function parsePhylogenyCommand(args: readonly string[]): PhylogenyCommand
     : type === 'ancestral' ? ['--experiment', '--license', '--options', '--output', '--timeout-ms']
     : type === 'temporal' ? ['--experiment', '--metadata', '--samples', '--options', '--output', '--timeout-ms']
     : type === 'date' ? ['--experiment', '--options', '--output', '--timeout-ms']
-    : type === 'skyline' ? ['--experiment', '--events-per-group', '--output', '--timeout-ms']
+    : type === 'skyline' ? ['--experiment', '--events-per-group', '--support-deviance', '--output', '--timeout-ms']
     : type === 'verify' ? ['--experiment', '--output', '--timeout-ms'] : ['--experiment', '--format', '--output', '--timeout-ms'];
   const flags = new Map<string, string>();
   for (let i = 0; i < rest.length; i += 2) {
@@ -269,8 +273,15 @@ export function parsePhylogenyCommand(args: readonly string[]): PhylogenyCommand
     return type === 'temporal' ? { type, ...common, metadataPath: required('--metadata'), samplesPath: required('--samples') }
       : { type, ...common };
   }
-  if (type === 'skyline') return { type, experimentPath: required('--experiment'), outputPath: required('--output'), timeoutMs,
-    options: resolveSkylineOptions({ eventsPerGroup: integer('--events-per-group', 1) }) };
+  if (type === 'skyline') {
+    const support = flags.get('--support-deviance');
+    if (support !== undefined && !/^(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(support)) {
+      throw new Error('--support-deviance requires a positive decimal number from 0.01 to 100.');
+    }
+    return { type, experimentPath: required('--experiment'), outputPath: required('--output'), timeoutMs,
+      options: resolveSkylineOptions({ eventsPerGroup: integer('--events-per-group', 1),
+        ...(support === undefined ? {} : { supportDeviance: Number(support) }) }) };
+  }
   if (type === 'verify') return { type, experimentPath: required('--experiment'), timeoutMs,
     ...(flags.has('--output') ? { outputPath: required('--output') } : {}) };
   if (type === 'export') {
@@ -462,7 +473,8 @@ async function skylineOutput(experiment: SkylineExperiment, format?: HeadlessPhy
     eventsPerGroup: result.options.eventsPerGroup, totalLineagePairYears: result.totalLineagePairYears,
     rootDate: result.rootDate, latestSampleDate: result.latestSampleDate,
     scaleUnits: 'years', conditionalOnFittedTree: true, populationCounts: false,
-    uncertainty: 'not-estimated', clockValidated: false, warnings: result.warnings };
+    uncertainty: result.uncertainty, ...(result.likelihoodSupport ? { likelihoodSupport: result.likelihoodSupport } : {}),
+    clockValidated: false, warnings: result.warnings };
   if (!format) return { summary, output: serializeAnalysisRecord(record) };
   if (format === 'skyline-tsv') {
     const { exportSkylineTsv } = await import('../../core/src/analysis/coalescent-skyline');
