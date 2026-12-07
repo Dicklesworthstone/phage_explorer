@@ -68,6 +68,7 @@ describe('left-censored Gaussian likelihood profiles', () => {
     const fresh = await replayGrowthProfile(serializeAnalysisRecord(original.profileRecord));
     assert.equal(fresh.profileRecord.resultId, original.profileRecord.resultId);
     assert.equal(fresh.record.resultId, original.record.resultId);
+    assert.ok(fresh.dataset.version === 1);
     assert.equal(fresh.dataset.observations.filter(row => row.censoring === 'left').length, 3);
     const downgraded = await createAnalysisRecord({ ...original.profileRecord,
       method: { ...original.profileRecord.method, version: '1' }, inputs: original.profileRecord.inputs.map(({ sha256: _sha, ...input }) => input) });
@@ -277,6 +278,7 @@ describe('initially infected cohort profile likelihood', () => {
       near(result.profile.lower.delta!, GROWTH_PROFILE_CUTOFF, .003);
       near(result.profile.upper.delta!, GROWTH_PROFILE_CUTOFF, .003);
       const fresh = await replayGrowthProfile(serializeAnalysisRecord(result.profileRecord));
+      assert.ok(fresh.dataset.version === 1);
       assert.equal(fresh.dataset.conditions.initialInfected, 200000);
       assert.equal(fresh.profileRecord.resultId, result.profileRecord.resultId);
       const downgraded = await createAnalysisRecord({ ...result.profileRecord,

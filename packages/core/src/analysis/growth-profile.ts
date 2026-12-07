@@ -3,9 +3,9 @@
  * component around a numerical optimum; bounded multistart optimization is NOT
  * a proof of the global optimum or structural identifiability.
  */
-import { analysisJson, createAnalysisRecord, parseAnalysisRecord, type AnalysisRecord } from '../analysis-result';
+import { analysisJson, createAnalysisRecord, parseAnalysisRecord, serializeAnalysisRecord, type AnalysisRecord } from '../analysis-result';
 import { GROWTH_BOUNDS, GROWTH_PARAMETERS, fitGrowthDataset, createGrowthRecord, resolveGrowthOptions,
-  growthResiduals, growthFitContract, validateGrowthDataset, type GrowthDataset, type GrowthFitOptions, type GrowthFitResult,
+  growthResiduals, growthFitContract, validateGrowthInput, type GrowthInput, type GrowthFitOptions, type GrowthFitResult,
   type GrowthParameter } from './growth-inference';
 
 // For known independent Gaussian SDs, objective(candidate)-objective(MLE) = -2 log LR.
@@ -40,15 +40,15 @@ export interface GrowthProfileResult {
   warnings: string[];
 }
 export interface ProfiledGrowthFit {
-  dataset: GrowthDataset; options: GrowthFitOptions; result: GrowthFitResult; record: AnalysisRecord;
+  dataset: GrowthInput; options: GrowthFitOptions; result: GrowthFitResult; record: AnalysisRecord;
   profile: GrowthProfileResult; profileRecord: AnalysisRecord;
 }
 
 /** Same declared observation model, using the shared ODE solver at refinement tolerance. */
-function residuals(dataset: GrowthDataset, parameters: Record<GrowthParameter, number>, budget: { steps: number }, tolerance = 1e-7): number[] {
+function residuals(dataset: GrowthInput, parameters: Record<GrowthParameter, number>, budget: { steps: number }, tolerance = 1e-7): number[] {
   return growthResiduals(dataset, parameters, tolerance, budget);
 }
-function objective(dataset: GrowthDataset, parameters: Record<GrowthParameter, number>, budget: { steps: number }): number {
+function objective(dataset: GrowthInput, parameters: Record<GrowthParameter, number>, budget: { steps: number }): number {
   return residuals(dataset, parameters, budget).reduce((sum, value) => sum + value * value, 0);
 }
 
@@ -64,7 +64,12 @@ const COHORT_METHOD = { ...METHOD, version: '3',
   implementation: 'Accepted growth-fit-v3 with a fixed initial infected cohort; bounded nuisance refits; bidirectional log-space expansion and bisection; individual known-SD likelihood-ratio component' };
 const CENSORED_COHORT_METHOD = { ...CENSORED_METHOD, version: '4',
   implementation: 'Accepted growth-fit-v4 with a fixed initial infected cohort and left-censored Gaussian likelihood; bounded nuisance refits; log-space expansion and bisection; individual likelihood-ratio component with quantified-data support checks' };
-function profileContract(dataset: GrowthDataset): { method: typeof METHOD; reference: typeof REFERENCE } {
+export const JOINT_GROWTH_PROFILE_METHOD = { id: 'joint-mechanistic-growth-profile', version: '1',
+  implementation: 'Accepted joint-growth-fit-v1; summed independent exact/censored likelihood across separate fixed-condition experiments; shared nuisance refits and work budget; individual connected likelihood-ratio component with pooled and per-experiment support checks' };
+const JOINT_REFERENCE = { id: 'joint-growth-profile-likelihood', version: 'Raue-2009/component-v1',
+  description: 'At each fixed shared-parameter candidate, reoptimize the remaining shared free parameters over the summed independent-experiment likelihood. Individual 95% asymptotic cutoff -2 log LR=3.841458820694124. Require regular pooled support and no experiment with quantified residual RMS above 2; that screen is descriptive, not a per-experiment chi-square test. Censored fits additionally require full-rank quantified data with positive residual degrees of freedom. Only the connected component is traced. Raue et al. (2009), doi:10.1093/bioinformatics/btp358.' };
+function profileContract(dataset: GrowthInput): { method: typeof METHOD; reference: typeof REFERENCE } {
+  if (dataset.version === 2) return { method: JOINT_GROWTH_PROFILE_METHOD, reference: JOINT_REFERENCE };
   const censored = dataset.observations.some(row => row.censoring === 'left');
   if (dataset.conditions.initialInfected) return { method: censored ? CENSORED_COHORT_METHOD : COHORT_METHOD,
     reference: censored ? CENSORED_REFERENCE : REFERENCE };
@@ -72,9 +77,9 @@ function profileContract(dataset: GrowthDataset): { method: typeof METHOD; refer
 }
 
 /** Refit from original observations; never trust a saved candidate as the optimum. */
-export async function profileGrowthDataset(input: GrowthDataset, settings: GrowthFitOptions, parameter: GrowthParameter,
+export async function profileGrowthDataset(input: GrowthInput, settings: GrowthFitOptions, parameter: GrowthParameter,
   report: (message: string) => void = () => {}, expectedBaselineId?: string): Promise<ProfiledGrowthFit> {
-  const dataset = validateGrowthDataset(input), options = resolveGrowthOptions(settings);
+  const dataset = validateGrowthInput(input), options = resolveGrowthOptions(settings);
   const contract = profileContract(dataset);
   if (!GROWTH_PARAMETERS.includes(parameter) || !options.freeParameters.includes(parameter)) throw new Error('Only an estimated growth parameter can be profiled; fixed inputs are not estimates.');
   report('Recomputing the accepted fit before profiling');
@@ -191,9 +196,14 @@ export async function profileGrowthDataset(input: GrowthDataset, settings: Growt
     warnings.push('Left-censored counts enter every baseline and nuisance likelihood through their Gaussian CDF probability. Limits are fixed, known assay inputs. The likelihood difference is -2 log LR; it is not a sum of residuals to the limits.');
     warnings.push('For censored datasets, bounded asymptotic intervals additionally require full-rank, well-conditioned quantified observations with positive residual degrees of freedom and acceptable residual size. A dataset of detection limits alone cannot earn a bounded interval from these diagnostics.');
   }
+  const experimentSupport = !result.experimentResults?.some(experiment => experiment.fitAdequacy === 'poor');
+  if (dataset.version === 2) {
+    warnings.push('Each candidate uses the summed likelihood of the explicitly independent experiments, with the same shared biological parameters and separately fixed measured conditions. Independence, parameter sharing and fixed-condition accuracy are assumptions, not findings of this profile.');
+    if (!experimentSupport) warnings.push('At least one experiment has quantified residual RMS above 2. The pooled profile remains available as likelihood support, but a small incompatible experiment cannot be hidden by a large well-fitting experiment to obtain a calibrated interval.');
+  }
   const regular = !competing && result.converged && result.sensitivityRank === options.freeParameters.length &&
     result.sensitivityCondition !== null && result.sensitivityCondition <= 1e5 && result.solverDiscrepancySigma <= .02 &&
-    quantifiedSupport && options.freeParameters.every(key => {
+    quantifiedSupport && experimentSupport && options.freeParameters.every(key => {
       const value = result.parameters[key], bounds = GROWTH_BOUNDS[key];
       return Math.log(value / bounds[0]) > 1e-6 && Math.log(bounds[1] / value) > 1e-6;
     });
@@ -215,19 +225,20 @@ export async function profileGrowthDataset(input: GrowthDataset, settings: Growt
 }
 
 export async function replayGrowthProfile(content: string, report?: (message: string) => void): Promise<ProfiledGrowthFit> {
-  const saved = await parseAnalysisRecord(content, { methodId: METHOD.id });
+  const saved = await parseAnalysisRecord(content);
+  if (![METHOD.id, JOINT_GROWTH_PROFILE_METHOD.id].includes(saved.method.id)) throw new Error('Unsupported growth-profile method.');
   if (saved.inputs.length !== 1 || saved.inputs[0].id !== 'growthData' ||
     Object.keys(saved.parameters).sort().join(',') !== 'baselineResultId,fitOptions,parameter' ||
     typeof saved.parameters.baselineResultId !== 'string' || !/^[a-f0-9]{64}$/.test(saved.parameters.baselineResultId) ||
     !GROWTH_PARAMETERS.includes(saved.parameters.parameter as GrowthParameter)) throw new Error('Unsupported growth-profile contract.');
   const options = resolveGrowthOptions(saved.parameters.fitOptions);
   if (saved.seed !== options.seed) throw new Error('Growth-profile seed differs from its fitting options.');
-  const dataset = validateGrowthDataset(saved.inputs[0].data), contract = profileContract(dataset);
-  if (saved.method.version !== contract.method.version || saved.method.implementation !== contract.method.implementation) throw new Error('Unsupported growth-profile contract.');
+  const dataset = validateGrowthInput(saved.inputs[0].data), contract = profileContract(dataset);
+  if (saved.method.id !== contract.method.id || saved.method.version !== contract.method.version || saved.method.implementation !== contract.method.implementation) throw new Error('Unsupported growth-profile contract.');
   const expectedReferences = [...growthFitContract(dataset).references, contract.reference];
   if (JSON.stringify(analysisJson(saved.references)) !== JSON.stringify(analysisJson(expectedReferences))) throw new Error('Growth-profile reference contract differs.');
   const fresh = await profileGrowthDataset(dataset, options,
     saved.parameters.parameter as GrowthParameter, report, saved.parameters.baselineResultId);
-  if (saved.resultId !== fresh.profileRecord.resultId) throw new Error('Fresh growth profile differs from the saved result; no saved profile was installed.');
+  if (saved.resultId !== fresh.profileRecord.resultId || dataset.version === 2 && serializeAnalysisRecord(saved) !== serializeAnalysisRecord(fresh.profileRecord)) throw new Error('Fresh growth profile differs from the saved result; no saved profile was installed.');
   return fresh;
 }

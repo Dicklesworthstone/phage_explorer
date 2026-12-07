@@ -7,7 +7,7 @@
  * Confidence intervals below are local Gaussian/Wald approximations, not bootstrap,
  * credible intervals, model validation, or proof of global parameter identifiability.
  */
-import { analysisJson, createAnalysisRecord, parseAnalysisRecord, type AnalysisRecord } from '../analysis-result';
+import { analysisJson, createAnalysisRecord, parseAnalysisRecord, serializeAnalysisRecord, type AnalysisRecord } from '../analysis-result';
 
 export type GrowthMeasurement = 'PFU' | 'CFU' | 'OD';
 export type GrowthParameter = 'adsorptionRate' | 'latentPeriod' | 'burstSize';
@@ -44,6 +44,26 @@ export interface GrowthDataset {
   conditions: GrowthConditions;
   observations: GrowthObservation[];
 }
+export interface GrowthExperiment {
+  id: string;
+  name: string;
+  source: GrowthDataset['source'];
+  conditions: GrowthConditions;
+  observations: GrowthObservation[];
+}
+/** Independent experiments share k, L and burst; their measured conditions stay separate.
+ * This is a fixed shared-parameter model, not a random-effects or correlated-error model.
+ */
+export interface GrowthExperimentSet {
+  format: 'phage-explorer-growth';
+  version: 2;
+  name: string;
+  source: GrowthDataset['source'];
+  sharedParameters: { assumption: string; reference: string | null };
+  errorModel: 'independent-observations';
+  experiments: GrowthExperiment[];
+}
+export type GrowthInput = GrowthDataset | GrowthExperimentSet;
 export interface GrowthFitOptions {
   initial: Record<GrowthParameter, number>;
   freeParameters: GrowthParameter[];
@@ -53,6 +73,26 @@ export interface GrowthFitOptions {
 }
 export interface GrowthTrajectoryPoint {
   timeMin: number; bacteria: number; infected: number; phage: number; od: number;
+}
+export type GrowthResidual = GrowthObservation & {
+  predicted: number; standardizedResidual: number | null; likelihoodDeviance?: number; experimentId?: string;
+};
+export interface GrowthExperimentFit {
+  id: string;
+  name: string;
+  source: GrowthDataset['source'];
+  conditions: GrowthConditions;
+  objective: number;
+  observations: number;
+  censoredObservations: number;
+  quantifiedObservations: number;
+  quantifiedResidualSumSquares: number;
+  /** Descriptive sqrt(SSE / quantified count), with no per-experiment degrees-of-freedom allocation. */
+  quantifiedResidualRms: number | null;
+  fitAdequacy: 'acceptable' | 'poor' | 'no-quantified-observations';
+  solverDiscrepancySigma: number;
+  residuals: GrowthResidual[];
+  trajectory: GrowthTrajectoryPoint[];
 }
 export interface GrowthFitResult {
   parameters: Record<GrowthParameter, number>;
@@ -73,8 +113,10 @@ export interface GrowthFitResult {
   evaluations: number;
   rejectedEvaluations: number;
   starts: Array<{ objective: number | null; converged: boolean; parameters: Record<GrowthParameter, number> }>;
-  residuals: Array<GrowthObservation & { predicted: number; standardizedResidual: number | null; likelihoodDeviance?: number }>;
+  residuals: GrowthResidual[];
   trajectory: GrowthTrajectoryPoint[];
+  /** Joint fits retain every experiment's path; they have no pooled trajectory. */
+  experimentResults?: GrowthExperimentFit[];
   warnings: string[];
   /** Present only for censored fits; the total objective is not a residual chi-square statistic. */
   censoring?: {
@@ -84,6 +126,7 @@ export interface GrowthFitResult {
   };
 }
 export const GROWTH_LIMITS = { bytes: 2 * 1024 * 1024, observations: 256, minutes: 180, integrationSteps: 8000, fitSteps: 2000000 } as const;
+export const JOINT_GROWTH_LIMITS = { experiments: 12, observations: GROWTH_LIMITS.observations, bytes: GROWTH_LIMITS.bytes } as const;
 export const GROWTH_BOUNDS: Record<GrowthParameter, readonly [number, number]> = {
   adsorptionRate: [1e-12, 1e-7], latentPeriod: [1, 180], burstSize: [1, 1000],
 };
@@ -120,13 +163,16 @@ export function validateGrowthConditions(value: unknown): GrowthConditions {
     ...(initialInfected > 0 ? { initialInfected } : {}),
   };
 }
-export function validateGrowthDataset(value: unknown): GrowthDataset {
-  if (!object(value) || value.format !== 'phage-explorer-growth' || value.version !== 1 || !object(value.source)) throw new Error('Unsupported growth dataset format/version.');
-  keys(value, ['format', 'version', 'name', 'source', 'conditions', 'observations'], 'Growth dataset');
-  keys(value.source, ['kind', 'description', 'reference'], 'Growth source');
-  if (value.source.kind !== 'local' && value.source.kind !== 'demo') throw new Error('Growth source must be local or demo.');
-  if (!Array.isArray(value.observations) || value.observations.length < 6 || value.observations.length > GROWTH_LIMITS.observations) throw new Error('Growth data requires 6–256 observations, including replicates.');
-  const observations = value.observations.map((row, index): GrowthObservation => {
+function validateGrowthSource(value: unknown): GrowthDataset['source'] {
+  if (!object(value)) throw new Error('Explicit growth source is required.');
+  keys(value, ['kind', 'description', 'reference'], 'Growth source');
+  if (value.kind !== 'local' && value.kind !== 'demo') throw new Error('Growth source must be local or demo.');
+  return { kind: value.kind, description: text(value.description, 'Source description'),
+    reference: value.reference === null ? null : text(value.reference, 'Source reference') };
+}
+function validateGrowthObservations(value: unknown, minimum: number): GrowthObservation[] {
+  if (!Array.isArray(value) || value.length < minimum || value.length > GROWTH_LIMITS.observations) throw new Error(`Growth data requires ${minimum}–256 observations, including replicates.`);
+  return value.map((row, index): GrowthObservation => {
     if (!object(row)) throw new Error(`Observation ${index + 1} must be an object.`);
     keys(row, ['timeMin', 'type', 'value', 'sigma', ...('censoring' in row ? ['censoring'] : [])], `Observation ${index + 1}`);
     if (row.type !== 'PFU' && row.type !== 'CFU' && row.type !== 'OD') throw new Error('Measurement type must be PFU, CFU or OD; units cannot be guessed.');
@@ -137,15 +183,55 @@ export function validateGrowthDataset(value: unknown): GrowthDataset {
       sigma: number(row.sigma, 1e-6, row.type === 'OD' ? 10 : 5, 'Known observation SD (OD units or log10 count units)'),
       ...(row.censoring === 'left' ? { censoring: 'left' as const } : {}) };
   }).sort((a, b) => a.timeMin - b.timeMin);
+}
+export function validateGrowthDataset(value: unknown): GrowthDataset {
+  if (!object(value) || value.format !== 'phage-explorer-growth' || value.version !== 1 || !object(value.source)) throw new Error('Unsupported growth dataset format/version.');
+  keys(value, ['format', 'version', 'name', 'source', 'conditions', 'observations'], 'Growth dataset');
+  const source = validateGrowthSource(value.source), observations = validateGrowthObservations(value.observations, 6);
   if (new Set(observations.map(row => row.timeMin)).size < 3 || observations.at(-1)!.timeMin === 0) throw new Error('At least three distinct observation times are required.');
   const result: GrowthDataset = {
     format: 'phage-explorer-growth', version: 1, name: text(value.name, 'Dataset name'),
-    source: { kind: value.source.kind, description: text(value.source.description, 'Source description'),
-      reference: value.source.reference === null ? null : text(value.source.reference, 'Source reference') },
+    source,
     conditions: validateGrowthConditions(value.conditions), observations,
   };
   if (new TextEncoder().encode(JSON.stringify(result)).length > GROWTH_LIMITS.bytes) throw new Error('Growth dataset exceeds 2 MiB.');
   return result;
+}
+export function validateGrowthExperimentSet(value: unknown): GrowthExperimentSet {
+  if (!object(value) || value.format !== 'phage-explorer-growth' || value.version !== 2) throw new Error('Unsupported joint growth format/version.');
+  keys(value, ['format', 'version', 'name', 'source', 'sharedParameters', 'errorModel', 'experiments'], 'Joint growth dataset');
+  if (!object(value.sharedParameters)) throw new Error('State why adsorption rate, latent period and burst size can be shared across these experiments.');
+  keys(value.sharedParameters, ['assumption', 'reference'], 'Shared-parameter assumption');
+  if (value.errorModel !== 'independent-observations') throw new Error('Joint growth currently requires explicitly independent observations within and across experiments; different conditions do not establish independence.');
+  if (!Array.isArray(value.experiments) || value.experiments.length < 2 || value.experiments.length > JOINT_GROWTH_LIMITS.experiments) throw new Error('Joint growth requires 2–12 explicitly identified experiments.');
+  const source = validateGrowthSource(value.source), ids = new Set<string>();
+  const experiments = value.experiments.map((experiment): GrowthExperiment => {
+    if (!object(experiment)) throw new Error('Each growth experiment must be an object.');
+    keys(experiment, ['id', 'name', 'source', 'conditions', 'observations'], 'Growth experiment');
+    const id = text(experiment.id, 'Experiment ID');
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(id) || ids.has(id)) throw new Error('Experiment IDs must be unique, 1–64 letters/digits/dots/underscores/hyphens, starting with a letter or digit.');
+    ids.add(id);
+    const experimentSource = validateGrowthSource(experiment.source);
+    if (experimentSource.kind !== source.kind) throw new Error('All experiments and the combined source must consistently be local measurements or demo data; mixed provenance is unsupported.');
+    return { id, name: text(experiment.name, 'Experiment name'), source: experimentSource,
+      conditions: validateGrowthConditions(experiment.conditions), observations: validateGrowthObservations(experiment.observations, 1) };
+  });
+  const observations = experiments.flatMap(experiment => experiment.observations);
+  if (observations.length < 6 || observations.length > JOINT_GROWTH_LIMITS.observations) throw new Error('Joint growth requires 6–256 observations in total across all experiments.');
+  if (new Set(observations.map(row => row.timeMin)).size < 3) throw new Error('Joint growth requires at least three distinct observation times overall.');
+  const result: GrowthExperimentSet = { format: 'phage-explorer-growth', version: 2, name: text(value.name, 'Dataset name'), source,
+    sharedParameters: { assumption: text(value.sharedParameters.assumption, 'Shared-parameter assumption'),
+      reference: value.sharedParameters.reference === null ? null : text(value.sharedParameters.reference, 'Shared-parameter reference') },
+    errorModel: 'independent-observations', experiments };
+  if (new TextEncoder().encode(JSON.stringify(result)).length > GROWTH_LIMITS.bytes) throw new Error('Joint growth dataset exceeds 2 MiB.');
+  return result;
+}
+export function validateGrowthInput(value: unknown): GrowthInput {
+  return object(value) && value.version === 2 ? validateGrowthExperimentSet(value) : validateGrowthDataset(value);
+}
+/** Stable experiment order and within-experiment time order define the joint residual vector. */
+export function growthInputObservations(dataset: GrowthInput): GrowthObservation[] {
+  return dataset.version === 1 ? dataset.observations : dataset.experiments.flatMap(experiment => experiment.observations);
 }
 /** Numeric long-form CSV/TSV only; the file never supplies executable instructions. */
 export function parseGrowthData(content: string, name: string, conditions: GrowthConditions): GrowthDataset {
@@ -166,6 +252,12 @@ export function parseGrowthData(content: string, name: string, conditions: Growt
   });
   return validateGrowthDataset({ format: 'phage-explorer-growth', version: 1, name,
     source: { kind: 'local', description: name, reference: null }, conditions, observations });
+}
+/** The v1 CSV contract remains single-experiment; joint data supplies conditions and provenance in v2 JSON. */
+export function parseGrowthInput(content: string, name: string, conditions: GrowthConditions): GrowthInput {
+  if (new TextEncoder().encode(content).length > GROWTH_LIMITS.bytes) throw new Error('Growth input exceeds 2 MiB.');
+  const source = content.replace(/^\uFEFF/, '').trim();
+  return source.startsWith('{') ? validateGrowthInput(JSON.parse(source)) : parseGrowthData(content, name, conditions);
 }
 export function resolveGrowthOptions(value: unknown = {}): GrowthFitOptions {
   if (!object(value) || Object.keys(value).some(k => !['initial', 'freeParameters', 'seed', 'starts', 'maxIterations'].includes(k))) throw new Error('Unsupported fitting options.');
@@ -293,9 +385,12 @@ export function growthObservationResidual(row: GrowthObservation, predicted: num
 }
 
 /** Shared fit/profile likelihood, evaluated at the exact observation times. */
-export function growthResiduals(dataset: GrowthDataset, p: Record<GrowthParameter, number>, tolerance: number, budget?: IntegrationBudget): number[] {
-  const trajectory = simulateGrowth(p, dataset.conditions, dataset.observations.map(row => row.timeMin), tolerance, budget);
-  return dataset.observations.map((row, i) => growthObservationResidual(row, prediction(trajectory[i], row.type)));
+export function growthResiduals(dataset: GrowthInput, p: Record<GrowthParameter, number>, tolerance: number, budget?: IntegrationBudget): number[] {
+  const experiments = dataset.version === 1 ? [dataset] : dataset.experiments;
+  return experiments.flatMap(experiment => {
+    const trajectory = simulateGrowth(p, experiment.conditions, experiment.observations.map(row => row.timeMin), tolerance, budget);
+    return experiment.observations.map((row, i) => growthObservationResidual(row, prediction(trajectory[i], row.type)));
+  });
 }
 const squareSum = (v: number[]) => v.reduce((s, x) => s + x * x, 0);
 /** Pivoted small dense solve. Singular systems return null, never invented covariance. */
@@ -335,8 +430,9 @@ function eigenvalues(matrix: number[][]): number[] {
   return a.map((row, i) => Math.max(0, row[i])).sort((a, b) => b - a);
 }
 
-export function fitGrowthDataset(input: GrowthDataset, options: GrowthFitOptions, progress: (message: string) => void = () => {}, sharedBudget?: { steps: number }): GrowthFitResult {
-  const dataset = validateGrowthDataset(input), config = resolveGrowthOptions(options), names = config.freeParameters;
+export function fitGrowthDataset(input: GrowthInput, options: GrowthFitOptions, progress: (message: string) => void = () => {}, sharedBudget?: { steps: number }): GrowthFitResult {
+  const dataset = validateGrowthInput(input), config = resolveGrowthOptions(options), names = config.freeParameters;
+  const observations = growthInputObservations(dataset);
   const n = names.length, lower = names.map(k => Math.log(GROWTH_BOUNDS[k][0])), upper = names.map(k => Math.log(GROWTH_BOUNDS[k][1]));
   const clip = (v: number[]) => v.map((x, i) => Math.max(lower[i], Math.min(upper[i], x)));
   const decode = (v: number[]) => ({ ...config.initial, ...Object.fromEntries(names.map((key, i) =>
@@ -406,9 +502,9 @@ export function fitGrowthDataset(input: GrowthDataset, options: GrowthFitOptions
   const refined = growthResiduals(dataset, parameters, 1e-7, budget);
   const solverDiscrepancySigma = Math.max(...best.r.map((x, i) => Math.abs(x - refined[i])));
   const objective = squareSum(refined);
-  const degreesOfFreedom = dataset.observations.length - n;
-  const quantified = dataset.observations.flatMap((row, i) => row.censoring === 'left' ? [] : [i]);
-  const censoredObservations = dataset.observations.length - quantified.length;
+  const degreesOfFreedom = observations.length - n;
+  const quantified = observations.flatMap((row, i) => row.censoring === 'left' ? [] : [i]);
+  const censoredObservations = observations.length - quantified.length;
   let censoring: GrowthFitResult['censoring'];
   if (censoredObservations) {
     // The transformed censored residuals are useful for minimization, but their
@@ -427,7 +523,7 @@ export function fitGrowthDataset(input: GrowthDataset, options: GrowthFitOptions
     'Observation errors are independent Gaussian with the supplied SDs: log10 PFU/CFU, linear OD. Censored counts, correlated time-series errors and unknown error scales are unsupported.',
     'Intervals are local 95% Gaussian/Wald approximations in log parameters using inverse JᵀJ and known observation SDs. They are not bootstrap or Bayesian credible intervals, and do not establish global identifiability.',
   ];
-  if (dataset.conditions.initialInfected) {
+  if (dataset.version === 1 ? dataset.conditions.initialInfected : dataset.experiments.some(experiment => experiment.conditions.initialInfected)) {
     warnings.push('The supplied initially infected cohort enters stage 1 at time zero. Its infection age and concentration are fixed, independently supplied assumptions; no age distribution or MOI conversion is inferred. Susceptible cells exclude this cohort, PFU excludes intracellular particles, and OD includes intact infected cells. Uncertainty in the initial cohort is not propagated.');
   }
   if (censoring) {
@@ -436,12 +532,41 @@ export function fitGrowthDataset(input: GrowthDataset, options: GrowthFitOptions
     warnings.push('The objective combines squared quantified residuals and -2 log probabilities of censoring events. Total observations minus fitted parameters is only a count, not a chi-square calibration of this mixed objective. Quantified-observation diagnostics are reported separately.');
     warnings.push('Sensitivity and numerical cross-checks use the square-root likelihood-deviance residuals, not standardized concentration residuals for censored rows. They are local numerical diagnostics, not Fisher information or proof of identifiability.');
   }
+  let experimentResults: GrowthExperimentFit[] | undefined;
+  if (dataset.version === 2) {
+    let offset = 0;
+    experimentResults = dataset.experiments.map(experiment => {
+      const values = refined.slice(offset, offset + experiment.observations.length);
+      const coarse = best.r.slice(offset, offset + experiment.observations.length);
+      offset += experiment.observations.length;
+      const exact = values.filter((_, i) => experiment.observations[i].censoring !== 'left');
+      const quantifiedResidualSumSquares = squareSum(exact);
+      const quantifiedResidualRms = exact.length ? Math.sqrt(quantifiedResidualSumSquares / exact.length) : null;
+      const sampled = simulateGrowth(parameters, experiment.conditions, experiment.observations.map(row => row.timeMin), 1e-7, budget);
+      const lastTime = experiment.observations.at(-1)!.timeMin;
+      return { id: experiment.id, name: experiment.name, source: experiment.source, conditions: experiment.conditions,
+        objective: squareSum(values), observations: values.length, censoredObservations: values.length - exact.length,
+        quantifiedObservations: exact.length, quantifiedResidualSumSquares, quantifiedResidualRms,
+        fitAdequacy: quantifiedResidualRms === null ? 'no-quantified-observations' : quantifiedResidualRms > 2 ? 'poor' : 'acceptable',
+        solverDiscrepancySigma: Math.max(...coarse.map((value, i) => Math.abs(value - values[i]))),
+        residuals: experiment.observations.map((row, i) => ({ ...row, experimentId: experiment.id,
+          predicted: prediction(sampled[i], row.type), standardizedResidual: row.censoring === 'left' ? null : values[i],
+          ...(row.censoring === 'left' ? { likelihoodDeviance: values[i] * values[i] } : {}) })),
+        trajectory: simulateGrowth(parameters, experiment.conditions, Array.from({ length: 161 }, (_, i) => lastTime * i / 160), 1e-7, budget) };
+    });
+    warnings.push('All experiments share one adsorption rate, mean latent period and burst size, conditional on the supplied scientific justification. Different initial conditions or growth/decay rates do not establish that these biological parameters are invariant. No between-experiment random effects or condition-dependent parameters are estimated.');
+    warnings.push('Observation errors must be independent both within and across experiments, with supplied known SDs. Distinct experiment IDs or different conditions do not make technical replicates or correlated time-series errors independent; correlated datasets must not be analyzed with this likelihood. Fixed conditions and their measurement uncertainty are not fitted or propagated.');
+    warnings.push('The joint objective is the sum of all per-observation likelihood contributions, not an average of experiment fits. The integration budget is shared across all experiments and refits. Each experiment has its own predicted trajectory; no pooled trajectory exists.');
+    warnings.push('Per-experiment quantified residual RMS is sqrt(sum of squared standardized residuals / quantified count). RMS above 2 is a descriptive model/noise inadequacy screen that withholds calibrated intervals, not a separately calibrated chi-square test; shared fitted parameters are not allocated per-experiment degrees of freedom.');
+    for (const experiment of experimentResults) if (experiment.fitAdequacy === 'poor') warnings.push(`Experiment ${experiment.id} has quantified residual RMS above 2; its disagreement is not hidden by the pooled fit.`);
+  }
+  const poorExperiment = experimentResults?.some(experiment => experiment.fitAdequacy === 'poor');
   const competing = starts.some(s => Number.isFinite(s.cost) && s.cost - best.cost < 3.841459 && s.v.some((x, i) => Math.abs(x - best.v[i]) > Math.log(2)));
   const atBound = best.v.some((value, index) => value - lower[index] < 1e-6 || upper[index] - value < 1e-6);
   const unresolved = !best.converged ? 'Optimizer did not converge.' : atBound ? 'Best fit touches a parameter bound; unconstrained local confidence intervals are not supported.' : sensitivityRank < n ? 'Sensitivity matrix is rank deficient: fitted parameters cannot be separated locally.'
     : sensitivityCondition! > 1e5 ? 'Sensitivity matrix is ill-conditioned.' : solverDiscrepancySigma > 0.02 ? 'Numerical integration error is material relative to observation noise.'
       : (censoring ? censoring.quantifiedDegreesOfFreedom > 0 && censoring.quantifiedResidualSumSquares / censoring.quantifiedDegreesOfFreedom > 4 : objective / degreesOfFreedom > 4)
-        ? 'Residuals are too large for the declared observation error/model.' : competing ? 'Multiple starts found substantially different parameters with comparable likelihood.' : '';
+        ? 'Residuals are too large for the declared observation error/model.' : poorExperiment ? 'At least one experiment has excessive quantified residual RMS for the declared shared model/noise.' : competing ? 'Multiple starts found substantially different parameters with comparable likelihood.' : '';
   if (unresolved) warnings.push(unresolved);
   const estimates = Object.fromEntries(GROWTH_PARAMETERS.map(key => {
     const index = names.indexOf(key), value = parameters[key];
@@ -457,15 +582,19 @@ export function fitGrowthDataset(input: GrowthDataset, options: GrowthFitOptions
     return [key, { value, status: interval95 ? 'locally-estimable' : 'unresolved', interval95,
       reason: reason || 'Local approximation conditional on the supplied model, fixed inputs and observation SDs.' }];
   })) as GrowthFitResult['estimates'];
-  const sampled = simulateGrowth(parameters, dataset.conditions, dataset.observations.map(row => row.timeMin), 1e-7, budget);
-  const lastTime = dataset.observations.at(-1)!.timeMin;
-  const trajectory = simulateGrowth(parameters, dataset.conditions, Array.from({ length: 161 }, (_, i) => lastTime * i / 160), 1e-7, budget);
+  // Preserve the single-dataset solve order and output byte-for-byte. Joint fits
+  // never stitch different initial conditions into a scientifically fictitious path.
+  const sampled = dataset.version === 1 ? simulateGrowth(parameters, dataset.conditions, dataset.observations.map(row => row.timeMin), 1e-7, budget) : [];
+  const trajectory = dataset.version === 1 ? simulateGrowth(parameters, dataset.conditions,
+    Array.from({ length: 161 }, (_, i) => dataset.observations.at(-1)!.timeMin * i / 160), 1e-7, budget) : [];
+  const residuals: GrowthResidual[] = experimentResults ? experimentResults.flatMap(experiment => experiment.residuals)
+    : observations.map((row, i) => ({ ...row, predicted: prediction(sampled[i], row.type),
+      standardizedResidual: row.censoring === 'left' ? null : refined[i],
+      ...(row.censoring === 'left' ? { likelihoodDeviance: refined[i] * refined[i] } : {}) }));
   return { parameters, estimates, objective, degreesOfFreedom, converged: best.converged, termination: best.termination,
     sensitivityRank, sensitivityCondition, singularValues, solverDiscrepancySigma, evaluations, rejectedEvaluations,
     starts: starts.map(s => ({ objective: Number.isFinite(s.cost) ? s.cost : null, converged: s.converged, parameters: decode(s.v) })),
-    residuals: dataset.observations.map((row, i) => ({ ...row, predicted: prediction(sampled[i], row.type),
-      standardizedResidual: row.censoring === 'left' ? null : refined[i],
-      ...(row.censoring === 'left' ? { likelihoodDeviance: refined[i] * refined[i] } : {}) })), trajectory, warnings,
+    residuals, trajectory, warnings, ...(experimentResults ? { experimentResults } : {}),
     ...(censoring ? { censoring } : {}) };
 }
 
@@ -481,8 +610,16 @@ const CENSORED_COHORT_GROWTH_METHOD = { ...CENSORED_GROWTH_METHOD, version: '4',
   implementation: 'Erlang infection chain with an explicit stage-1 initial infected cohort; adaptive RK4 step-doubling; bounded multistart damped likelihood minimization in log parameters; explicit left-censored log-count Gaussian probabilities; no censored Wald intervals' };
 const COHORT_GROWTH_REFERENCE = { id: 'infection-stage-model', version: '2',
   description: 'dB=mu B-k BP; dI1=k BP-m I1/L; dIj=m(Ij-1-Ij)/L; dP=b m Im/L-k BP-delta P. I1(0)=supplied initialInfected cells/mL; all later infected stages start at zero. B(0) is susceptible cells only; P(0) is extracellular infectious phage only. The cohort is freshly infected at time zero; its known concentration is not inferred from MOI and its uncertainty is not propagated.' };
+export const JOINT_GROWTH_METHOD = { id: 'joint-mechanistic-growth-fit', version: '1',
+  implementation: 'Independent supplied experiments with shared adsorption/latency/burst; separate fixed conditions and Erlang ODE paths; summed known-SD exact/left-censored Gaussian likelihood; common bounded multistart optimizer and budget; stacked sensitivity and per-experiment residual checks' };
+const JOINT_GROWTH_REFERENCE = { id: 'joint-growth-likelihood', version: '1',
+  description: 'Independent-observation likelihood is the product over experiments and observations; its -2 log likelihood is the sum of known-SD squared exact residuals and -2 log Gaussian CDF censoring probabilities. Conditions remain experiment-specific; adsorption rate, latent period and burst size are shared only by explicit user assumption. Local information for fully quantified observations uses the stacked Jacobian. Per-experiment RMS is descriptive, with no allocated residual degrees of freedom. Raue et al. (2009), doi:10.1093/bioinformatics/btp358, parameter estimation and profile likelihood; fixed known SDs only.' };
+const JOINT_OBSERVATION_REFERENCE = { id: 'joint-growth-observation-model', version: '1',
+  description: 'Known independent Gaussian SDs in linear OD/log10 counts. Exact rows contribute squared standardized residuals; left-censored PFU/CFU rows contribute -2 log Phi((log10(limit)-log10(prediction))/sigma). Positive fixed assay limits are not imputed concentrations. Any censored row withholds local Wald intervals; fully quantified fits retain the known-SD local approximation. DLMF 7.6.2/7.9.1; USGS OFR 2012-1181 section 3.1.' };
 /** Initially uninfected inputs retain their original v1/v2 identities and replay semantics. */
-export function growthFitContract(dataset: GrowthDataset): { method: typeof GROWTH_METHOD; references: typeof GROWTH_REFERENCES } {
+export function growthFitContract(dataset: GrowthInput): { method: typeof GROWTH_METHOD; references: typeof GROWTH_REFERENCES } {
+  if (dataset.version === 2) return { method: JOINT_GROWTH_METHOD,
+    references: [COHORT_GROWTH_REFERENCE, JOINT_OBSERVATION_REFERENCE, JOINT_GROWTH_REFERENCE] };
   const censored = dataset.observations.some(row => row.censoring === 'left');
   if (dataset.conditions.initialInfected) return {
     method: censored ? CENSORED_COHORT_GROWTH_METHOD : COHORT_GROWTH_METHOD,
@@ -491,15 +628,15 @@ export function growthFitContract(dataset: GrowthDataset): { method: typeof GROW
   return censored ? { method: CENSORED_GROWTH_METHOD, references: CENSORED_GROWTH_REFERENCES }
     : { method: GROWTH_METHOD, references: GROWTH_REFERENCES };
 }
-export async function createGrowthRecord(dataset: GrowthDataset, options: GrowthFitOptions, result: GrowthFitResult): Promise<AnalysisRecord> {
-  const data = validateGrowthDataset(dataset), config = resolveGrowthOptions(options);
+export async function createGrowthRecord(dataset: GrowthInput, options: GrowthFitOptions, result: GrowthFitResult): Promise<AnalysisRecord> {
+  const data = validateGrowthInput(dataset), config = resolveGrowthOptions(options), observations = growthInputObservations(data);
   const contract = growthFitContract(data);
-  const coverage = { available: data.observations.length, total: data.observations.length, unit: 'records' as const };
+  const coverage = { available: observations.length, total: observations.length, unit: 'records' as const };
   const field = (label: string, value: unknown) => data.source.kind === 'demo'
     ? { label, value: analysisJson(value), kind: 'demo' as const, units: 'records' as const, coverage, limitations: result.warnings,
       assumptions: ['Explicit synthetic input; parameter recovery does not validate the model for experimental data.'] }
     : { label, value: analysisJson(value), kind: 'fitted-estimate' as const, units: 'records' as const, coverage, limitations: result.warnings,
-      fit: { dataInput: 'growthData', objective: !data.observations.some(row => row.censoring === 'left')
+      fit: { dataInput: 'growthData', objective: !observations.some(row => row.censoring === 'left')
         ? 'Weighted sum of squared log10 count/linear OD residuals under known observation SDs.'
         : 'Minus twice the known-SD Gaussian log likelihood, omitting parameter-independent exact-observation constants; left-censored log-counts contribute Gaussian CDF probabilities.', uncertainty: { kind: 'not-estimated' as const } } };
   // Parameter-specific interval status is in estimates. No scalar interval is assigned to the aggregate record field.
@@ -508,14 +645,15 @@ export async function createGrowthRecord(dataset: GrowthDataset, options: Growth
     fields: { estimates: field('Conditional parameter estimates and individual interval availability', result.estimates),
       fit: field('Numerical fit, trajectories, residuals and identifiability diagnostics', result) } });
 }
-export async function replayGrowthRecord(content: string, progress?: (message: string) => void): Promise<{ dataset: GrowthDataset; options: GrowthFitOptions; result: GrowthFitResult; record: AnalysisRecord }> {
-  const saved = await parseAnalysisRecord(content, { methodId: GROWTH_METHOD.id });
+export async function replayGrowthRecord(content: string, progress?: (message: string) => void): Promise<{ dataset: GrowthInput; options: GrowthFitOptions; result: GrowthFitResult; record: AnalysisRecord }> {
+  const saved = await parseAnalysisRecord(content);
+  if (![GROWTH_METHOD.id, JOINT_GROWTH_METHOD.id].includes(saved.method.id)) throw new Error('Unsupported growth-fit method.');
   if (saved.inputs.length !== 1 || saved.inputs[0].id !== 'growthData') throw new Error('Growth model, reference or input contract differs.');
-  const dataset = validateGrowthDataset(saved.inputs[0].data), options = resolveGrowthOptions(saved.parameters);
+  const dataset = validateGrowthInput(saved.inputs[0].data), options = resolveGrowthOptions(saved.parameters);
   const contract = growthFitContract(dataset);
-  if (saved.method.version !== contract.method.version || saved.method.implementation !== contract.method.implementation ||
+  if (saved.method.id !== contract.method.id || saved.method.version !== contract.method.version || saved.method.implementation !== contract.method.implementation ||
     JSON.stringify(analysisJson(saved.references)) !== JSON.stringify(analysisJson(contract.references))) throw new Error('Growth model, reference or input contract differs.');
   const result = fitGrowthDataset(dataset, options, progress), record = await createGrowthRecord(dataset, options, result);
-  if (record.resultId !== saved.resultId) throw new Error('Fresh growth fit differs from the saved result; the saved output was not installed.');
+  if (record.resultId !== saved.resultId || dataset.version === 2 && serializeAnalysisRecord(record) !== serializeAnalysisRecord(saved)) throw new Error('Fresh growth fit differs from the saved result; the saved output was not installed.');
   return { dataset, options, result, record };
 }

@@ -476,6 +476,7 @@ describe('independently supplied initial infected cohorts', () => {
     assert.equal(record.method.version, '3');
     assert.equal(record.references[0].version, '2');
     const replay = await replayGrowthRecord(serializeAnalysisRecord(record));
+    assert.ok(replay.dataset.version === 1);
     assert.equal(replay.dataset.conditions.initialInfected, 200000);
     assert.equal(replay.record.resultId, record.resultId);
     const changed = await createAnalysisRecord({ ...record, inputs: record.inputs.map(({ sha256: _sha, ...input }) => ({
