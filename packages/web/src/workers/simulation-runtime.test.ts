@@ -5,8 +5,9 @@ import { describe, it } from 'bun:test';
 import type { PhageFull } from '../../../core/src/types';
 import assert from 'node:assert/strict';
 import type { Simulation, SimState, PlaqueAutomataState } from './types';
-import { createSimulationAPI, getSimulationRandomState, MAX_SIMULATION_BATCH_STEPS, createSimulationExperimentRecord,
-  getSimulationExperimentStepLimit, parseSimulationExperiment, type SeededSimState } from './simulation-runtime';
+import { createSimulationAPI, MAX_SIMULATION_BATCH_STEPS } from './simulation-runtime';
+import { getSimulationRandomState, createSimulationExperimentRecord,
+  getSimulationExperimentStepLimit, parseSimulationExperiment, type SeededSimState } from '../../../core/src/simulation-experiment';
 
 // Deliberately mutating model: tests must protect checkpoints even when a core
 // implementation changes its arrays in place. Numeric draws are checked against

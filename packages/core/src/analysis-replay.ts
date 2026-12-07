@@ -36,7 +36,10 @@ export async function replayAnalysisRecord(
   let fresh: AnalysisRecord;
   let table: ((record: AnalysisRecord) => string) | undefined;
   let fasta: ((record: AnalysisRecord) => string) | undefined;
-  if (saved.method.id === 'genbank-codon-reference') {
+  if (saved.method.id.startsWith('simulation-')) {
+    const { replaySimulationExperiment } = await import('./simulation-experiment');
+    fresh = (await replaySimulationExperiment(content)).record;
+  } else if (saved.method.id === 'genbank-codon-reference') {
     const { replayCodonReferenceCorpus } = await import('./analysis/codon-reference-corpus');
     fresh = (await replayCodonReferenceCorpus(content)).record;
   } else if (saved.method.id === 'annotated-codon-bias') {

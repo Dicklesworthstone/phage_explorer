@@ -55,7 +55,7 @@ export function ResearchExperimentPanel({ disabled = false, workflowActions = []
   return <section aria-label="Standalone experiments" style={{ border: '1px solid var(--color-border)', padding: '.75rem',
     display: 'grid', gap: '.5rem', minWidth: 0, overflowWrap: 'anywhere' }}>
     <h4>Open a standalone experiment</h4>
-    <p>Open an analysis JSON exported by the terminal or any research panel. Inspect its captured inputs and result fields, then explicitly
+      <p>Open an analysis JSON exported by the terminal, a research panel or an interactive simulation. Inspect its captured inputs and result fields, then explicitly
       recompute it with the same method. The file stays local and the explorer selection and command workflow stay unchanged.</p>
     <label>Open standalone experiment JSON (up to 10 MiB)
       <input type="file" accept=".json,application/json" disabled={locked} onChange={event => {

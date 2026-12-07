@@ -1022,6 +1022,24 @@ eight-genotype equation, uncertainty assumptions and commands.
 
 The Simulation Hub (`Shift+S`) provides interactive models of phage biology with adjustable parameters and real-time visualization.
 
+Exported browser simulation experiments can also be opened in the research
+workspace or terminal for standalone verification, and added as captured steps to
+mixed analysis workflows. All seven models replay from their embedded inputs,
+complete initialization parameters, seed and accepted step deltas. No catalog,
+network lookup or matching current selection is required. Exact CDS and genome
+inputs remain embedded for ribosome traffic and lysogeny. Replay reconstructs the
+initial state and every step, then checks the complete final state and evidence;
+saved state is never installed as an unchecked starting point.
+
+```bash
+bun run workflow replay-experiment --input simulation-packaging-motor.json \
+  --output verified-motor.json
+```
+
+Simulation projections currently use JSON so typed-array checkpoints, model
+units and assumptions remain intact. Cancellation retains previously accepted
+work. Numerical agreement demonstrates reproducibility, not biological validity.
+
 ### 1. Lysogeny Decision Circuit
 
 Open the Simulation Hub after selecting a genome. The browser and terminal

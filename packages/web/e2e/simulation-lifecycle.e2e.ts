@@ -33,7 +33,7 @@ test('seeded simulations survive worker replacement, reset, parameter edits and 
           import { ScrollProvider } from './providers';
           import { getOrchestrator } from './workers/ComputeOrchestrator';
           import { SimulationSession } from './hooks/SimulationSession';
-          import { simulationStateJson } from './workers/simulation-runtime';
+          import { simulationStateJson } from '@phage-explorer/core';
           import './styles/index.css';
           usePhageStore.setState({ currentPhage: null });
           // Exercise the actual model registry, Comlink transport and fresh workers.

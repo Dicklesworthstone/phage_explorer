@@ -4,7 +4,8 @@ import assert from 'node:assert/strict';
 import { analysisJson, createAnalysisRecord, parseAnalysisRecord, serializeAnalysisRecord, ribosomeTrafficSimulation, SPEED_OPTIONS, makeLysogenySimulation,
   type PhageFull, type AnalysisRecord, type LysogenyCircuitState, type RibosomeTrafficState, type ResistanceCocktailState, type PackagingMotorState } from '@phage-explorer/core';
 import type { Simulation, SimState, PlaqueAutomataState, SimInitParams } from '../workers/types';
-import { createSimulationAPI, getSimulationRandomState, MAX_SIMULATION_EXPERIMENT_STEPS, simulationStateJson } from '../workers/simulation-runtime';
+import { createSimulationAPI } from '../workers/simulation-runtime';
+import { getSimulationRandomState, MAX_SIMULATION_EXPERIMENT_STEPS, simulationStateJson } from '../../../core/src/simulation-experiment';
 import { SimulationSession, loadSequenceSimulationInput, type SimulationInput } from './SimulationSession';
 
 function deferred<T>() {

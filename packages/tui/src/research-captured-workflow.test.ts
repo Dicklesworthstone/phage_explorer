@@ -54,6 +54,39 @@ function deferred<T>() {
 }
 
 describe('composable captured experiments', () => {
+  it('replays seeded browser simulation exports in native standalone and complete workflow workers', async () => {
+    const { createSimulationAPI } = await import('../../web/src/workers/simulation-runtime');
+    const { getAllSimulations } = await import('../../core/src/simulation-implementations');
+    const { createSimulationExperimentRecord } = await import('../../core/src/simulation-experiment');
+    const api = createSimulationAPI(getAllSimulations());
+    const records: AnalysisRecord[] = [];
+    for (const simId of ['plaque-automata', 'packaging-motor'] as const) {
+      const initial = await api.init({ simId, seed: 17 }), stepDeltas = [.25, .5, 1];
+      let state = initial;
+      for (const dt of stepDeltas) state = await api.step({ state, dt });
+      records.push(await createSimulationExperimentRecord({ simId, phage: null, seed: 17,
+        parameters: initial.params, stepDeltas, initialState: initial, finalState: state }));
+    }
+    const content = serializeCommandPlan({ format: 'phage-explorer-command-plan', version: 1,
+      name: 'Portable stochastic and motor runs', context: { bundle: null },
+      commands: records.map(record => ({ actionId, parameters: { recordJson: serializeAnalysisRecord(record) } })) });
+    const browser = await executeResearchRequest({ type: 'plan-record', content });
+    const native = await runTerminalResearchWorker({ type: 'record', content, captureResults: true }, signal());
+    if (browser.type !== 'plan-recorded' || native.type !== 'recorded') throw new Error('Expected complete simulation recordings.');
+    assert.equal(browser.result.tapeJson, native.tapeJson);
+    assert.equal(browser.result.allResultsJson, native.allResultsJson);
+    const archive = await parseWorkflowResults(native.allResultsJson!);
+    assert.deepEqual(archive.records, records);
+    assert.equal(archive.records[1].fields.finalState.kind, 'simulation');
+    assert.equal((archive.records[1].fields.finalState.value as { time: number }).time, 1.75);
+    const checked = await runTerminalResearchWorker({ type: 'replay-results', content: native.allResultsJson! }, signal());
+    if (checked.type !== 'results-replayed') throw new Error('Expected verified simulation results.');
+    assert.equal(checked.archiveJson, native.allResultsJson);
+    const standalone = await runTerminalResearchWorker({ type: 'replay-experiment', content: serializeAnalysisRecord(records[0]), outputFormat: 'json' }, signal());
+    assert.equal(standalone.type, 'experiment-replayed');
+    if (standalone.type === 'experiment-replayed') assert.equal(standalone.exportText, serializeAnalysisRecord(records[0]));
+  }, 30000);
+
   it('carries region coordinates, dated-tree skyline and growth uncertainty through complete browser/native archives', async () => {
     const { createRegionComparisonExperiment } = await import('../../comparison/src/region-comparison-experiment');
     const { createDatedTreeRecord, fitDatedTree } = await import('../../core/src/analysis/strict-clock');

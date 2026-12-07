@@ -4,7 +4,8 @@ import type { PhageRepository } from '../db';
 import type { ComputeOrchestrator } from '../workers/ComputeOrchestrator';
 import type { SimParameter, SimState, SimulationId } from '../workers/types';
 import { getSimulationRandomState, createSimulationExperimentRecord, parseSimulationExperiment,
-  simulationStateJson, getSimulationExperimentStepLimit } from '../workers/simulation-runtime';
+  simulationStateJson, getSimulationExperimentStepLimit, validateSimulationParameter,
+  validateSimulationReplayParameters } from '../../../core/src/simulation-experiment';
 
 type Parameters = Record<string, number | boolean | string>;
 type Backend = Pick<ComputeOrchestrator, 'initSimulation' | 'stepSimulation' | 'getSimulationMetadata'>;
@@ -51,21 +52,6 @@ export interface SimulationSnapshot {
   completedSteps: number;
   replayProgress: { current: number; total: number } | null;
   replayMessage: string | null;
-}
-
-/** Parameter changes rebuild initial conditions, rather than relabel an old state. */
-export function validateSimulationParameter(parameter: SimParameter | undefined, value: unknown): void {
-  if (!parameter) throw new Error('Unknown simulation parameter.');
-  if (parameter.type === 'number') {
-    if (typeof value !== 'number' || !Number.isFinite(value) ||
-      parameter.min !== undefined && value < parameter.min || parameter.max !== undefined && value > parameter.max) {
-      throw new Error(`${parameter.label} must be a finite number within its supported range.`);
-    }
-  } else if (parameter.type === 'boolean') {
-    if (typeof value !== 'boolean') throw new Error(`${parameter.label} must be a boolean.`);
-  } else if (!parameter.options?.some(option => option.value === value)) {
-    throw new Error(`${parameter.label} must be one of the supported options.`);
-  }
 }
 
 export class SimulationSession {
@@ -317,14 +303,7 @@ export class SimulationSession {
       if (!this.current(operation)) return;
       // Recorded initialization parameters are complete. Only a value derived
       // from this exact phage may fall outside an interactive control's range.
-      for (const parameter of metadata.parameters) {
-        if (!Object.hasOwn(saved.parameters, parameter.id)) throw new Error(`Missing simulation parameter: ${parameter.id}`);
-      }
-      const derived = this.resolvedDefaults(input);
-      for (const [id, value] of Object.entries(saved.parameters)) {
-        if (Object.hasOwn(derived, id) && derived[id] === value) continue;
-        validateSimulationParameter(metadata.parameters.find(parameter => parameter.id === id), value);
-      }
+      validateSimulationReplayParameters(metadata.parameters, saved.parameters, this.resolvedDefaults(input));
       if (!this.current(operation)) return;
       phase = 'initialize replay';
       const initial = await backend.initSimulation({ simId: this.simId, params: saved.parameters,
@@ -349,7 +328,9 @@ export class SimulationSession {
       const fresh = await createSimulationExperimentRecord({ simId: this.simId, ...input, seed: saved.seed,
         parameters: saved.parameters, stepDeltas: saved.stepDeltas, initialState: initial, finalState: state });
       if (!this.current(operation)) return;
-      if (fresh.resultId !== saved.record.resultId) throw new Error('Fresh simulation result or evidence differs from the saved experiment.');
+      if (serializeAnalysisRecord(fresh) !== serializeAnalysisRecord(saved.record)) {
+        throw new Error('Fresh simulation result or evidence differs from the saved experiment.');
+      }
       this.initialState = structuredClone(initial);
       this.initialParameters = structuredClone(saved.parameters);
       this.overrides = { ...saved.parameters };

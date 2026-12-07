@@ -252,6 +252,8 @@ export default function SimulationView({ repository = null }: { repository?: Pha
                 }
               }
             }}>Export simulation experiment</button>
+            <p>Open this export in the research workspace to verify or compose it with other experiments.
+              Standalone replay uses the captured inputs and seed, without requiring the same explorer selection.</p>
             <label htmlFor="simulation-experiment">Restore and verify simulation experiment (.json)</label>
             <input id="simulation-experiment" type="file" accept=".json,application/json" disabled={isLoading}
               onChange={event => {

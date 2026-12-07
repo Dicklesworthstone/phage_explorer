@@ -59,6 +59,36 @@ async function excisionRecord() {
 }
 
 describe('standalone browser experiment execution', () => {
+  it('verifies a browser simulation export in the standalone worker without ambient selection', async () => {
+    const { createSimulationAPI } = await import('./simulation-runtime');
+    const { getAllSimulations } = await import('../../../core/src/simulation-implementations');
+    const { createSimulationExperimentRecord } = await import('../../../core/src/simulation-experiment');
+    const api = createSimulationAPI(getAllSimulations());
+    const initial = await api.init({ simId: 'packaging-motor', seed: 19 });
+    const final = await api.step({ state: initial, dt: .25 });
+    const record = await createSimulationExperimentRecord({ simId: 'packaging-motor', phage: null, seed: 19,
+      parameters: initial.params, stepDeltas: [.25], initialState: initial, finalState: final });
+    const session = new ResearchExperimentSession(() => new Worker(new URL('./research-workflow.worker.ts', import.meta.url),
+      { type: 'module' }) as unknown as ResearchExperimentWorker);
+    session.activate();
+    try {
+      const original = '\uFEFF\r\n' + JSON.stringify(record, null, 2);
+      expect(await session.openText(original, 'Captured motor simulation')).toBe(true);
+      expect(session.getSnapshot().document?.verified).toBeNull();
+      expect(await session.export('original')).toBe(original);
+      expect(await session.verify()).toBe(true);
+      expect(session.getSnapshot().document?.verified?.record).toEqual(record);
+      expect(session.getSnapshot().document?.verified?.formats).toEqual(['json']);
+      expect(await session.export('json')).toBe(serializeAnalysisRecord(record));
+      const altered = structuredClone(record);
+      (altered.fields.finalState.value as { time: number }).time = 900;
+      expect(await session.openText(serializeAnalysisRecord(await createAnalysisRecord(altered)))).toBe(true);
+      expect(await session.verify()).toBe(false);
+      expect(session.getSnapshot().error).toMatch(/differs/);
+      expect(session.getSnapshot().document?.verified).toBeNull();
+    } finally { session.deactivate(); }
+  }, 30000);
+
   it('reopens annotated CDS and recoded consequences through real workers with exact sources and verified tables', async () => {
     const { createGenomeCdsExperiment, exportGenomeCdsTable } = await import('../../../core/src/genome-cds-export');
     const { createCdsConsequenceExperiment, exportCdsConsequenceTable } = await import('../../../core/src/analysis/cds-consequences');
