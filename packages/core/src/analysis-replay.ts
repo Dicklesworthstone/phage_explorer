@@ -43,6 +43,10 @@ export async function replayAnalysisRecord(
     const { replaySequenceLogoRecord, exportSequenceLogoTsv } = await import('./analysis/sequence-logo');
     fresh = (await replaySequenceLogoRecord(content)).record;
     table = exportSequenceLogoTsv;
+  } else if (saved.method.id === 'genomic-signature-neighborhood') {
+    const { replaySignatureNeighborhoodRecord, exportSignatureNeighborhoodTsv } = await import('./analysis/pca');
+    fresh = await replaySignatureNeighborhoodRecord(content);
+    table = exportSignatureNeighborhoodTsv;
   } else if (saved.method.id === 'genbank-codon-reference') {
     const { replayCodonReferenceCorpus } = await import('./analysis/codon-reference-corpus');
     fresh = (await replayCodonReferenceCorpus(content)).record;

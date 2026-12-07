@@ -10,7 +10,7 @@
 
 import type { KmerVector } from './kmer-frequencies';
 import { euclideanDistance, indexToKmer } from './kmer-frequencies';
-import { analysisJson, createAnalysisRecord, type AnalysisRecord } from '../analysis-result';
+import { analysisJson, createAnalysisRecord, parseAnalysisRecord, serializeAnalysisRecord, type AnalysisRecord } from '../analysis-result';
 
 // ============================================================================
 // WASM PCA Loader (best-effort, sync callers)
@@ -305,6 +305,13 @@ export interface SignatureSource {
   sequenceSha256: string;
 }
 
+export const SIGNATURE_NEIGHBORHOOD_METHOD = {
+  id: 'genomic-signature-neighborhood', version: '1', implementation: 'Euclidean distance on accepted normalized frequency vectors',
+} as const;
+export const SIGNATURE_NEIGHBORHOOD_REPLAY_LIMITS = {
+  genomes: 10000, matrixElements: PCA_ELEMENT_LIMIT, labelCharacters: 10000, bytes: 10 * 1024 * 1024,
+} as const;
+
 /** Compare original signatures rather than a lossy display projection. Centering
  * does not change Euclidean distances, but dropping principal components does.
  * Distances describe sequence composition, not function, ancestry or likelihood.
@@ -395,7 +402,7 @@ export async function createSignatureNeighborhoodRecord(
     'Genomes without counted k-mers are excluded; absence of a neighbor does not imply biological dissimilarity.',
   ];
   return createAnalysisRecord({
-    method: { id: 'genomic-signature-neighborhood', version: '1', implementation: 'Euclidean distance on accepted normalized frequency vectors' },
+    method: SIGNATURE_NEIGHBORHOOD_METHOD,
     inputs: [...vectors].sort((a, b) => a.phageId - b.phageId).map(vector => {
       const source = sourceById.get(vector.phageId)!;
       const point = projected.get(vector.phageId);
@@ -418,6 +425,140 @@ export async function createSignatureNeighborhoodRecord(
         coverage: { available: vectors.length - neighborhood.excludedPhageIds.length, total: vectors.length, unit: 'records' }, limitations },
     },
   });
+}
+
+const signatureObject = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === 'object' && !Array.isArray(value);
+function signatureAbort(signal?: AbortSignal): void {
+  if (signal?.aborted) throw new DOMException('Signature neighborhood replay cancelled.', 'AbortError');
+}
+
+/** The original v1 export contains Float32 vectors, not genomes or a fitted PCA
+ * model. Reconstruct exactly those values without normalizing, replacing missing
+ * coordinates, trusting saved rankings, or attempting to resolve source digests.
+ */
+function signatureRecordInputs(record: AnalysisRecord, signal?: AbortSignal): {
+  vectors: KmerVector[]; projections: PCAProjection[]; sources: SignatureSource[];
+  selectedPhageId: number; options: { k: number; includeReverseComplement: boolean };
+} {
+  signatureAbort(signal);
+  if (record.method.id !== SIGNATURE_NEIGHBORHOOD_METHOD.id || record.method.version !== SIGNATURE_NEIGHBORHOOD_METHOD.version) {
+    throw new Error('Unsupported signature neighborhood method/version.');
+  }
+  const p = record.parameters;
+  if (Object.keys(p).sort().join(',') !== 'includeReverseComplement,k,metric,normalize,rankingSpace,selectedPhageId'
+    || typeof p.k !== 'number' || !Number.isSafeInteger(p.k) || p.k < 1 || p.k > 12
+    || typeof p.selectedPhageId !== 'number' || !Number.isSafeInteger(p.selectedPhageId)
+    || typeof p.includeReverseComplement !== 'boolean' || p.normalize !== true
+    || p.rankingSpace !== 'full-kmer-frequencies' || p.metric !== 'euclidean'
+    || record.seed !== null || record.references.length !== 0) {
+    throw new Error('Signature neighborhood parameters must describe the captured v1 frequency-distance method.');
+  }
+  const dimensions = 4 ** p.k;
+  if (!record.inputs.length || record.inputs.length > SIGNATURE_NEIGHBORHOOD_REPLAY_LIMITS.genomes
+    || record.inputs.length * dimensions > SIGNATURE_NEIGHBORHOOD_REPLAY_LIMITS.matrixElements) {
+    throw new Error('Signature replay supports at most 10,000 genomes and 8,000,000 matrix elements.');
+  }
+  const vectors: KmerVector[] = [], projections: PCAProjection[] = [], sources: SignatureSource[] = [];
+  const ids = new Set<number>();
+  for (const input of record.inputs) {
+    signatureAbort(signal);
+    const row = input.data;
+    if (!signatureObject(row) || Object.keys(row).sort().join(',') !== 'frequencies,gcContent,genomeLength,name,phageId,projection,sequenceSha256'
+      || typeof row.phageId !== 'number' || !Number.isSafeInteger(row.phageId) || ids.has(row.phageId)
+      || input.id !== String(row.phageId) || (input.source !== 'local' && input.source !== 'catalog')
+      || input.accession !== null && (typeof input.accession !== 'string' || input.accession.length > SIGNATURE_NEIGHBORHOOD_REPLAY_LIMITS.labelCharacters)
+      || typeof row.name !== 'string' || !row.name.trim() || row.name.length > SIGNATURE_NEIGHBORHOOD_REPLAY_LIMITS.labelCharacters
+      || typeof row.genomeLength !== 'number' || !Number.isSafeInteger(row.genomeLength) || row.genomeLength < 0
+      || typeof row.gcContent !== 'number' || !Number.isFinite(row.gcContent) || row.gcContent < 0 || row.gcContent > 1
+      || typeof row.sequenceSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(row.sequenceSha256)
+      || !Array.isArray(row.frequencies) || row.frequencies.length !== dimensions) {
+      throw new Error('Signature replay requires complete, unique source rows with the recorded frequency dimensions.');
+    }
+    // Reject numbers that would be silently rounded by typed-array restoration.
+    if (row.frequencies.some(value => typeof value !== 'number' || !Number.isFinite(value) || value < 0 || Math.fround(value) !== value)) {
+      throw new Error('Signature replay requires exact finite nonnegative Float32 frequencies.');
+    }
+    const vector: KmerVector = { phageId: row.phageId, name: row.name, genomeLength: row.genomeLength,
+      gcContent: row.gcContent, frequencies: new Float32Array(row.frequencies as number[]) };
+    if (row.projection !== null) {
+      const point = row.projection;
+      if (!signatureObject(point) || Object.keys(point).sort().join(',') !== 'pc1,pc2'
+        || typeof point.pc1 !== 'number' || !Number.isFinite(point.pc1)
+        || typeof point.pc2 !== 'number' || !Number.isFinite(point.pc2)) {
+        throw new Error('Signature replay requires finite captured PC1/PC2 coordinates or an explicit null projection.');
+      }
+      projections.push({ phageId: vector.phageId, name: vector.name, genomeLength: vector.genomeLength,
+        gcContent: vector.gcContent, pc1: point.pc1, pc2: point.pc2 });
+    }
+    ids.add(vector.phageId); vectors.push(vector);
+    sources.push({ phageId: vector.phageId, accession: input.accession, source: input.source, sequenceSha256: row.sequenceSha256 });
+  }
+  return { vectors, projections, sources, selectedPhageId: p.selectedPhageId,
+    options: { k: p.k, includeReverseComplement: p.includeReverseComplement } };
+}
+
+/** Freshly verifies every distance, ranking, exclusion and evidence field. Owned
+ * worker termination supplies cancellation while synchronous distance work runs.
+ */
+export async function replaySignatureNeighborhoodRecord(content: string, signal?: AbortSignal): Promise<AnalysisRecord> {
+  signatureAbort(signal);
+  if (typeof content !== 'string' || content.length > SIGNATURE_NEIGHBORHOOD_REPLAY_LIMITS.bytes
+    || new TextEncoder().encode(content).length > SIGNATURE_NEIGHBORHOOD_REPLAY_LIMITS.bytes) {
+    throw new Error('Signature neighborhood record exceeds the 10 MiB limit.');
+  }
+  const saved = await parseAnalysisRecord(content.replace(/^\uFEFF/, ''), {
+    methodId: SIGNATURE_NEIGHBORHOOD_METHOD.id, methodVersion: SIGNATURE_NEIGHBORHOOD_METHOD.version,
+  });
+  const input = signatureRecordInputs(saved, signal);
+  const fresh = await createSignatureNeighborhoodRecord(input.vectors, input.selectedPhageId, input.projections, input.options, input.sources);
+  signatureAbort(signal);
+  if (serializeAnalysisRecord(saved) !== serializeAnalysisRecord(fresh)) {
+    throw new Error('Recomputed signature neighborhood inputs, distances, exclusions or complete evidence differ from the saved record.');
+  }
+  return fresh;
+}
+
+/** Complete tabular projection of an accepted record; replay imported records
+ * first. Blank numerical cells mean unavailable, while a computed distance of
+ * zero stays 0. Every source appears, including the selected and excluded rows.
+ */
+export function exportSignatureNeighborhoodTsv(record: AnalysisRecord): string {
+  const input = signatureRecordInputs(record);
+  const result = computeSignatureNeighborhood(input.vectors, input.selectedPhageId, input.projections);
+  if (JSON.stringify(analysisJson(record.fields.neighbors?.value)) !== JSON.stringify(analysisJson(result.unavailableReason ? null : result.neighbors))
+    || JSON.stringify(analysisJson(record.fields.exclusions?.value)) !== JSON.stringify(result.excludedPhageIds)) {
+    throw new Error('Signature table differs from the complete recomputed distances or exclusions.');
+  }
+  const vectors = new Map(input.vectors.map(row => [row.phageId, row]));
+  const sources = new Map(input.sources.map(row => [row.phageId, row]));
+  const projections = new Map(input.projections.map(row => [row.phageId, row]));
+  const neighbors = new Map(result.neighbors.map((row, index) => [row.phageId, { ...row, rank: index + 1 }]));
+  const excluded = new Set(result.excludedPhageIds);
+  const order = [input.selectedPhageId, ...result.neighbors.map(row => row.phageId),
+    ...input.vectors.map(row => row.phageId).filter(id => id !== input.selectedPhageId && !neighbors.has(id)).sort((a, b) => a - b)];
+  const cell = (value: string | number | null): string => {
+    if (value === null) return '';
+    const text = typeof value === 'string' && /^\s*[=+\-@]/.test(value) ? "'" + value : String(value);
+    return /[\t\r\n"]/.test(text) ? '"' + text.replace(/"/g, '""') + '"' : text;
+  };
+  return [
+    `# genomic-signature-neighborhood v1; result=${record.resultId}; selected_genome=${input.selectedPhageId}; k=${input.options.k}; include_reverse_complement=${input.options.includeReverseComplement}; dimensions=${result.dimensions}`,
+    `# neighbors=${result.neighbors.length}; comparison_genomes=${Math.max(0, input.vectors.length - 1)}; excluded_genomes=${result.excludedPhageIds.length}`,
+    '# Ranking uses Euclidean distance across all captured normalized frequencies; PC1/PC2 distance is descriptive only. Blank cells mean unavailable, not zero.',
+    '# Replay checks captured vectors and display-coordinate distances. Source sequences, vector extraction and PCA fitting are not recomputed. Composition does not establish function or ancestry.',
+    'status\trank\tgenome_id\tname\taccession\tsource\tgenome_length\tgc_fraction\tsequence_sha256\tfeature_distance\tplot_distance\tpc1\tpc2\treason',
+    ...order.map(id => {
+      const row = vectors.get(id)!, source = sources.get(id)!, point = projections.get(id), neighbor = neighbors.get(id);
+      const status = id === input.selectedPhageId ? excluded.has(id) ? 'selected-unavailable' : 'selected'
+        : excluded.has(id) ? 'excluded' : neighbor ? 'neighbor' : 'unavailable';
+      const reason = excluded.has(id) ? 'No counted k-mers for these settings.'
+        : result.unavailableReason ?? (neighbor && neighbor.projectedDistance === null ? 'Captured PC1/PC2 coordinates are missing for this genome or the selected genome.' : '');
+      return [status, neighbor?.rank ?? null, id, row.name, source.accession, source.source, row.genomeLength,
+        row.gcContent, source.sequenceSha256, neighbor?.featureDistance ?? null, neighbor?.projectedDistance ?? null,
+        point?.pc1 ?? null, point?.pc2 ?? null, reason].map(cell).join('\t');
+    }), '',
+  ].join('\n');
 }
 
 function canonicalizeSign(v: Float32Array): void {

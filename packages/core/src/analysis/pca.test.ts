@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'bun:test';
+import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import type { KmerVector } from './kmer-frequencies';
 import { computeKmerVectorsBatch } from './kmer-frequencies';
-import { parseAnalysisRecord, serializeAnalysisRecord } from '../analysis-result';
+import { createAnalysisRecord, parseAnalysisRecord, serializeAnalysisRecord, type AnalysisJson, type AnalysisRecord } from '../analysis-result';
 import { computeMatrixPCA, computeScreePlotData, computeSignatureNeighborhood, createSignatureNeighborhoodRecord,
+  exportSignatureNeighborhoodTsv, replaySignatureNeighborhoodRecord,
   getTopLoadings, performPCA, projectToPCA, type PCAProjection, type SignatureSource } from './pca';
 import { decomposeBias } from '../bias-decomposition';
 
@@ -495,5 +497,113 @@ describe('full-frequency signature neighborhoods', () => {
     await expect(createSignatureNeighborhoodRecord(vectors, 1, projections, { k: 2, includeReverseComplement: true }, sources)).rejects.toThrow('dimensions');
     await expect(createSignatureNeighborhoodRecord(vectors, 1, projections, { k: 1, includeReverseComplement: true }, sources.slice(1))).rejects.toThrow('incomplete');
     await expect(createSignatureNeighborhoodRecord(vectors, 1, projections, { k: 1, includeReverseComplement: true }, [sources[0], sources[0]])).rejects.toThrow('one source-sequence');
+  });
+
+  it('replays an existing v1 export from captured vectors and retains all exact evidence', async () => {
+    const { vectors, projections, sources } = fixture();
+    const record = await createSignatureNeighborhoodRecord(vectors, 1, projections, { k: 1, includeReverseComplement: true }, sources);
+    const fresh = await replaySignatureNeighborhoodRecord('\uFEFF\r\n' + JSON.stringify(record, null, 1));
+    expect(serializeAnalysisRecord(fresh)).toBe(serializeAnalysisRecord(record));
+    const rows = exportSignatureNeighborhoodTsv(fresh).split('\n').filter(line => line && !line.startsWith('#')).map(line => line.split('\t'));
+    expect(rows).toHaveLength(4);
+    expect(rows.slice(1).map(row => [row[0], row[1], row[2]])).toEqual([
+      ['selected', '', '1'], ['neighbor', '1', '3'], ['neighbor', '2', '2'],
+    ]);
+    expect(Number(rows[2][9])).toBeCloseTo(Math.SQRT2 / 16, 12);
+    expect(Number(rows[3][9])).toBeCloseTo(Math.SQRT2 / 4, 12);
+    expect(rows[3][10]).toBe('0');
+    expect(rows[1].slice(9, 11)).toEqual(['', '']);
+    expect(exportSignatureNeighborhoodTsv(fresh)).toContain('Source sequences, vector extraction and PCA fitting are not recomputed');
+  });
+
+  it('exports every neighbor and excluded source, preserving unavailable values and true zero distances', async () => {
+    const vectors = Array.from({ length: 12 }, (_, index) => vector(index - 2, index === 11 ? [0, 0, 0, 0] : [.25, .25, .25, .25]));
+    const sources: SignatureSource[] = vectors.map(v => ({ phageId: v.phageId, accession: null, source: 'local', sequenceSha256: 'a'.repeat(64) }));
+    const record = await createSignatureNeighborhoodRecord(vectors, -2, [], { k: 1, includeReverseComplement: false }, sources);
+    const fresh = await replaySignatureNeighborhoodRecord(serializeAnalysisRecord(record));
+    const rows = exportSignatureNeighborhoodTsv(fresh).split('\n').filter(line => line && !line.startsWith('#')).slice(1).map(line => line.split('\t'));
+    expect(rows).toHaveLength(12);
+    expect(rows.filter(row => row[0] === 'neighbor')).toHaveLength(10);
+    expect(rows.filter(row => row[0] === 'neighbor').every(row => row[9] === '0' && row[10] === '' && row[13].includes('missing'))).toBe(true);
+    expect(rows.at(-1)!.slice(0, 3)).toEqual(['excluded', '', '9']);
+    expect(rows.at(-1)!.slice(9, 13)).toEqual(['', '', '', '']);
+    const unavailable = await createSignatureNeighborhoodRecord(vectors, 9, [], { k: 1, includeReverseComplement: false }, sources);
+    const missing = exportSignatureNeighborhoodTsv(await replaySignatureNeighborhoodRecord(serializeAnalysisRecord(unavailable)));
+    expect(missing).toContain('selected-unavailable\t\t9');
+    expect(missing).toContain('unavailable\t\t-2');
+    expect(missing).toContain('selected genome has no counted k-mers');
+    expect(unavailable.fields.neighbors.value).toBeNull();
+    const singleton = await createSignatureNeighborhoodRecord(vectors.slice(0, 1), -2, [], { k: 1, includeReverseComplement: false }, sources.slice(0, 1));
+    expect(exportSignatureNeighborhoodTsv(await replaySignatureNeighborhoodRecord(serializeAnalysisRecord(singleton)))).toContain('No other genome has counted k-mers');
+  });
+
+  it('safely retains tabs, newlines and spreadsheet-like labels in the complete table', async () => {
+    const { vectors, sources } = fixture();
+    vectors[0].name = '=label\twith "quotes"\nand newline';
+    sources[0].accession = '@private';
+    const record = await createSignatureNeighborhoodRecord(vectors, 1, [], { k: 1, includeReverseComplement: false }, sources);
+    const tsv = exportSignatureNeighborhoodTsv(await replaySignatureNeighborhoodRecord(serializeAnalysisRecord(record)));
+    expect(tsv).toContain('"\'=label\twith ""quotes""\nand newline"');
+    expect(tsv).toContain("\t'@private\tlocal\t");
+    expect(record.inputs[0].accession).toBe('@private');
+  });
+
+  it('rejects rehashed false distances, rankings, exclusions and complete evidence changes', async () => {
+    const { vectors, projections, sources } = fixture();
+    const original = await createSignatureNeighborhoodRecord(vectors, 1, projections, { k: 1, includeReverseComplement: true }, sources);
+    const mutations: ((record: AnalysisRecord) => void)[] = [
+      record => { (record.fields.neighbors.value as { featureDistance: number }[])[0].featureDistance = 0; },
+      record => { (record.fields.neighbors.value as AnalysisJson[]).reverse(); },
+      record => { record.fields.exclusions.value = [2]; },
+      record => { record.fields.neighbors.coverage.available = 1; },
+      record => { record.fields.neighbors.limitations = ['Unsupported biological certainty.']; },
+      record => { record.method.implementation = 'Different implementation'; },
+    ];
+    for (const mutate of mutations) {
+      const changed = structuredClone(original); mutate(changed);
+      const rehashed = await createAnalysisRecord(changed);
+      await expect(replaySignatureNeighborhoodRecord(serializeAnalysisRecord(rehashed))).rejects.toThrow('complete evidence differ');
+    }
+    // The generic AnalysisRecord schema permits extra unhashed top-level data.
+    await expect(replaySignatureNeighborhoodRecord(JSON.stringify({ ...original, unsupportedClaim: true }))).rejects.toThrow('complete evidence differ');
+    const wrongVersion = await createAnalysisRecord({ ...original, method: { ...original.method, version: '2' } });
+    await expect(replaySignatureNeighborhoodRecord(serializeAnalysisRecord(wrongVersion))).rejects.toThrow('method/version');
+  });
+
+  it('validates source identity, exact Float32 data and bounded dimensions before reconstruction', async () => {
+    const { vectors, projections, sources } = fixture();
+    const original = await createSignatureNeighborhoodRecord(vectors, 1, projections, { k: 1, includeReverseComplement: true }, sources);
+    const mutations: ((record: AnalysisRecord, row: Record<string, AnalysisJson>) => void)[] = [
+      (_record, row) => { row.phageId = 9; },
+      (_record, row) => { row.frequencies = [.1, .2, .3, .4]; },
+      (_record, row) => { row.frequencies = [-.25, .25, .5, .5]; },
+      (_record, row) => { row.frequencies = [.5, .5, .5, .5]; },
+      (_record, row) => { row.frequencies = [.5, .5]; },
+      (_record, row) => { row.projection = { pc1: 1 }; },
+      (_record, row) => { row.sequenceSha256 = 'unknown'; },
+      (_record, row) => { row.genomeLength = -1; },
+      (_record, row) => { row.gcContent = 1.1; },
+      (_record, row) => { row.name = 'x'.repeat(10001); },
+      record => { record.inputs[0].source = 'external'; },
+      record => { record.parameters.normalize = false; },
+      record => { record.parameters.selectedPhageId = 99; },
+      record => { record.parameters.k = 12; },
+    ];
+    for (const mutate of mutations) {
+      const changed = structuredClone(original); mutate(changed, changed.inputs[0].data as Record<string, AnalysisJson>);
+      const rehashed = await createAnalysisRecord(changed);
+      await expect(replaySignatureNeighborhoodRecord(serializeAnalysisRecord(rehashed))).rejects.toThrow();
+    }
+  });
+
+  it('honors cancellation before parsing and across asynchronous checksum verification', async () => {
+    const { vectors, projections, sources } = fixture();
+    const record = await createSignatureNeighborhoodRecord(vectors, 1, projections, { k: 1, includeReverseComplement: true }, sources);
+    const cancelled = new AbortController(); cancelled.abort();
+    await assert.rejects(replaySignatureNeighborhoodRecord(serializeAnalysisRecord(record), cancelled.signal), { name: 'AbortError' });
+    const controller = new AbortController();
+    const pending = replaySignatureNeighborhoodRecord(serializeAnalysisRecord(record), controller.signal);
+    controller.abort();
+    await assert.rejects(pending, { name: 'AbortError' });
   });
 });

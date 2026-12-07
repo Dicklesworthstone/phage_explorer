@@ -1461,7 +1461,21 @@ Maps a genome to a 2D fractal image:
 2. Run PCA to reduce to 2-3D
 3. Cluster phages by genomic signature
 
-**Why it works:** Oligonucleotide frequencies are remarkably stable within a genome but differ between species. This captures "genomic dialect" independent of gene order or alignment.
+The neighbor list ranks Euclidean distances across all accepted normalized
+frequency dimensions. The plotted PC1/PC2 distance is descriptive and can differ
+from that ranking because the projection omits dimensions. Genomes without
+counted k-mers are excluded explicitly. Composition similarity does not establish
+function or ancestry.
+
+**Export signature neighbors JSON** retains the complete vectors, displayed
+coordinates, source identities and settings. Existing version 1 exports can be
+opened in the research workspace, replayed by the terminal's
+`workflow replay-experiment` command, or captured in a research workflow. Replay
+recomputes every distance, rank, exclusion and evidence field. The verified TSV
+includes every genome, including the selected and excluded rows; missing distances
+are blank and computed zero distances remain zero. This export verifies distances
+from captured inputs. Raw sequences, vector extraction and PCA fitting are not
+recomputed, and recorded source digests are not independently authenticated.
 
 ### Recombination Radar
 

@@ -725,6 +725,9 @@ export function GenomicSignaturePCAOverlay({
                     </button>
                     <div style={{ color: colors.textDim, marginTop: '0.25rem' }}>
                       Exports all eligible neighbors, accepted frequency vectors, source digests and settings.
+                      {' '}Open this JSON in the research workspace to recompute every neighbor distance and export a complete TSV,
+                      including excluded genomes. Replay verifies distances from the captured vectors and display coordinates;
+                      source sequences, vector extraction and PCA fitting are not included in this export.
                     </div>
                     {exportError && <div role="alert" style={{ color: colors.error }}>{exportError}</div>}
 	                  </div>
