@@ -6,6 +6,23 @@ All notable changes to [Phage Explorer](https://github.com/Dicklesworthstone/pha
 
 ## Unreleased
 
+### Differentiation between explicitly sampled populations
+
+- Calculate finite-sample within-population diversity, between-population Dxy
+  and Hudson F_ST for two explicitly assigned haploid populations. Pool exact
+  pair-count components before division; retain negative estimates and explicit
+  unavailable states. Apply one complete-column mono/biallelic policy to every
+  statistic, including invariant-site denominators and original-coordinate windows.
+- Add attributed preparation, browser F_ST/Dxy plots and complete window/site/
+  assignment/FASTA exports, local saving and fresh replay. Add the public
+  `population-differentiation` command and embed its worker in standalone builds.
+  Independent unequal-sample arithmetic and exhaustive five-genome biallelic
+  patterns verify the estimator; mounted controls exercise actual worker replay.
+- Preserve exact assignments and provenance through shared experiment replay.
+  No confidence interval, migration, ancestry or selection inference is assigned.
+  [Input, commands and interpretation](README.md#compare-differentiation-between-two-sampled-populations);
+  [numerical core](https://github.com/Dicklesworthstone/phage_explorer/commit/a220af46d7514863bdac91f64cb054e55db2d12d).
+
 ### Pairwise metabolic model-gene interactions
 
 - Calculate a common baseline, every selected single deletion and every selected

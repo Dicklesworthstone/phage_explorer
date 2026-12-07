@@ -18,6 +18,7 @@ import { replaySavedResearch } from '../../db/research-storage';
 const AncestralReconstructionPanel = lazy(() => import('./AncestralReconstructionPanel').then(module => ({default:module.AncestralReconstructionPanel})));
 const AlignedPhylogenyPanel = lazy(() => import('./AlignedPhylogenyPanel').then(module => ({default:module.AlignedPhylogenyPanel})));
 const AlignmentDiversityPanel = lazy(() => import('./AlignmentDiversityPanel').then(module => ({default:module.AlignmentDiversityPanel})));
+const PopulationDifferentiationPanel = lazy(() => import('./PopulationDifferentiationPanel').then(module => ({default:module.PopulationDifferentiationPanel})));
 
 const CatalogPhylodynamics = lazy(() => import('./PhylodynamicsOverlay').then(module => ({default:module.PhylodynamicsOverlay})));
 
@@ -65,6 +66,7 @@ function TemporalSignalPanel({localGenome,canSearch,onCatalog}:{localGenome:bool
   const [ancestralRoot,setAncestralRoot]=useState<{content:string;name:string;kind:'local'|'demo'}>();
   const [phylogenyOpen,setPhylogenyOpen]=useState(false);
   const [diversityOpen,setDiversityOpen]=useState(false);
+  const [populationOpen,setPopulationOpen]=useState(false);
   const [rootDraft,setRootDraft]=useState<{content:string;name:string;kind:'local'|'demo'}|null>(null);
   const [dateKind,setDateKind]=useState<'local'|'demo'>('local');
   const draftRef=useRef<HTMLDetailsElement>(null);
@@ -107,6 +109,10 @@ function TemporalSignalPanel({localGenome,canSearch,onCatalog}:{localGenome:bool
         {diversityOpen?'Close aligned diversity (save or export first)':'Measure diversity in an aligned cohort'}
       </button>
       {diversityOpen&&<Suspense fallback={<p>Loading sampled-genome diversity…</p>}><AlignmentDiversityPanel/></Suspense>}
+      <button type="button" aria-expanded={populationOpen} disabled={busy} onClick={()=>setPopulationOpen(!populationOpen)}>
+        {populationOpen?'Close population comparison (save or export first)':'Compare diversity between two sampled populations'}
+      </button>
+      {populationOpen&&<Suspense fallback={<p>Loading population differentiation…</p>}><PopulationDifferentiationPanel/></Suspense>}
       <button type="button" aria-expanded={phylogenyOpen} disabled={busy} onClick={()=>setPhylogenyOpen(!phylogenyOpen)}>
         {phylogenyOpen?'Close aligned phylogeny (save or export first)':'Infer an unrooted tree from aligned DNA'}
       </button>

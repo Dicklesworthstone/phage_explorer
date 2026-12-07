@@ -2776,6 +2776,86 @@ history. Population structure, recombination and site ascertainment remain
 relevant to interpretation. See
 [Tajima's original method](https://pmc.ncbi.nlm.nih.gov/articles/PMC1203831/).
 
+### Compare differentiation between two sampled populations
+
+In the dated-tree workspace, open **Compare diversity between two sampled
+populations**. Supply an attributed aligned DNA FASTA, describe the haploid
+sampling scheme, and assign every exact sample ID to one of two named
+populations. Each population needs at least two samples. Identical haplotypes
+remain separate sampled genomes. This workflow does not require a tree or dates.
+
+The whole interval and every requested original-coordinate window report both
+within-population nucleotide diversities, between-population **Dxy**, and
+**Hudson F_ST**. Within-population mean differences use unordered distinct
+sample pairs; between-population differences use all cross-population pairs.
+Each population contributes equally to the within-population mean, even when
+sample sizes differ. The finite-sample estimator follows
+[Bhatia et al., equations 9–10](https://doi.org/10.1101/gr.154831.113).
+
+F_ST pools the between-minus-mean-within numerator and between-population
+denominator across sites before division. It does **not** average site or
+window ratios. For example, a shared A/C polymorphism in two two-genome groups
+has a finite-sample estimate of −1, while a fixed A-versus-C difference has an
+estimate of 1. Together their pooled estimate is 1/3, rather than the average
+of their separate ratios. Negative estimates remain negative. An invariant
+interval has zero descriptive diversity and unavailable F_ST because its
+between-population denominator is zero.
+
+All reported statistics share the same retained columns: any gap or ambiguous
+call in either population excludes the whole column, as does a complete column
+with more than two observed alleles. Complete invariant columns remain in the
+per-site denominators. The results retain exact pair counts, numerator and
+denominator components, original-coordinate masks and every requested window.
+
+Prepare a dataset using IDs that occur in the supplied FASTA:
+
+```bash
+phage-explorer population-differentiation prepare sampled.aligned.fasta \
+  --name "Two sampled populations" --source-kind local \
+  --source-reference "Sampling study and original sequences" --source-version 1 \
+  --alignment-method "Declared aligner and version" \
+  --alignment-reference "Alignment procedure and parameters" \
+  --homologous --haploid --sampling "One haploid genome per sampled isolate" \
+  --population-a A --population-a-description "First sampling population" \
+  --samples-a a1,a2 \
+  --population-b B --population-b-description "Second sampling population" \
+  --samples-b b1,b2 --output population-input.json
+phage-explorer population-differentiation analyze population-input.json \
+  --window-columns 1000 --step-columns 500 --output differentiation.json
+phage-explorer population-differentiation replay differentiation.json \
+  --format tsv --output differentiation-windows.tsv
+phage-explorer population-differentiation replay differentiation.json \
+  --format sites --output differentiation-sites.tsv
+phage-explorer population-differentiation replay differentiation.json \
+  --format assignments --output population-assignments.tsv
+phage-explorer workflow replay-experiment --input differentiation.json \
+  --output verified-differentiation.json
+```
+
+The browser plots either F_ST or Dxy, retaining negative values and breaking the
+line for unavailable intervals. The complete window table, assignments and
+scientific limitations remain inspectable. Import prepared input JSON or
+freshly replay saved evidence; accepted experiments support local saving and
+JSON, statistics, site, assignment and original-FASTA exports. Draft assignment
+or setting changes cancel pending work and cannot relabel an accepted result.
+
+Native interval endpoints are zero-based and half-open; browser labels and TSV
+endpoints are one-based and inclusive. Windows stop when the first reaches the
+selected end, with a truncated final window if needed. Input is limited to
+**64 total samples, 500,000 columns and 2 MiB including metadata**, with at most
+**1,024 windows** and an explicit computation budget. Saved records allow
+10 MiB; complete native text exports allow 128 MiB and never truncate rows.
+`--format alignment-fasta` restores the exact original FASTA text.
+
+The new method is `aligned-dna-population-differentiation` version 1. Replay
+recomputes from the embedded alignment and exact population assignments before
+accepting the complete record. Sampling, group membership and homology are
+supplied declarations. Missingness, ascertainment and alignment quality affect
+interpretation. Linked sites and overlapping windows are not independent
+replicates; this method does not estimate confidence intervals, p-values,
+migration rates, ancestry, divergence dates or selection. Complete site-level
+components are available for a separately justified uncertainty analysis.
+
 ### Compute a conditional coalescent skyline in the browser
 
 In **Dated Phylogeny** (`Ctrl+Shift+Y`), fit a strict clock in the local research

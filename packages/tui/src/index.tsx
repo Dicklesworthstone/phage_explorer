@@ -213,6 +213,11 @@ export async function main(args: readonly string[] = process.argv.slice(2)): Pro
     await runAlignmentDiversityProcess(args.slice(1));
     return;
   }
+  if (args[0] === 'population-differentiation') {
+    const { runPopulationDifferentiationProcess } = await import('./commands/population-differentiation');
+    await runPopulationDifferentiationProcess(args.slice(1));
+    return;
+  }
   if (args[0] === 'codon-selection') {
     const { runCodonSelectionProcess } = await import('./commands/codon-selection');
     await runCodonSelectionProcess(args.slice(1));
@@ -314,6 +319,7 @@ export async function main(args: readonly string[] = process.argv.slice(2)): Pro
       '  phage-explorer genome-cds inspect|prepare|export|replay ...\n' +
       '  phage-explorer alignment-compatibility prepare|inspect|analyze|replay ...\n' +
       '  phage-explorer alignment-diversity prepare|inspect|analyze|replay ...\n' +
+      '  phage-explorer population-differentiation prepare|inspect|analyze|replay ...\n' +
       '  phage-explorer pangenome inspect|inspect-annotations|build|annotate|verify|export ...\n' +
       '  phage-explorer codon-reference inspect|analyze|analyze-pairs|analyze-trna|verify ...\n' +
       '  phage-explorer host-range inspect|analyze|replay ...\n' +

@@ -21,6 +21,7 @@ export const EXECUTABLE_WORKERS = [
   { source: 'packages/tui/src/workers/mosaic-worker.ts', bundle: 'mosaic-worker.js', define: 'PHAGE_MOSAIC_WORKER' },
   { source: 'packages/tui/src/workers/alignment-compatibility-worker.ts', bundle: 'alignment-compatibility-worker.js', define: 'PHAGE_ALIGNMENT_COMPATIBILITY_WORKER' },
   { source: 'packages/tui/src/workers/alignment-diversity-worker.ts', bundle: 'alignment-diversity-worker.js', define: 'PHAGE_ALIGNMENT_DIVERSITY_WORKER' },
+  { source: 'packages/tui/src/workers/population-differentiation-worker.ts', bundle: 'population-differentiation-worker.js', define: 'PHAGE_POPULATION_DIFFERENTIATION_WORKER' },
   { source: 'packages/tui/src/workers/codon-selection-worker.ts', bundle: 'codon-selection-worker.js', define: 'PHAGE_CODON_SELECTION_WORKER' },
   { source: 'packages/tui/src/workers/cds-consequences-worker.ts', bundle: 'cds-consequences-worker.js', define: 'PHAGE_CDS_CONSEQUENCES_WORKER' },
   { source: 'packages/tui/src/workers/host-metabolism-worker.ts', bundle: 'host-metabolism-worker.js', define: 'PHAGE_HOST_METABOLISM_WORKER' },
