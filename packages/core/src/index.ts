@@ -148,6 +148,7 @@ export * from './analysis/host-interactions';
 export * from './analysis/host-interaction-evidence';
 export * from './analysis/equilibrium-binding';
 export * from './analysis/adsorption-assay';
+export * from './analysis/phylogeny-likelihood-fit';
 
 // Reproducible illustrative resistance-evolution experiments
 export * from './analysis/resistance-evolution';

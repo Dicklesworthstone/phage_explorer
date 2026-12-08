@@ -34,7 +34,7 @@ describe('portable elementary arithmetic for newly versioned methods', () => {
       const positive=[Number.MIN_VALUE,1e-320,1e-300,1e-12,.1,.5,1-Number.EPSILON,1,1+Number.EPSILON,2,1e12,1e300,Number.MAX_VALUE];
       const exponents=[-1e12,-746,-745,-744,-710,-700,-28,-.5,-1e-100,0,1e-100,.5,28,700];
       process.stdout.write(JSON.stringify({log:positive.map(log),exp:exponents.map(exp),expm1:exponents.map(expm1)}));`;
-    const built=await Bun.build({entrypoints:['portable-arithmetic-entry'],target:'node',format:'esm',write:false,plugins:[{
+    const built=await Bun.build({entrypoints:['portable-arithmetic-entry'],target:'node',format:'esm',plugins:[{
       name:'portable-arithmetic-test',setup(build){
         build.onResolve({filter:/^portable-arithmetic-entry$/},()=>({path:'entry',namespace:'portable-test'}));
         build.onLoad({filter:/.*/,namespace:'portable-test'},()=>({contents:entry,loader:'ts'}));

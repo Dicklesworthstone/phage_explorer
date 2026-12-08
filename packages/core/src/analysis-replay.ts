@@ -270,6 +270,17 @@ export async function replayAnalysisRecord(
     const { replaySkylineExperiment, exportSkylineTsv } = await import('./analysis/coalescent-skyline');
     fresh = (await replaySkylineExperiment(content)).record;
     table = exportSkylineTsv;
+  } else if (saved.method.id === 'jc69-fixed-topology-branch-fit') {
+    const { replayJc69BranchFitExperiment, exportJc69BranchFitTsv } = await import('./analysis/phylogeny-likelihood-fit');
+    const experiment = await replayJc69BranchFitExperiment(content);
+    fresh = experiment.record;
+    table = () => exportJc69BranchFitTsv(experiment);
+  } else if (saved.method.id === 'jc69-fitted-ancestral') {
+    const { replayFittedAncestralExperiment } = await import('./analysis/phylogeny-likelihood-fit');
+    const { ancestralFasta } = await import('./analysis/ancestral-reconstruction');
+    const experiment = await replayFittedAncestralExperiment(content);
+    fresh = experiment.record;
+    fasta = () => ancestralFasta(experiment.result);
   } else if (saved.method.id === 'ancestral-jc69' || saved.method.id === 'ancestral-reversible-dna') {
     const { replayAncestralRecord } = await import('./analysis/ancestral-reconstruction');
     fresh = (await replayAncestralRecord(content)).record;

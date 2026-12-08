@@ -6,6 +6,7 @@
 import { parseTemporalNewick, type TemporalNode } from './temporal-signal';
 import { analysisJson, createAnalysisRecord, parseAnalysisRecord, type AnalysisRecord } from '../analysis-result';
 import { createNucleotideKernel, resolveNucleotideModel, type NucleotideModel } from './nucleotide-model';
+import { deterministicExp, deterministicExpm1, deterministicLog } from './deterministic-math';
 
 export const ANCESTRAL_LIMITS = { bytes: 2 * 1024 * 1024, tips: 128, columns: 100000,
   inputCells: 2000000, window: 4096, patternNodes: 16000 } as const;
@@ -118,36 +119,39 @@ export function resolveAncestralOptions(columns: number, settings: unknown = {})
   return { startColumn:Number(startColumn), endColumn:Number(endColumn), gapPolicy:gapPolicy as AncestralOptions['gapPolicy'], minPosterior,
     ...(settings.substitution === undefined ? {} : { substitution: resolveNucleotideModel(settings.substitution) }) };
 }
-function logSum(values: number[]): number {
+interface AncestralArithmetic { log:(value:number)=>number; exp:(value:number)=>number; expm1:(value:number)=>number }
+const NATIVE_ARITHMETIC:AncestralArithmetic={log:Math.log,exp:Math.exp,expm1:Math.expm1};
+const PORTABLE_ARITHMETIC:AncestralArithmetic={log:deterministicLog,exp:deterministicExp,expm1:deterministicExpm1};
+function logSum(values: number[], arithmetic:AncestralArithmetic=NATIVE_ARITHMETIC): number {
   const m = Math.max(...values); if (m === -Infinity) return m;
-  return m + Math.log(values.reduce((s, v) => s + Math.exp(v - m), 0));
+  return m + arithmetic.log(values.reduce((s, v) => s + (v===-Infinity?0:arithmetic.exp(v - m)), 0));
 }
-function probabilities(logs: number[]): number[] {
-  const total = logSum(logs);
+function probabilities(logs: number[], arithmetic:AncestralArithmetic=NATIVE_ARITHMETIC): number[] {
+  const total = logSum(logs,arithmetic);
   if (!Number.isFinite(total)) throw new Error('Nonfinite conditional state normalization.');
-  return logs.map(v => Math.exp(v - total));
+  return logs.map(v => v===-Infinity?0:arithmetic.exp(v - total));
 }
 /** Stable at tiny branches, where 1-exp(-4t/3) would cancel. Zero length remains exactly zero. */
-function transition(length: number): number[] {
-  const different = -Math.expm1(-4 * length / 3) / 4, same = 1 - 3 * different;
-  return Array.from({ length:16 }, (_, i) => Math.log(Math.floor(i / 4) === i % 4 ? same : different));
+function transition(length: number, arithmetic:AncestralArithmetic=NATIVE_ARITHMETIC): number[] {
+  const different = -arithmetic.expm1(-4 * length / 3) / 4, same = 1 - 3 * different;
+  return Array.from({ length:16 }, (_, i) => arithmetic.log(Math.floor(i / 4) === i % 4 ? same : different));
 }
 function reconstructPattern(nodes: AncestralNode[], tips: number[], observations: string, transitions: number[][],
-  prior: number[] = [0.25,0.25,0.25,0.25]): AncestralPattern {
+  prior: number[] = [0.25,0.25,0.25,0.25], arithmetic:AncestralArithmetic=NATIVE_ARITHMETIC): AncestralPattern {
   const up = nodes.map(() => [0,0,0,0]), messages = nodes.map(() => [0,0,0,0]);
   tips.forEach((index, i) => { const mask = parseInt(observations[i],16); up[index] = NUCLEOTIDES.map((_, s) => mask & (1 << s) ? 0 : -Infinity); });
   for (let n = nodes.length - 1; n >= 0; n--) {
     if (nodes[n].children.length) up[n] = NUCLEOTIDES.map((_, s) => nodes[n].children.reduce((sum,c) => sum + messages[c][s],0));
-    if (n) messages[n] = NUCLEOTIDES.map((_, s) => logSum(up[n].map((v,t) => transitions[n][s*4+t]+v)));
+    if (n) messages[n] = NUCLEOTIDES.map((_, s) => logSum(up[n].map((v,t) => transitions[n][s*4+t]+v),arithmetic));
   }
-  const rootPrior = prior.map(Math.log);
-  const logLikelihood = logSum(up[0].map((v,s) => v + rootPrior[s]));
+  const rootPrior = prior.map(arithmetic.log);
+  const logLikelihood = logSum(up[0].map((v,s) => v + rootPrior[s]),arithmetic);
   if (logLikelihood === -Infinity) return { observations, logLikelihood:null, nodes:null, edges:null };
   if (!Number.isFinite(logLikelihood)) throw new Error('Nonfinite alignment likelihood.');
   const down = nodes.map(() => [0,0,0,0]); down[0] = rootPrior;
   const posteriors: number[][] = [], edges: number[][] = new Array(nodes.length - 1);
   for (let n = 0; n < nodes.length; n++) {
-    posteriors[n] = probabilities(up[n].map((v,s) => v + down[n][s]));
+    posteriors[n] = probabilities(up[n].map((v,s) => v + down[n][s]),arithmetic);
     const children = nodes[n].children;
     // Prefix/suffix products in log space avoid 0/0 when excluding a child's
     // evidence and avoid O(degree^2) work on large polytomies.
@@ -157,8 +161,8 @@ function reconstructPattern(nodes: AncestralNode[], tips: number[], observations
     for (let i=children.length-1; i>=0; i--) suffix[i] = suffix[i+1].map((v,s) => v+messages[children[i]][s]);
     children.forEach((child,i) => {
       const outside = down[n].map((v,s) => v+prefix[i][s]+suffix[i+1][s]);
-      down[child] = NUCLEOTIDES.map((_, t) => logSum(outside.map((v,s) => v+transitions[child][s*4+t])));
-      edges[child-1] = probabilities(Array.from({ length:16 }, (_,j) => outside[Math.floor(j/4)]+transitions[child][j]+up[child][j%4]));
+      down[child] = NUCLEOTIDES.map((_, t) => logSum(outside.map((v,s) => v+transitions[child][s*4+t]),arithmetic));
+      edges[child-1] = probabilities(Array.from({ length:16 }, (_,j) => outside[Math.floor(j/4)]+transitions[child][j]+up[child][j%4]),arithmetic);
     });
   }
   return { observations, logLikelihood, nodes:posteriors, edges };
@@ -181,17 +185,19 @@ function reconstructMixture(nodes: AncestralNode[], tips: number[], observations
   return { observations, logLikelihood, nodes: average('nodes', nodes.length, 4),
     edges: average('edges', nodes.length - 1, 16), categoryPosterior };
 }
-export function reconstructAncestors(value: AncestralDataset, settings: unknown = {}, progress: (phase: string) => void = () => {}): AncestralResult {
+function reconstructAncestorsWithArithmetic(value: AncestralDataset, settings: unknown, progress: (phase: string) => void,
+  arithmetic:AncestralArithmetic): AncestralResult {
   const input = validateAncestralDataset(value), rows = parseAncestralFasta(input.alignment.fasta);
   const options = resolveAncestralOptions(rows[0].sequence.length,settings), nodes = flatten(parseTemporalNewick(input.tree.newick));
   const tips = nodes.flatMap((n,i) => n.children.length ? [] : [i]), tipOrder=tips.map(i=>nodes[i].label!);
   const aligned = tipOrder.map(id=>rows.find(r=>r.id===id)!.sequence);
   const model = options.substitution, kernel = model ? createNucleotideKernel(model) : null;
+  if(arithmetic===PORTABLE_ARITHMETIC&&model)throw new Error('Fitted JC69 reconstruction uses one equal-rate JC69 category; an alternative substitution model must be a separate analysis.');
   const categories = model?.siteRates ?? [{ rate: 1, weight: 1 }];
   const transitions = categories.map(category => nodes.map(n => {
     const length = n.length * category.rate;
     if (n.length > 0 && category.rate > 0 && length === 0) throw new Error('Effective branch length underflow; no zero-length branch is substituted.');
-    return kernel ? kernel.logTransition(length) : transition(length);
+    return kernel ? kernel.logTransition(length) : transition(length,arithmetic);
   }));
   const sites: AncestralSite[]=[], patterns: AncestralPattern[]=[], cache=new Map<string,number>();
   let analyzedColumns=0, impossibleColumns=0, logLikelihood=0;
@@ -208,7 +214,7 @@ export function reconstructAncestors(value: AncestralDataset, settings: unknown 
         if ((patterns.length+1)*nodes.length*categories.length>ANCESTRAL_LIMITS.patternNodes) throw new Error('Ancestral posterior output exceeds the pattern/node budget (including rate categories). Select a narrower alignment window; no partial result is published.');
         index=patterns.length; cache.set(key,index);
         patterns.push(kernel ? reconstructMixture(nodes,tips,key,transitions,kernel.frequencies,categories.map(c=>c.weight))
-          : reconstructPattern(nodes,tips,key,transitions[0]));
+          : reconstructPattern(nodes,tips,key,transitions[0],undefined,arithmetic));
       }
       site.pattern=index;
       if (patterns[index].logLikelihood===null) { site.exclusion='zero-likelihood'; impossibleColumns++; }
@@ -230,6 +236,14 @@ export function reconstructAncestors(value: AncestralDataset, settings: unknown 
       'Columns with no information or zero model likelihood have no reconstructed probabilities. Consensus uses N for excluded, impossible, tied or below-threshold sites. Coordinates are original 1-based alignment columns.',
       ...(input.source.kind==='demo'?['Explicit synthetic example; no empirical reference accuracy is claimed.']:[]),
     ] };
+}
+/** Preserve native arithmetic and historical method identities for existing records. */
+export function reconstructAncestors(value:AncestralDataset,settings:unknown={},progress:(phase:string)=>void=()=>{}):AncestralResult {
+  return reconstructAncestorsWithArithmetic(value,settings,progress,NATIVE_ARITHMETIC);
+}
+/** Arithmetic used only by the separately versioned fitted-ancestral producer. */
+export function reconstructJc69AncestorsDeterministic(value:AncestralDataset,settings:unknown={},progress:(phase:string)=>void=()=>{}):AncestralResult {
+  return reconstructAncestorsWithArithmetic(value,settings,progress,PORTABLE_ARITHMETIC);
 }
 /** Display/export the accepted result's threshold, never silently reinterpret it using draft settings. */
 export function ancestralConsensus(result: AncestralResult, nodeId: string): string {
