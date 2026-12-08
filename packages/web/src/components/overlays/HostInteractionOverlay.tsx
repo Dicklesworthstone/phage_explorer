@@ -4,6 +4,7 @@ import { useTheme } from '../../hooks/useTheme';
 import { ActionIds } from '../../keyboard';
 import { Overlay } from './Overlay';
 import { ProteinEvidencePanel } from './ProteinEvidencePanel';
+import { BindingAssayPanel } from './BindingAssayPanel';
 import { useOverlay } from './OverlayProvider';
 import { usePhageStore } from '../../store';
 import {
@@ -190,6 +191,7 @@ export function HostInteractionOverlay({ repository }: { repository?: PhageRepos
         <OverlayEmptyState
           message="Select a bacteriophage from the sidebar or catalog to view its host effector interactions."
         />
+        <BindingAssayPanel />
         <ProteinEvidencePanel repository={repository} phage={null} selectedGeneId={selectedGeneId} inputs={null} onSelectGene={selectGene} onNavigateToGenome={() => close('hostInteractions')} />
       </Overlay>
     );
@@ -203,8 +205,10 @@ export function HostInteractionOverlay({ repository }: { repository?: PhageRepos
         size="lg"
       >
         <OverlayDescription title="Host interaction evidence">
-          Physical affinities and mutation effects require mapped protein structures and validated interaction evidence. The current pseudo-vector model cannot establish these quantities for the selected phage.
+          Fit supplied protein–receptor equilibrium measurements to estimate conditional affinity, or inspect deposited protein and structure evidence below.
+          Assay identities and conditions are supplied explicitly; the selected phage does not determine their affinity.
         </OverlayDescription>
+        <BindingAssayPanel />
         <ProteinReferenceCoverage inputs={referenceInputs} />
         <ProteinEvidencePanel repository={repository} phage={phage} selectedGeneId={selectedGeneId} inputs={referenceInputs} onSelectGene={selectGene} onNavigateToGenome={() => close('hostInteractions')} />
         <OverlayEmptyState

@@ -157,7 +157,7 @@ export async function executeAbundanceJob(job: AbundanceJob, progress: (phase: A
 }
 
 /** Read a regular file without unbounded allocation, including a file growing during the read. */
-export async function readAbundanceFile(filename: string, maxBytes: number, signal?: AbortSignal): Promise<string> {
+export async function readAbundanceFile(filename: string, maxBytes: number, signal?: AbortSignal, preserveByteOrderMark = false): Promise<string> {
   checkAbort(signal);
   const initial = await lstat(filename);
   // Do not block forever opening a FIFO or follow a link into an unexpected input.
@@ -180,11 +180,11 @@ export async function readAbundanceFile(filename: string, maxBytes: number, sign
       if (bytes > maxBytes) throw new Error(`Input exceeds the ${maxBytes}-byte limit.`);
       chunks.push(chunk.subarray(0, bytesRead));
     }
-    return new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, bytes));
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: preserveByteOrderMark }).decode(Buffer.concat(chunks, bytes));
   } finally { await file.close(); }
 }
 
-export function readAbundanceStdin(stream: Readable, maxBytes: number, signal?: AbortSignal): Promise<string> {
+export function readAbundanceStdin(stream: Readable, maxBytes: number, signal?: AbortSignal, preserveByteOrderMark = false): Promise<string> {
   return new Promise((resolveText, reject) => {
     let settled = false, bytes = 0;
     const chunks: Buffer[] = [];
@@ -195,7 +195,7 @@ export function readAbundanceStdin(stream: Readable, maxBytes: number, signal?: 
       stream.off('data', data); stream.off('end', end); stream.off('error', fail); stream.off('close', closed);
       signal?.removeEventListener('abort', abort);
       if (error) { reject(error); return; }
-      try { resolveText(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, bytes))); }
+      try { resolveText(new TextDecoder('utf-8', { fatal: true, ignoreBOM: preserveByteOrderMark }).decode(Buffer.concat(chunks, bytes))); }
       catch (cause) { reject(cause); }
     };
     const data = (chunk: Buffer | string) => {

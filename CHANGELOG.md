@@ -6,6 +6,27 @@ All notable changes to [Phage Explorer](https://github.com/Dicklesworthstone/pha
 
 ## Unreleased
 
+### Quantitative fits to supplied equilibrium-binding measurements
+
+- Fit soluble 1:1 titration signals using the exact ligand-depletion quadratic,
+  a fixed receptor total and supplied known signal SDs. Profile background and
+  nonnegative amplitude at every Kd, refine sampled minima and support crossings,
+  and retain residuals, all detected support components and sensitivity diagnostics.
+- Withhold identified affinity for unresolved, decreasing, flat, boundary-limited
+  or multiply supported fits. Preserve computational bounds and model limitations;
+  numerical profile support does not automatically establish confidence coverage.
+  Independent inverse-mass-action and 70-digit Decimal controls verify fitted
+  parameters, heteroscedastic likelihoods and both support endpoints.
+- Add the Host Interactions assay form, dedicated cancellable browser worker,
+  charts and complete tables, accepted input/JSON/TSV export and local save/replay.
+  Add `binding template|inspect|fit|replay`, preserving exact source bytes across
+  browser and native input. Shared readers retain their existing default behavior.
+- Extend public-launcher and relocated standalone-executable verification with
+  independent binding, population and metabolic-pair controls plus fresh shared
+  replay. Mounted React controls exercise actual workers and reject forged evidence.
+  [Input, commands and interpretation](README.md#fit-measured-equilibrium-binding-curves);
+  [numerical core and shared replay](https://github.com/Dicklesworthstone/phage_explorer/commit/d1711e2a864225223503309b2f4a3c34b4db696b).
+
 ### Differentiation between explicitly sampled populations
 
 - Calculate finite-sample within-population diversity, between-population Dxy

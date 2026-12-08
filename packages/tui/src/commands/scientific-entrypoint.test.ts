@@ -342,9 +342,129 @@ async function advancedResearchCommands(cwd: string, invoke: (args: string[]) =>
   assert(!(await readdir(cwd)).some(name => name.endsWith('.db')));
 }
 
-it('computes population diversity, aligned structure differences and joint growth through the public launcher', async () => {
+async function quantitativeResearchCommands(cwd: string, invoke: (args: string[]) => Promise<Output>): Promise<void> {
+  const path = (name: string) => join(cwd, name);
+  const writeJson = (name: string, value: unknown) => writeFile(path(name), JSON.stringify(value), { flag: 'wx' });
+  const accepted = async (args: string[]) => {
+    const result = await invoke(args);
+    assert.equal(result.code, 0, result.stderr);
+    return result;
+  };
+  const readJson = async (name: string) => JSON.parse(await readFile(path(name), 'utf8'));
+  const close = (actual: number, expected: number, tolerance = 1e-9) => {
+    assert(Number.isFinite(actual) && Math.abs(actual - expected) <= tolerance, `${actual} differs from ${expected}`);
+  };
+
+  // The first column has Fst=-1, the second Fst=1, and the third is invariant.
+  // Pooled numerator=.5 and denominator=1.5 give 1/3, not the mean site ratio 0.
+  await writeJson('population-input.json', {
+    format: 'phage-explorer-population-differentiation', version: 1, name: 'Literal two-population arithmetic',
+    source: { kind: 'demo', reference: 'Hand-counted within and between pairs; no biological sample', version: '1', license: 'CC0' },
+    sampling: { unit: 'haploid-genomes', description: 'Two independently named synthetic haploid observations in each group' },
+    alignment: { fasta: '>a1\nAAA\n>a2\nCAA\n>b1\nACA\n>b2\nCCA\n',
+      homologous: true, method: 'Explicit synthetic columns', reference: 'Literal arithmetic control' },
+    populations: [{ id: 'a', description: 'First declared synthetic population', samples: ['a1', 'a2'] },
+      { id: 'b', description: 'Second declared synthetic population', samples: ['b1', 'b2'] }],
+  });
+  await accepted(['population-differentiation', 'analyze', path('population-input.json'), '--window-columns', '1',
+    '--step-columns', '1', '--output', path('population.json')]);
+  const populationRecord = await readJson('population.json'), population = populationRecord.fields.differentiation.value;
+  assert.equal(populationRecord.method.id, 'aligned-dna-population-differentiation');
+  assert.equal(population.overall.retainedColumns, 3);
+  assert.deepEqual(population.overall.withinDifferenceSums, [1, 1]);
+  assert.equal(population.overall.betweenDifferenceSum, 6);
+  close(population.overall.nucleotideDiversity[0], 1 / 3); close(population.overall.nucleotideDiversity[1], 1 / 3);
+  close(population.overall.dxy, 0.5); close(population.overall.fst.numerator, 0.5);
+  close(population.overall.fst.denominator, 1.5); close(population.overall.fst.value, 1 / 3);
+  assert.deepEqual(population.windows.map((window: { fst: { value: number | null } }) => window.fst.value), [-1, 1, null]);
+  assert.equal(population.uncertainty, 'not-estimated');
+  await accepted(['population-differentiation', 'replay', path('population.json'), '--format', 'sites', '--output', path('population-sites.tsv')]);
+  assert((await readFile(path('population-sites.tsv'), 'utf8')).includes('hudson_numerator'));
+
+  // Independent LP oracle: supply 9, alternate gene-controlled routes of 6 and 4.
+  // Baseline=9, singles=4 and 6, pair=0, multiplicative contrast=-8/27.
+  await writeJson('gene-pair-input.json', {
+    format: 'phage-explorer-host-model', version: 1,
+    source: { kind: 'demo', name: 'Two-route capacity oracle', version: '1', organism: 'synthetic', strain: 'none',
+      accession: 'pair-oracle', reference: 'Independent capacity arithmetic; no organism measurements', license: 'CC0',
+      fluxUnits: 'arbitrary', objectiveUnits: 'arbitrary' },
+    medium: { name: 'Supply nine', reference: 'Hand-derived mass balance', bounds: [] },
+    cobra: { id: 'pair-oracle', metabolites: [{ id: 'S', compartment: 'c' }, { id: 'P', compartment: 'c' }],
+      genes: [{ id: 'a' }, { id: 'b' }], reactions: [
+        { id: 'supply', metabolites: { S: 1 }, lower_bound: 0, upper_bound: 9 },
+        { id: 'route_a', metabolites: { S: -1, P: 1 }, lower_bound: 0, upper_bound: 6, gene_reaction_rule: 'a' },
+        { id: 'route_b', metabolites: { S: -1, P: 1 }, lower_bound: 0, upper_bound: 4, gene_reaction_rule: 'b' },
+        { id: 'objective', metabolites: { P: -1 }, lower_bound: 0, upper_bound: 20, objective_coefficient: 1 },
+      ] },
+  });
+  await writeJson('gene-pair-settings.json', { genes: ['a', 'b'], reference: 'Explicit synthetic pair deletion',
+    lossThreshold: 0.01, variability: [], objectiveLoss: 0 });
+  await accepted(['host-metabolism', 'interactions', path('gene-pair-input.json'), '--params', path('gene-pair-settings.json'),
+    '--require-optimal', '--output', path('gene-pair.json')]);
+  const geneRecord = await readJson('gene-pair.json'), genes = geneRecord.fields.experiment.value;
+  assert.equal(geneRecord.method.id, 'host-gene-interactions');
+  close(genes.scenarios[0].scenario.objective, 9); assert.equal(genes.pairs.length, 1);
+  close(genes.singles[0].relativeObjective, 4 / 9); close(genes.singles[1].relativeObjective, 2 / 3);
+  close(genes.pairs[0].relativeObjective, 0); close(genes.pairs[0].expectedRelativeObjective, 8 / 27);
+  close(genes.pairs[0].interaction, -8 / 27); assert.equal(genes.pairs[0].syntheticLoss, true);
+  assert.equal(genes.scenarios[genes.pairs[0].scenarioIndex].scenario.status, 'optimal');
+
+  // Literal inverse mass-action oracle with R=10, Kd=2, background=1,
+  // amplitude=3. These total ligand concentrations prescribe occupancies
+  // 0,.2,.5,.8,.9 independently of the production forward model or template.
+  const bindingInput = {
+    format: 'phage-explorer-binding-input', version: 1,
+    measurement: 'equilibrium-binding-signal', concentrationUnits: 'nM', stoichiometry: '1:1',
+    signalModel: 'baseline-plus-receptor-occupancy', equilibriumDeclared: true,
+    title: 'Independent literal finite-depletion control',
+    provenance: { kind: 'synthetic', source: 'Inverse mass action and prescribed occupancies; no experimental data', reference: null, license: 'CC0' },
+    ligand: { id: 'literal-ligand', accession: null, construct: 'Invented soluble monovalent ligand' },
+    receptor: { id: 'literal-receptor', accession: null, construct: 'Invented soluble monovalent receptor' },
+    receptorTotalNm: 10,
+    conditions: { temperatureC: 25, pH: null, buffer: 'Synthetic control', signalUnits: 'arbitrary',
+      sigmaSource: 'Prescribed independent known SD 0.01; no sampled noise', description: 'Hand-derived synthetic equilibrium titration' },
+    csv: 'ligand_total_nM,signal,signal_sd\n0,1,.01\n2.5,1.6,.01\n7,2.5,.01\n16,3.4,.01\n27,3.7,.01\n',
+    options: { kdMinNm: .01, kdMaxNm: 1000, gridPoints: 129, supportDeltaChiSquare: 3.841458820694124 },
+  };
+  const bindingSource = '\uFEFF' + JSON.stringify(bindingInput, null, 2) + '\n';
+  await writeFile(path('binding-input.json'), bindingSource, { flag: 'wx' });
+  await accepted(['binding', 'fit', path('binding-input.json'), '--output', path('binding.json')]);
+  const bindingRecord = await readJson('binding.json'), binding = bindingRecord.fields.fit.value;
+  assert.equal(bindingRecord.method.id, 'equilibrium-binding');
+  assert.equal(bindingRecord.inputs[0].data, bindingSource);
+  assert.equal(binding.status, 'estimated'); close(binding.kdNm, 2, 1e-7);
+  close(binding.bestWithinBounds.background, 1, 1e-8); close(binding.bestWithinBounds.amplitude, 3, 1e-8);
+  assert(binding.bestWithinBounds.chiSquare < 1e-12); assert.equal(binding.fitted.length, 5);
+  assert.equal(binding.support.intervals.length, 1);
+  assert.equal(binding.support.intervals[0].lowerStatus, 'crossed'); assert.equal(binding.support.intervals[0].upperStatus, 'crossed');
+  await accepted(['binding', 'replay', path('binding.json'), '--format', 'tsv', '--output', path('binding-profile.tsv')]);
+  assert((await readFile(path('binding-profile.tsv'), 'utf8')).includes('profile_Kd_nM'));
+
+  for (const name of ['population', 'gene-pair', 'binding']) {
+    const verified = await accepted(['workflow', 'replay-experiment', '--input', path(name + '.json'),
+      '--output', path(name + '-verified.json')]);
+    assert.equal(JSON.parse(verified.stdout).verified, true);
+    assert.deepEqual(await readJson(name + '-verified.json'), await readJson(name + '.json'));
+    await accepted(['workflow', 'replay-experiment', '--input', path(name + '.json'), '--format', 'tsv', '--output', path(name + '-evidence.tsv')]);
+    assert((await readFile(path(name + '-evidence.tsv'), 'utf8')).length > 200);
+  }
+  const { createAnalysisRecord } = await import('../../../core/src/analysis-result');
+  const altered: import('../../../core/src/analysis-result').AnalysisRecord = structuredClone(bindingRecord);
+  (altered.fields.fit.value as { kdNm: number }).kdNm = 200;
+  const forged = await createAnalysisRecord({ method: altered.method,
+    inputs: altered.inputs.map(({ sha256: _sha, ...input }) => input), parameters: altered.parameters,
+    seed: altered.seed, references: altered.references, fields: altered.fields });
+  await writeJson('binding-forged.json', forged);
+  const rejected = await invoke(['workflow', 'replay-experiment', '--input', path('binding-forged.json'), '--output', path('binding-forgery-output.json')]);
+  assert.equal(rejected.code, 1); assert.equal(rejected.stdout, '');
+  assert(!(await readdir(cwd)).includes('binding-forgery-output.json'));
+  assert(!(await readdir(cwd)).some(name => name.endsWith('.db')));
+}
+
+it('computes quantitative research through the public launcher without a catalog', async () => {
   const cwd = await fixture();
   await advancedResearchCommands(cwd, args => run(cwd, args));
+  await quantitativeResearchCommands(cwd, args => run(cwd, args));
 }, 90000);
 
 it('embeds research workers in a relocated executable using the production two-stage configuration', async () => {
@@ -374,4 +494,5 @@ it('embeds research workers in a relocated executable using the production two-s
   // Only the executable and user input/output were copied: no source or sidecar worker.
   assert.deepEqual((await readdir(cwd)).sort(), [binaryName, 'from-embedded-worker.json', 'workflow.json'].sort());
   await advancedResearchCommands(cwd, args => run(cwd, args, executable, [], isolated));
+  await quantitativeResearchCommands(cwd, args => run(cwd, args, executable, [], isolated));
 }, 120000);

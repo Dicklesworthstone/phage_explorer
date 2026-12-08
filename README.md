@@ -2383,6 +2383,94 @@ saved experiment. The new method is `supplied-protein-rigid-superposition`,
 version 1, using the proper-rotation specialization of
 [Horn's unit-quaternion least-squares method](https://people.csail.mit.edu/bkph/papers/Absolute_Orientation.pdf).
 
+### Fit measured equilibrium binding curves
+
+The **Host Interactions** workbench now accepts supplied soluble 1:1 equilibrium
+titrations. Open **Measured protein–receptor binding**, enter the molecular identities
+and exact constructs, fixed total receptor concentration, assay conditions and
+source, and paste or import the measurement CSV/TSV. Assay identities are
+independent of the selected phage; this method fits measurements rather than
+predicting affinity from structures or sequence names.
+
+Measurements use these three columns:
+
+```csv
+ligand_total_nM,signal,signal_sd
+```
+
+Every row is an independent observation with an explicit positive known signal
+standard deviation. Replicate concentrations remain separate measurements.
+Both concentrations and Kd use **nM**. The receptor total is fixed within the
+curve and must describe active receptor concentration. Record the temperature,
+buffer, signal units, source of the standard deviations and the basis for
+declaring equilibrium and soluble 1:1 binding.
+
+The forward model uses the exact finite-depletion mass-action quadratic for
+complex concentration `C`, then predicts
+`signal = background + nonnegative amplitude × C / receptor_total`.
+Total ligand is not substituted for free ligand. Background and amplitude are
+reoptimized analytically at each Kd. A bounded log-Kd scan refines every sampled
+local minimum and each detected likelihood-support crossing. This follows the
+depletion model and identifiability cautions in
+[Jarmoskaite et al.](https://doi.org/10.7554/eLife.57264).
+
+The accepted result includes the fitted signal and error bars, standardized
+residuals, complete Kd profile, all detected support components and their
+endpoint statuses, local sensitivity diagnostics, reduced chi-square and
+search settings. Flat/decreasing signals, rank deficiency, unresolved search
+boundaries and multiple supported ranges withhold an identified Kd while
+retaining the best point inside the requested bounds for inspection.
+
+**Likelihood support is conditional numerical support, not automatically a
+calibrated confidence interval.** The default delta chi-square cutoff is
+3.841458820694124, but it does not establish coverage for an individual assay.
+The profile assumes independent Gaussian errors with the supplied known SDs;
+concentration errors, correlation and estimated-SD uncertainty are outside the
+likelihood. A small Kd relative to receptor total can remain unresolved even
+with the exact quadratic model. Inspect boundary status, sensitivity and residuals.
+
+To try the independently constructed synthetic example without a database:
+
+```bash
+phage-explorer binding template --output binding-example.json
+phage-explorer binding inspect binding-example.json
+phage-explorer binding fit binding-example.json --output binding-fit.json
+phage-explorer binding replay binding-fit.json \
+  --format tsv --output binding-profile.tsv
+phage-explorer workflow replay-experiment --input binding-fit.json \
+  --output verified-binding-fit.json
+```
+
+The template explicitly declares synthetic provenance. It uses prescribed
+occupancies and inverse mass action with receptor total 20 nM, Kd 5 nM,
+background 3 and amplitude 7. Its declared support cutoff gives approximately
+4.13984947–5.99055461 nM for the retained noiseless arithmetic observations and
+known SDs. This is a numerical control, not a measured molecular affinity.
+For actual observations, replace the template's measurements, identities,
+constructs, conditions and source, and set `provenance.kind` to `user-supplied`.
+The browser form authors the same complete input contract directly.
+
+**Export binding evidence JSON**, **Export all binding measurements and profile TSV**,
+and **Export accepted binding input JSON** retain the complete result and its
+original input. The browser can locally save
+the accepted experiment and freshly replay it. Draft edits leave accepted
+exports attached to their original source. The new `equilibrium-binding`
+version-1 record embeds exact original input text, including its BOM and
+whitespace, and numerical replay compares the complete canonical result.
+
+Inputs are bounded to **1,000,000 UTF-8 bytes**, **512 observations** and
+**65–1,025 grid points**, with at most **20,000 profile evaluations**. Saved
+evidence is limited to 10 MiB. Exceeding an evaluation budget fails without
+accepting a partial fit. The finite grid can miss extremely narrow unsampled
+features; both bounds and resolution are retained in the result. Native input
+may come from a file or `-` stdin; output files are created exclusively.
+
+The observation model requires increasing signal proportional to receptor
+occupancy. It does not model multivalent avidity, ligand competition, aggregation,
+nonequilibrium kinetics, mutation effects or host range. Experimental model
+declarations and source attribution remain supplied evidence, not independent
+validation by the application.
+
 ### Parsimonious host-model flux
 
 The sourced host-model workbench accepts an explicitly attributed COBRA JSON
