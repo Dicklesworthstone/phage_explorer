@@ -1,6 +1,6 @@
 /** One source-bound binding experiment, computed in an owned disposable worker. */
 import { analysisJson, parseAnalysisRecord, serializeAnalysisRecord, type AnalysisRecord } from '../../../core/src/analysis-result';
-import { BINDING_LIMITS, EQUILIBRIUM_BINDING_METHOD, createBindingRecord, exportBindingTsv, parseBindingCSV,
+import { BINDING_LIMITS, EQUILIBRIUM_BINDING_METHOD, bindingMethod, createBindingRecord, exportBindingTsv, parseBindingCSV,
   parseBindingInput, replayBindingRecord, type BindingInput } from '../../../core/src/analysis/equilibrium-binding';
 import { readLocalTextFile } from '../utils/fileSystem';
 
@@ -102,9 +102,10 @@ export class BindingAssaySession {
         : await abortable(Promise.resolve().then(() => { check(signal); return source(signal); }), signal);
       check(signal); const request: BindingRequest = { type, content }; validateBindingRequest(request);
       const saved = type === 'replay' ? await abortable(parseAnalysisRecord(content.replace(/^\uFEFF/, ''), {
-        methodId: EQUILIBRIUM_BINDING_METHOD.id, methodVersion: EQUILIBRIUM_BINDING_METHOD.version,
+        methodId: EQUILIBRIUM_BINDING_METHOD.id,
       }), signal) : null;
       check(signal);
+      const method = bindingMethod(saved?.method.version ?? EQUILIBRIUM_BINDING_METHOD.version);
       const inputText = saved ? saved.inputs[0]?.data : content;
       if (typeof inputText !== 'string' || saved && (saved.inputs.length !== 1 || saved.inputs[0].id !== 'experiment')) {
         throw new Error('Binding evidence must embed one complete original experiment.');
@@ -116,7 +117,7 @@ export class BindingAssaySession {
       const demo = input.provenance.kind === 'synthetic';
       // No second numerical fit on the UI thread. Bind the trusted worker result
       // to exact captured input bytes, observation rows, model and evidence kind.
-      if (canonical(record.method) !== canonical(EQUILIBRIUM_BINDING_METHOD) || record.inputs.length !== 1
+      if (canonical(record.method) !== canonical(method) || record.inputs.length !== 1
         || record.inputs[0].id !== 'experiment' || record.inputs[0].data !== inputText || record.inputs[0].accession !== null
         || record.inputs[0].source !== (demo ? 'demo' : 'local') || canonical(record.parameters) !== canonical(input.options)
         || record.seed !== null || Object.keys(record.fields).sort().join('|') !== 'fit|measurements'

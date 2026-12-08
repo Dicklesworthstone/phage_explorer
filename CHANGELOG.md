@@ -21,6 +21,10 @@ All notable changes to [Phage Explorer](https://github.com/Dicklesworthstone/pha
   charts and complete tables, accepted input/JSON/TSV export and local save/replay.
   Add `binding template|inspect|fit|replay`, preserving exact source bytes across
   browser and native input. Shared readers retain their existing default behavior.
+- Use deterministic bounded logarithm/exponential arithmetic for method version 2
+  so new browser/native records retain exact canonical replay across JavaScript
+  engines. Preserve the original version-1 descriptor and computation path for
+  existing evidence; no numeric tolerance weakens result verification.
 - Extend public-launcher and relocated standalone-executable verification with
   independent binding, population and metabolic-pair controls plus fresh shared
   replay. Mounted React controls exercise actual workers and reject forged evidence.

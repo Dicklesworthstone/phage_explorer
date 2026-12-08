@@ -2454,9 +2454,15 @@ The browser form authors the same complete input contract directly.
 and **Export accepted binding input JSON** retain the complete result and its
 original input. The browser can locally save
 the accepted experiment and freshly replay it. Draft edits leave accepted
-exports attached to their original source. The new `equilibrium-binding`
-version-1 record embeds exact original input text, including its BOM and
-whitespace, and numerical replay compares the complete canonical result.
+exports attached to their original source. New `equilibrium-binding` records use
+method **version 2**, with deterministic bounded logarithm/exponential routines
+so JavaScript engines produce the same complete numerical evidence. Every record
+embeds exact original input text, including its BOM and whitespace. Replay
+recomputes and compares the complete canonical result; it does not accept altered
+claims through a numeric tolerance. Existing version-1 evidence retains its
+original method and replay behavior, which can depend on the originating engine's
+transcendental results. Refitting its retained input creates a separate version-2
+result without relabeling the old evidence.
 
 Inputs are bounded to **1,000,000 UTF-8 bytes**, **512 observations** and
 **65–1,025 grid points**, with at most **20,000 profile evaluations**. Saved

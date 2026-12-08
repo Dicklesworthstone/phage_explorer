@@ -3,9 +3,20 @@
  */
 import { analysisJson, createAnalysisRecord, parseAnalysisRecord, serializeAnalysisRecord,
   type AnalysisField, type AnalysisRecord } from '../analysis-result';
+import { bindingExp, bindingLog, BINDING_LN10 } from './binding-arithmetic';
 
-export const EQUILIBRIUM_BINDING_METHOD = { id: 'equilibrium-binding', version: '1',
+export const EQUILIBRIUM_BINDING_METHOD_V1 = { id: 'equilibrium-binding', version: '1',
   implementation: 'Finite-depletion 1:1 equilibrium; known-sigma Gaussian likelihood; analytic background/nonnegative amplitude profiling; bounded log-Kd scan, local refinement and likelihood-support crossings' } as const;
+export const EQUILIBRIUM_BINDING_METHOD = { id: 'equilibrium-binding', version: '2',
+  implementation: 'Finite-depletion 1:1 equilibrium; known-sigma Gaussian likelihood; analytic background/nonnegative amplitude profiling; bounded log-Kd scan, local refinement and likelihood-support crossings; deterministic bounded log/exp arithmetic for exact cross-engine numerical replay' } as const;
+export function bindingMethod(version: string): typeof EQUILIBRIUM_BINDING_METHOD | typeof EQUILIBRIUM_BINDING_METHOD_V1 {
+  if (version === '1') return EQUILIBRIUM_BINDING_METHOD_V1;
+  if (version === '2') return EQUILIBRIUM_BINDING_METHOD;
+  throw new Error('Unsupported equilibrium-binding method version.');
+}
+const legacyArithmetic = { log: Math.log, exp: Math.exp, log10: Math.log10, square: (value: number) => value ** 2 };
+const portableArithmetic = { log: bindingLog, exp: bindingExp, log10: (value: number) => bindingLog(value) / BINDING_LN10,
+  square: (value: number) => value * value };
 export const BINDING_LIMITS = { bytes: 1_000_000, rows: 512, gridPoints: 1025, evaluations: 20_000,
   concentrationMinNm: 1e-12, concentrationMaxNm: 1e12 } as const;
 export interface BindingObservation { ligandTotalNm: number; signal: number; sigma: number }
@@ -145,12 +156,12 @@ export function equilibriumBindingState(receptorTotalNm: number, ligandTotalNm: 
   number(receptorTotalNm, BINDING_LIMITS.concentrationMinNm, BINDING_LIMITS.concentrationMaxNm, 'Receptor concentration');
   number(ligandTotalNm, 0, BINDING_LIMITS.concentrationMaxNm, 'Ligand concentration');
   number(kdNm, BINDING_LIMITS.concentrationMinNm, BINDING_LIMITS.concentrationMaxNm, 'Kd');
-  return equilibriumUnchecked(receptorTotalNm, ligandTotalNm, kdNm);
+  return equilibriumUnchecked(receptorTotalNm, ligandTotalNm, kdNm, portableArithmetic.square);
 }
-function equilibriumUnchecked(receptor: number, ligand: number, kd: number) {
+function equilibriumUnchecked(receptor: number, ligand: number, kd: number, square: (value: number) => number) {
   if (!ligand) return { complexNm: 0, receptorOccupancy: 0, derivativeLogKd: 0 };
   const scale = Math.max(receptor, ligand, kd), r = receptor / scale, l = ligand / scale, k = kd / scale;
-  const root = Math.sqrt((r - l) ** 2 + 2 * k * (r + l) + k * k);
+  const root = Math.sqrt(square(r - l) + 2 * k * (r + l) + k * k);
   const receptorOccupancy = Math.min(1, ligand / receptor, 2 * l / (r + l + k + root));
   return { complexNm: Math.min(receptor, ligand, receptor * receptorOccupancy), receptorOccupancy,
     derivativeLogKd: -k * receptorOccupancy / root };
@@ -165,29 +176,31 @@ interface ProfileEvaluation {
   slope: number; xmin: number; span: number; meanZ: number; varianceZ: number;
 }
 
-export function fitBinding(supplied: readonly BindingObservation[], receptorTotalNm: number, suppliedOptions: BindingOptions): BindingFit {
+export function fitBinding(supplied: readonly BindingObservation[], receptorTotalNm: number, suppliedOptions: BindingOptions,
+  version: '1' | '2' = EQUILIBRIUM_BINDING_METHOD.version): BindingFit {
+  const math = bindingMethod(version).version === '1' ? legacyArithmetic : portableArithmetic;
   const rows = observations(supplied), options = resolveBindingOptions(suppliedOptions);
   number(receptorTotalNm, BINDING_LIMITS.concentrationMinNm, BINDING_LIMITS.concentrationMaxNm, 'Fixed total receptor concentration in nM');
-  const minSigma = Math.min(...rows.map(row => row.sigma)), weights = rows.map(row => (minSigma / row.sigma) ** 2);
+  const minSigma = Math.min(...rows.map(row => row.sigma)), weights = rows.map(row => math.square(minSigma / row.sigma));
   const totalWeight = sum(weights), yOrigin = rows[0].signal;
   const meanY = yOrigin + sum(rows.map((row, i) => weights[i] * (row.signal - yOrigin))) / totalWeight;
-  const logMin = Math.log(options.kdMinNm), logMax = Math.log(options.kdMaxNm);
+  const logMin = math.log(options.kdMinNm), logMax = math.log(options.kdMaxNm);
   const cache = new Map<number, ProfileEvaluation>();
   const evaluate = (logKd: number): ProfileEvaluation => {
     const cached = cache.get(logKd); if (cached) return cached;
     if (cache.size >= BINDING_LIMITS.evaluations) throw new Error('Binding profile exceeded its 20,000-evaluation budget. Narrow the declared Kd range or use fewer grid points; no partial fit was accepted.');
-    const kdNm = logKd === logMin ? options.kdMinNm : logKd === logMax ? options.kdMaxNm : Math.exp(logKd);
-    const states = rows.map(row => equilibriumUnchecked(receptorTotalNm, row.ligandTotalNm, kdNm));
+    const kdNm = logKd === logMin ? options.kdMinNm : logKd === logMax ? options.kdMaxNm : math.exp(logKd);
+    const states = rows.map(row => equilibriumUnchecked(receptorTotalNm, row.ligandTotalNm, kdNm, math.square));
     const occupancy = states.map(state => state.receptorOccupancy), xmin = Math.min(...occupancy), span = Math.max(...occupancy) - xmin;
     // Center and scale occupancy before solving the two-column weighted problem.
     // Predictions remain centered even when baseline and amplitude nearly cancel.
     const z = occupancy.map(x => span ? (x - xmin) / span : 0), meanZ = sum(z.map((x, i) => x * weights[i])) / totalWeight;
-    const varianceZ = sum(z.map((x, i) => weights[i] * (x - meanZ) ** 2));
+    const varianceZ = sum(z.map((x, i) => weights[i] * math.square(x - meanZ)));
     const covariance = sum(rows.map((row, i) => weights[i] * (z[i] - meanZ) * (row.signal - meanY)));
     const slope = varianceZ > 0 ? Math.max(0, covariance / varianceZ) : 0;
     const amplitude = span ? slope / span : 0, background = meanY - amplitude * (xmin + span * meanZ);
     const predicted = z.map(x => meanY + slope * (x - meanZ));
-    const chiSquare = sum(rows.map((row, i) => ((row.signal - predicted[i]) / row.sigma) ** 2));
+    const chiSquare = sum(rows.map((row, i) => math.square((row.signal - predicted[i]) / row.sigma)));
     if (![amplitude, background, chiSquare, ...predicted].every(Number.isFinite)) throw new Error('Binding profile exceeds the supported numerical range.');
     const result = { logKd, kdNm, background, amplitude, chiSquare, nuisanceRank: span && varianceZ > 0 ? 2 : 1,
       slope, xmin, span, meanZ, varianceZ };
@@ -239,7 +252,7 @@ export function fitBinding(supplied: readonly BindingObservation[], receptorTota
   // Schur-complement information, not the unprofiled slope of the binding curve.
   // Retain only scalar profile evaluations; row arrays are rebuilt once for the
   // accepted optimum so memory is O(rows + evaluations), not their product.
-  const bestStates = rows.map(row => equilibriumUnchecked(receptorTotalNm, row.ligandTotalNm, best.kdNm));
+  const bestStates = rows.map(row => equilibriumUnchecked(receptorTotalNm, row.ligandTotalNm, best.kdNm, math.square));
   const bestZ = bestStates.map(state => best.span ? (state.receptorOccupancy - best.xmin) / best.span : 0);
   const bestDerivative = bestStates.map(state => state.derivativeLogKd);
   const bestPredicted = bestZ.map(z => meanY + best.slope * (z - best.meanZ));
@@ -247,8 +260,8 @@ export function fitBinding(supplied: readonly BindingObservation[], receptorTota
   const derivativeSlope = best.varianceZ > 0
     ? sum(bestDerivative.map((d, i) => weights[i] * (bestZ[i] - best.meanZ) * (d - meanD))) / best.varianceZ : 0;
   const derivativeResidual = bestDerivative.map((d, i) => d - meanD - derivativeSlope * (bestZ[i] - best.meanZ));
-  const unprofiledInformation = sum(bestDerivative.map((d, i) => (best.amplitude * d / rows[i].sigma) ** 2));
-  const profileLogKdInformation = sum(derivativeResidual.map((d, i) => (best.amplitude * d / rows[i].sigma) ** 2));
+  const unprofiledInformation = sum(bestDerivative.map((d, i) => math.square(best.amplitude * d / rows[i].sigma)));
+  const profileLogKdInformation = sum(derivativeResidual.map((d, i) => math.square(best.amplitude * d / rows[i].sigma)));
   if (![unprofiledInformation, profileLogKdInformation].every(Number.isFinite)) throw new Error('Binding information exceeds the supported numerical range.');
   const amplitudeAtZero = best.amplitude === 0;
   const informative = !amplitudeAtZero && best.nuisanceRank === 2 && profileLogKdInformation > 1e-10
@@ -294,14 +307,16 @@ export function fitBinding(supplied: readonly BindingObservation[], receptorTota
     support: { deltaChiSquare: options.supportDeltaChiSquare, intervals,
       interpretation: 'Profile likelihood support within explicit finite bounds; both signal nuisance parameters are reoptimized at every Kd. No coverage calibration is asserted.' },
     search: { kdMinNm: options.kdMinNm, kdMaxNm: options.kdMaxNm, gridPoints: options.gridPoints,
-      log10GridStep: (Math.log10(options.kdMaxNm) - Math.log10(options.kdMinNm)) / (options.gridPoints - 1), evaluations: cache.size,
+      log10GridStep: (math.log10(options.kdMaxNm) - math.log10(options.kdMinNm)) / (options.gridPoints - 1), evaluations: cache.size,
       method: 'bounded-grid-and-local-refinement' }, profile,
     fitted: rows.map((row, i) => ({ ...row, complexNm: bestStates[i].complexNm,
       receptorOccupancy: bestStates[i].receptorOccupancy, predictedSignal: bestPredicted[i], standardizedResidual: (row.signal - bestPredicted[i]) / row.sigma })), warnings };
 }
 
-export async function createBindingRecord(content: string): Promise<AnalysisRecord> {
-  const input = parseBindingInput(content), rows = parseBindingCSV(input.csv), fit = fitBinding(rows, input.receptorTotalNm, input.options);
+/** Fresh fits use portable v2; explicit v1 is retained only for legacy record reproduction. */
+export async function createBindingRecord(content: string, version: '1' | '2' = EQUILIBRIUM_BINDING_METHOD.version): Promise<AnalysisRecord> {
+  const method = bindingMethod(version);
+  const input = parseBindingInput(content), rows = parseBindingCSV(input.csv), fit = fitBinding(rows, input.receptorTotalNm, input.options, version);
   const demo = input.provenance.kind === 'synthetic', coverage = { available: rows.length, total: rows.length, unit: 'records' as const };
   const base = { units: 'records' as const, coverage, limitations: fit.warnings };
   const assumptions = ['Explicit author-declared synthetic equilibrium measurements; arithmetic example, not measured biological affinity.'];
@@ -312,7 +327,7 @@ export async function createBindingRecord(content: string): Promise<AnalysisReco
   const measurements: AnalysisField = demo
     ? { ...base, label: 'Complete synthetic binding signals and declared uncertainties', kind: 'demo', value: analysisJson(rows), assumptions }
     : { ...base, label: 'Complete supplied binding signals and declared uncertainties', kind: 'observation', value: analysisJson(rows), sourceInput: 'experiment' };
-  return createAnalysisRecord({ method: EQUILIBRIUM_BINDING_METHOD,
+  return createAnalysisRecord({ method,
     inputs: [{ id: 'experiment', accession: null, source: demo ? 'demo' : 'local',
       description: 'Exact original equilibrium-binding JSON, including molecular constructs, fixed receptor total, conditions, original CSV, known-sigma declaration, provenance and search options.', data: content }],
     parameters: { ...input.options }, seed: null,
@@ -323,16 +338,17 @@ export async function createBindingRecord(content: string): Promise<AnalysisReco
     ], fields: { fit: fitField, measurements } });
 }
 export async function replayBindingRecord(content: string): Promise<AnalysisRecord> {
-  const saved = await parseAnalysisRecord(content, { methodId: EQUILIBRIUM_BINDING_METHOD.id, methodVersion: EQUILIBRIUM_BINDING_METHOD.version });
+  const saved = await parseAnalysisRecord(content, { methodId: EQUILIBRIUM_BINDING_METHOD.id });
+  const method = bindingMethod(saved.method.version);
   if (saved.inputs.length !== 1 || saved.inputs[0].id !== 'experiment' || typeof saved.inputs[0].data !== 'string') {
     throw new Error('Binding replay requires one exact embedded original experiment.');
   }
-  const fresh = await createBindingRecord(saved.inputs[0].data);
+  const fresh = await createBindingRecord(saved.inputs[0].data, method.version);
   if (serializeAnalysisRecord(fresh) !== serializeAnalysisRecord(saved)) throw new Error('Recomputed binding fit, support, source or interpretation differs from the saved evidence.');
   return fresh;
 }
 export function exportBindingTsv(record: AnalysisRecord): string {
-  if (record.method.id !== EQUILIBRIUM_BINDING_METHOD.id || record.method.version !== EQUILIBRIUM_BINDING_METHOD.version
+  if (record.method.id !== EQUILIBRIUM_BINDING_METHOD.id || !['1', '2'].includes(record.method.version)
     || record.inputs.length !== 1 || record.inputs[0].id !== 'experiment' || typeof record.inputs[0].data !== 'string' || !record.fields.fit) {
     throw new Error('Expected accepted equilibrium-binding evidence. Replay imported records before exporting.');
   }

@@ -431,6 +431,7 @@ async function quantitativeResearchCommands(cwd: string, invoke: (args: string[]
   await accepted(['binding', 'fit', path('binding-input.json'), '--output', path('binding.json')]);
   const bindingRecord = await readJson('binding.json'), binding = bindingRecord.fields.fit.value;
   assert.equal(bindingRecord.method.id, 'equilibrium-binding');
+  assert.equal(bindingRecord.method.version, '2');
   assert.equal(bindingRecord.inputs[0].data, bindingSource);
   assert.equal(binding.status, 'estimated'); close(binding.kdNm, 2, 1e-7);
   close(binding.bestWithinBounds.background, 1, 1e-8); close(binding.bestWithinBounds.amplitude, 3, 1e-8);

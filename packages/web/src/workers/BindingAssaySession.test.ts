@@ -58,6 +58,30 @@ describe('binding worker ownership and exact portable source', () => {
     expect(state.getSnapshot().busy).toBe(false); expect(workers.every(worker => worker.terminations === 1)).toBe(true);
   });
 
+  it('replays original version-1 evidence and explicitly refits its input as version 2', async () => {
+    const legacy = await Bun.file(new URL('../../../core/src/analysis/fixtures/equilibrium-binding-v1.json', import.meta.url)).text();
+    const workers: Worker[] = [];
+    const state = new BindingAssaySession(() => {
+      const worker = new Worker(new URL('./binding-assay.worker.ts', import.meta.url), { type: 'module' }); workers.push(worker); return worker;
+    });
+    state.activate();
+    try {
+      expect(await state.run('replay', legacy)).toBe(true);
+      const original = state.getSnapshot().accepted!;
+      expect(original.record.method.version).toBe('1');
+      expect(original.record.resultId).toBe('471fb900577d2a44fcb8de7585e7890e51d0b9c6d466bc27d6fab09253445448');
+      expect(original.verifiedReplay).toBe(true);
+      expect(await state.run('fit', original.inputText)).toBe(true);
+      const current = state.getSnapshot().accepted!;
+      expect(current.record.method.version).toBe('2'); expect(current.inputText).toBe(original.inputText);
+      expect(current.record.resultId).not.toBe(original.record.resultId);
+      expect(original.record.method.version).toBe('1');
+      const unsupported = await resign(original.record, record => { record.method.version = '999'; });
+      expect(await state.run('replay', serializeAnalysisRecord(unsupported))).toBe(false);
+      expect(state.getSnapshot().accepted).toBe(current);
+    } finally { state.deactivate(); for (const worker of workers) worker.terminate(); }
+  });
+
   it('rejects worker output from different bytes and different evidence kinds', async () => {
     let fixture = await createBindingRecord(JSON.stringify(createBindingTemplate()));
     const { state } = session(() => new Endpoint(async () => ({ type: 'result', record: fixture })));

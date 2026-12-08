@@ -1,0 +1,710 @@
+{
+  "cacheKey": "1a9acff962096e5ce3c8e764f1b42eb880e22ae6352023e84296bff5e81d680b",
+  "fields": {
+    "fit": {
+      "assumptions": [
+        "Explicit author-declared synthetic equilibrium measurements; arithmetic example, not measured biological affinity."
+      ],
+      "coverage": {
+        "available": 6,
+        "total": 6,
+        "unit": "records"
+      },
+      "kind": "demo",
+      "label": "Synthetic equilibrium-binding fit and likelihood support",
+      "limitations": [
+        "This is a conditional fit to supplied soluble 1:1 equilibrium measurements, not affinity predicted from a sequence, structure or phage selection, and not a host-range prediction.",
+        "Total receptor concentration is fixed across this curve. Signal is background plus a nonnegative amplitude times receptor occupancy; decreasing-signal assays require a different observation model.",
+        "Equilibrium, active concentrations, 1:1 stoichiometry and linear signal response are declarations, not verified experimental facts. Multivalent avidity, aggregation, ligand competition and kinetic measurements are outside this model.",
+        "Independent Gaussian measurement errors and the supplied known standard deviations are assumed. Concentration uncertainty, correlated errors and uncertainty in estimated standard deviations are not fitted.",
+        "Reduced chi-square uses nominal local model rank as a residual diagnostic, not a calibrated goodness-of-fit test or p-value.",
+        "Likelihood support is numerical support at the supplied delta chi-square cutoff. It is not automatically a calibrated confidence interval, even when the cutoff is 3.841458820694124.",
+        "The log-Kd grid and local refinements are bounded and resolution limited; extremely narrow unsampled features can be missed. Search-boundary endpoints do not exclude values beyond the search range."
+      ],
+      "units": "records",
+      "value": {
+        "bestWithinBounds": {
+          "amplitude": 6.999999999989427,
+          "background": 2.9999999999985025,
+          "chiSquare": 1.4906762791417318e-20,
+          "kdNm": 4.999999999942569
+        },
+        "distinctLigandConcentrations": 6,
+        "fitted": [
+          {
+            "complexNm": 0,
+            "ligandTotalNm": 0,
+            "predictedSignal": 2.9999999999985025,
+            "receptorOccupancy": 0,
+            "sigma": 0.05,
+            "signal": 3,
+            "standardizedResidual": 2.994937631228822e-11
+          },
+          {
+            "complexNm": 2.000000000004876,
+            "ligandTotalNm": 2.5555555555555554,
+            "predictedSignal": 3.699999999999152,
+            "receptorOccupancy": 0.10000000000024381,
+            "sigma": 0.05,
+            "signal": 3.7,
+            "standardizedResidual": 1.6964207816272392e-11
+          },
+          {
+            "complexNm": 5.0000000000132525,
+            "ligandTotalNm": 6.666666666666667,
+            "predictedSignal": 4.750000000000497,
+            "receptorOccupancy": 0.25000000000066264,
+            "sigma": 0.05,
+            "signal": 4.75,
+            "standardizedResidual": -9.947598300641403e-12
+          },
+          {
+            "complexNm": 10.000000000028715,
+            "ligandTotalNm": 15,
+            "predictedSignal": 6.500000000003267,
+            "receptorOccupancy": 0.5000000000014357,
+            "sigma": 0.05,
+            "signal": 6.5,
+            "standardizedResidual": -6.533440455314121e-11
+          },
+          {
+            "complexNm": 15.000000000034461,
+            "ligandTotalNm": 30,
+            "predictedSignal": 8.250000000002634,
+            "receptorOccupancy": 0.7500000000017231,
+            "sigma": 0.05,
+            "signal": 8.25,
+            "standardizedResidual": -5.268674385661143e-11
+          },
+          {
+            "complexNm": 18.00000000001988,
+            "ligandTotalNm": 63.00000000000001,
+            "predictedSignal": 9.299999999995945,
+            "receptorOccupancy": 0.900000000000994,
+            "sigma": 0.05,
+            "signal": 9.3,
+            "standardizedResidual": 8.110845328701544e-11
+          }
+        ],
+        "identifiability": {
+          "amplitudeAtZero": false,
+          "jacobianRank": 3,
+          "nuisanceRank": 2,
+          "optimumAtSearchBoundary": false,
+          "profileFlat": false,
+          "profileLogKdInformation": 112.96078002202461
+        },
+        "kdNm": 4.999999999942569,
+        "observations": 6,
+        "profile": [
+          {
+            "amplitude": 5.643502405134664,
+            "background": 2.896376527851826,
+            "chiSquare": 430.25758608965083,
+            "deltaChiSquare": 430.25758608965083,
+            "kdNm": 0.0001
+          },
+          {
+            "amplitude": 5.643524664982099,
+            "background": 2.896375603850891,
+            "chiSquare": 430.2393377619573,
+            "deltaChiSquare": 430.2393377619573,
+            "kdNm": 0.00013823722273579014
+          },
+          {
+            "amplitude": 5.643555434825691,
+            "background": 2.896374326813108,
+            "chiSquare": 430.2141140761861,
+            "deltaChiSquare": 430.2141140761861,
+            "kdNm": 0.00019109529749704405
+          },
+          {
+            "amplitude": 5.643597967239091,
+            "background": 2.896372561997791,
+            "chiSquare": 430.1792499393366,
+            "deltaChiSquare": 430.1792499393366,
+            "kdNm": 0.00026416483203860934
+          },
+          {
+            "amplitude": 5.643656757204022,
+            "background": 2.8963701233714523,
+            "chiSquare": 430.131063103296,
+            "deltaChiSquare": 430.131063103296,
+            "kdNm": 0.000365174127254838
+          },
+          {
+            "amplitude": 5.6437380160030095,
+            "background": 2.8963667542024933,
+            "chiSquare": 430.0644669632843,
+            "deltaChiSquare": 430.0644669632843,
+            "kdNm": 0.0005048065716667477
+          },
+          {
+            "amplitude": 5.643850325252748,
+            "background": 2.896362100424528,
+            "chiSquare": 429.9724368730092,
+            "deltaChiSquare": 429.9724368730092,
+            "kdNm": 0.0006978305848598669
+          },
+          {
+            "amplitude": 5.644005538995145,
+            "background": 2.8963556741742718,
+            "chiSquare": 429.8452753899546,
+            "deltaChiSquare": 429.8452753899546,
+            "kdNm": 0.0009646616199111995
+          },
+          {
+            "amplitude": 5.644220026861974,
+            "background": 2.8963468040725306,
+            "chiSquare": 429.66960227780464,
+            "deltaChiSquare": 429.66960227780464,
+            "kdNm": 0.0013335214321633251
+          },
+          {
+            "amplitude": 5.6445163852435485,
+            "background": 2.8963345677977403,
+            "chiSquare": 429.4269691692788,
+            "deltaChiSquare": 429.4269691692788,
+            "kdNm": 0.0018434229924091127
+          },
+          {
+            "amplitude": 5.6449257888,
+            "background": 2.8963177013539023,
+            "chiSquare": 429.091965126967,
+            "deltaChiSquare": 429.091965126967,
+            "kdNm": 0.0025482967479793484
+          },
+          {
+            "amplitude": 5.645491214656795,
+            "background": 2.896294478338281,
+            "chiSquare": 428.62963686736947,
+            "deltaChiSquare": 428.62963686736947,
+            "kdNm": 0.0035226946514731027
+          },
+          {
+            "amplitude": 5.646271849412036,
+            "background": 2.8962625519107044,
+            "chiSquare": 427.9919962600582,
+            "deltaChiSquare": 427.9919962600582,
+            "kdNm": 0.004869675251658635
+          },
+          {
+            "amplitude": 5.647349087081599,
+            "background": 2.8962187530135743,
+            "chiSquare": 427.1133309030047,
+            "deltaChiSquare": 427.1133309030047,
+            "kdNm": 0.0067317038241449904
+          },
+          {
+            "amplitude": 5.648834644212501,
+            "background": 2.89615884261881,
+            "chiSquare": 425.90398022213617,
+            "deltaChiSquare": 425.90398022213617,
+            "kdNm": 0.009305720409296997
+          },
+          {
+            "amplitude": 5.650881450605725,
+            "background": 2.896077227064351,
+            "chiSquare": 424.2422104234374,
+            "deltaChiSquare": 424.2422104234374,
+            "kdNm": 0.01286396944936975
+          },
+          {
+            "amplitude": 5.653698102792432,
+            "background": 2.8959666705640514,
+            "chiSquare": 421.9638580646106,
+            "deltaChiSquare": 421.9638580646106,
+            "kdNm": 0.01778279410038924
+          },
+          {
+            "amplitude": 5.657567754759282,
+            "background": 2.895818089193519,
+            "chiSquare": 418.84958826601826,
+            "deltaChiSquare": 418.84958826601826,
+            "kdNm": 0.024582440689202
+          },
+          {
+            "amplitude": 5.6628722978325055,
+            "background": 2.895620604421004,
+            "chiSquare": 414.61004988044,
+            "deltaChiSquare": 414.61004988044,
+            "kdNm": 0.03398208328942562
+          },
+          {
+            "amplitude": 5.670122442522152,
+            "background": 2.895362198133387,
+            "chiSquare": 408.870075880746,
+            "deltaChiSquare": 408.870075880746,
+            "kdNm": 0.04697588816706493
+          },
+          {
+            "amplitude": 5.679993724281363,
+            "background": 2.895031577694978,
+            "chiSquare": 401.15456152904505,
+            "deltaChiSquare": 401.15456152904505,
+            "kdNm": 0.06493816315762117
+          },
+          {
+            "amplitude": 5.693367398233428,
+            "background": 2.8946222568114104,
+            "chiSquare": 390.88086111207315,
+            "deltaChiSquare": 390.88086111207315,
+            "kdNm": 0.08976871324473153
+          },
+          {
+            "amplitude": 5.711373684398059,
+            "background": 2.8941403842910916,
+            "chiSquare": 377.36529518714724,
+            "deltaChiSquare": 377.36529518714724,
+            "kdNm": 0.12409377607517204
+          },
+          {
+            "amplitude": 5.735433188920077,
+            "background": 2.893618437626328,
+            "chiSquare": 359.8539377336451,
+            "deltaChiSquare": 359.8539377336451,
+            "kdNm": 0.17154378963428793
+          },
+          {
+            "amplitude": 5.767291268252273,
+            "background": 2.893137360443285,
+            "chiSquare": 337.5889467774623,
+            "deltaChiSquare": 337.5889467774623,
+            "kdNm": 0.23713737056616568
+          },
+          {
+            "amplitude": 5.809040594356808,
+            "background": 2.892859746372145,
+            "chiSquare": 309.91989564473255,
+            "deltaChiSquare": 309.91989564473255,
+            "kdNm": 0.3278121151393462
+          },
+          {
+            "amplitude": 5.863130080269856,
+            "background": 2.8930757921298733,
+            "chiSquare": 276.4643129362561,
+            "deltaChiSquare": 276.4643129362561,
+            "kdNm": 0.45315836376008245
+          },
+          {
+            "amplitude": 5.9323641960172235,
+            "background": 2.8942613004852418,
+            "chiSquare": 237.31371424661336,
+            "deltaChiSquare": 237.31371424661336,
+            "kdNm": 0.6264335366568856
+          },
+          {
+            "amplitude": 6.019906206798451,
+            "background": 2.8971421531776347,
+            "chiSquare": 193.27149133233422,
+            "deltaChiSquare": 193.27149133233422,
+            "kdNm": 0.8659643233600659
+          },
+          {
+            "amplitude": 6.129313007588121,
+            "background": 2.902751778448622,
+            "chiSquare": 146.09557376579517,
+            "deltaChiSquare": 146.09557376579517,
+            "kdNm": 1.1970850304957312
+          },
+          {
+            "amplitude": 6.264647923526659,
+            "background": 2.9124580955219397,
+            "chiSquare": 98.6989906769764,
+            "deltaChiSquare": 98.6989906769764,
+            "kdNm": 1.6548170999431808
+          },
+          {
+            "amplitude": 6.430737404535182,
+            "background": 2.927928140362216,
+            "chiSquare": 55.236902263276605,
+            "deltaChiSquare": 55.236902263276605,
+            "kdNm": 2.287573200318396
+          },
+          {
+            "amplitude": 6.633650447907255,
+            "background": 2.95099909974047,
+            "chiSquare": 20.991010990583987,
+            "deltaChiSquare": 20.991010990583987,
+            "kdNm": 3.1622776601683813
+          },
+          {
+            "amplitude": 6.836243929897732,
+            "background": 2.9772658867064807,
+            "chiSquare": 3.84145881968281,
+            "deltaChiSquare": 3.84145881968281,
+            "kdNm": 4.1398494706724875
+          },
+          {
+            "amplitude": 6.881478043965117,
+            "background": 2.9834413095797196,
+            "chiSquare": 1.9729284071481852,
+            "deltaChiSquare": 1.9729284071481852,
+            "kdNm": 4.371444812611094
+          },
+          {
+            "amplitude": 6.999999999989427,
+            "background": 2.9999999999985025,
+            "chiSquare": 1.4906762791417318e-20,
+            "deltaChiSquare": 0,
+            "kdNm": 4.999999999942569
+          },
+          {
+            "amplitude": 7.176434096489426,
+            "background": 3.0253242135866545,
+            "chiSquare": 3.8414588214189447,
+            "deltaChiSquare": 3.8414588214189447,
+            "kdNm": 5.990554609176277
+          },
+          {
+            "amplitude": 7.185471502031893,
+            "background": 3.0266344603747046,
+            "chiSquare": 4.22830611276075,
+            "deltaChiSquare": 4.22830611276075,
+            "kdNm": 6.042963902381337
+          },
+          {
+            "amplitude": 7.561573312309662,
+            "background": 3.0812237635389854,
+            "chiSquare": 32.933003133626954,
+            "deltaChiSquare": 32.933003133626954,
+            "kdNm": 8.353625469578262
+          },
+          {
+            "amplitude": 8.032371787167234,
+            "background": 3.1468550787868192,
+            "chiSquare": 91.48639643627978,
+            "deltaChiSquare": 91.48639643627978,
+            "kdNm": 11.547819846894587
+          },
+          {
+            "amplitude": 8.62957352362686,
+            "background": 3.2220805434161095,
+            "chiSquare": 180.8458023707512,
+            "deltaChiSquare": 180.8458023707512,
+            "kdNm": 15.963385442879437
+          },
+          {
+            "amplitude": 9.397240401719845,
+            "background": 3.3044729272835016,
+            "chiSquare": 299.26250782455867,
+            "deltaChiSquare": 299.26250782455867,
+            "kdNm": 22.06734069084589
+          },
+          {
+            "amplitude": 10.396256153582046,
+            "background": 3.390915708439004,
+            "chiSquare": 442.42578413162005,
+            "deltaChiSquare": 442.42578413162005,
+            "kdNm": 30.505278902670256
+          },
+          {
+            "amplitude": 11.710711694417082,
+            "background": 3.477988797093466,
+            "chiSquare": 603.9148684067809,
+            "deltaChiSquare": 603.9148684067809,
+            "kdNm": 42.16965034285825
+          },
+          {
+            "amplitude": 13.457088972555315,
+            "background": 3.56236561105513,
+            "chiSquare": 775.8630739018126,
+            "deltaChiSquare": 775.8630739018126,
+            "kdNm": 58.294153471360794
+          },
+          {
+            "amplitude": 15.797300400717965,
+            "background": 3.6411597115279224,
+            "chiSquare": 949.7928625976574,
+            "deltaChiSquare": 949.7928625976574,
+            "kdNm": 80.58421877614829
+          },
+          {
+            "amplitude": 18.956876257053764,
+            "background": 3.712182038124383,
+            "chiSquare": 1117.5778236844735,
+            "deltaChiSquare": 1117.5778236844735,
+            "kdNm": 111.39738599948024
+          },
+          {
+            "amplitude": 23.24998361787823,
+            "background": 3.7740829347019145,
+            "chiSquare": 1272.3984661313566,
+            "deltaChiSquare": 1272.3984661313566,
+            "kdNm": 153.99265260594927
+          },
+          {
+            "amplitude": 29.11361876659526,
+            "background": 3.826365249498175,
+            "chiSquare": 1409.4703552321134,
+            "deltaChiSquare": 1409.4703552321134,
+            "kdNm": 212.87516617963743
+          },
+          {
+            "amplitude": 37.15434870427754,
+            "background": 3.8692762030776535,
+            "chiSquare": 1526.346111382078,
+            "deltaChiSquare": 1526.346111382078,
+            "kdNm": 294.27271762092806
+          },
+          {
+            "amplitude": 48.21246860964844,
+            "background": 3.9036133110248654,
+            "chiSquare": 1622.7419979101846,
+            "deltaChiSquare": 1622.7419979101846,
+            "kdNm": 406.7944321083047
+          },
+          {
+            "amplitude": 63.45045997072553,
+            "background": 3.9304983167621783,
+            "chiSquare": 1700.0163671288674,
+            "deltaChiSquare": 1700.0163671288674,
+            "kdNm": 562.3413251903493
+          },
+          {
+            "amplitude": 84.47530316399435,
+            "background": 3.951171179318213,
+            "chiSquare": 1760.5177043276499,
+            "deltaChiSquare": 1760.5177043276499,
+            "kdNm": 777.3650302387764
+          },
+          {
+            "amplitude": 113.50777454430731,
+            "background": 3.9668365949935573,
+            "chiSquare": 1806.9941706199227,
+            "deltaChiSquare": 1806.9941706199227,
+            "kdNm": 1074.6078283213187
+          },
+          {
+            "amplitude": 153.6167583657723,
+            "background": 3.9785713928615998,
+            "chiSquare": 1842.166409688485,
+            "deltaChiSquare": 1842.166409688485,
+            "kdNm": 1485.5080171727775
+          },
+          {
+            "amplitude": 209.04340241115978,
+            "background": 3.9872838130995327,
+            "chiSquare": 1868.4782658309948,
+            "deltaChiSquare": 1868.4782658309948,
+            "kdNm": 2053.5250264571505
+          },
+          {
+            "amplitude": 285.64939567335495,
+            "background": 3.993708596402577,
+            "chiSquare": 1887.9899374543274,
+            "deltaChiSquare": 1887.9899374543274,
+            "kdNm": 2838.735964758752
+          },
+          {
+            "amplitude": 391.5367512257604,
+            "background": 3.998422358926084,
+            "chiSquare": 1902.3640450234052,
+            "deltaChiSquare": 1902.3640450234052,
+            "kdNm": 3924.1897584845337
+          },
+          {
+            "amplitude": 537.9046138928761,
+            "background": 4.0018677058538135,
+            "chiSquare": 1912.9017188111052,
+            "deltaChiSquare": 1912.9017188111052,
+            "kdNm": 5424.690937011325
+          },
+          {
+            "amplitude": 740.2336876001732,
+            "background": 4.0043789242159855,
+            "chiSquare": 1920.5990928946005,
+            "deltaChiSquare": 1920.5990928946005,
+            "kdNm": 7498.94209332456
+          },
+          {
+            "amplitude": 1019.9235363425147,
+            "background": 4.006205529688846,
+            "chiSquare": 1926.2068747332235,
+            "deltaChiSquare": 1926.2068747332235,
+            "kdNm": 10366.329284376987
+          },
+          {
+            "amplitude": 1406.5559182128804,
+            "background": 4.007532170126371,
+            "chiSquare": 1930.284425695574,
+            "deltaChiSquare": 1930.284425695574,
+            "kdNm": 14330.125702369643
+          },
+          {
+            "amplitude": 1941.023529931247,
+            "background": 4.008494638422756,
+            "chiSquare": 1933.2451310166987,
+            "deltaChiSquare": 1933.2451310166987,
+            "kdNm": 19809.56778550342
+          },
+          {
+            "amplitude": 2679.855073698139,
+            "background": 4.009192346625939,
+            "chiSquare": 1935.3926915343934,
+            "deltaChiSquare": 1935.3926915343934,
+            "kdNm": 27384.196342643572
+          },
+          {
+            "amplitude": 3701.194090722185,
+            "background": 4.009697833658491,
+            "chiSquare": 1936.9492735692418,
+            "deltaChiSquare": 1936.9492735692418,
+            "kdNm": 37855.15249258626
+          },
+          {
+            "amplitude": 5113.063919759881,
+            "background": 4.010063903484602,
+            "chiSquare": 1938.0768962950026,
+            "deltaChiSquare": 1938.0768962950026,
+            "kdNm": 52329.91146814943
+          },
+          {
+            "amplitude": 7064.792934789808,
+            "background": 4.01032892778589,
+            "chiSquare": 1938.8934512404562,
+            "deltaChiSquare": 1938.8934512404562,
+            "kdNm": 72339.41627366746
+          },
+          {
+            "amplitude": 9762.808467585779,
+            "background": 4.010520755660428,
+            "chiSquare": 1939.4845821736315,
+            "deltaChiSquare": 1939.4845821736315,
+            "kdNm": 100000
+          }
+        ],
+        "reason": "One interior Kd optimum has locally independent sensitivity and one support component bracketed inside the declared search range, conditional on the supplied measurement model.",
+        "receptorTotalNm": 20,
+        "reducedChiSquare": 4.9689209304724394e-21,
+        "residualDegreesOfFreedom": 3,
+        "search": {
+          "evaluations": 179,
+          "gridPoints": 65,
+          "kdMaxNm": 100000,
+          "kdMinNm": 0.0001,
+          "log10GridStep": 0.140625,
+          "method": "bounded-grid-and-local-refinement"
+        },
+        "status": "estimated",
+        "support": {
+          "deltaChiSquare": 3.841458820694124,
+          "interpretation": "Profile likelihood support within explicit finite bounds; both signal nuisance parameters are reoptimized at every Kd. No coverage calibration is asserted.",
+          "intervals": [
+            {
+              "lowerNm": 4.1398494706724875,
+              "lowerStatus": "crossed",
+              "upperNm": 5.990554609176277,
+              "upperStatus": "crossed"
+            }
+          ]
+        },
+        "warnings": [
+          "This is a conditional fit to supplied soluble 1:1 equilibrium measurements, not affinity predicted from a sequence, structure or phage selection, and not a host-range prediction.",
+          "Total receptor concentration is fixed across this curve. Signal is background plus a nonnegative amplitude times receptor occupancy; decreasing-signal assays require a different observation model.",
+          "Equilibrium, active concentrations, 1:1 stoichiometry and linear signal response are declarations, not verified experimental facts. Multivalent avidity, aggregation, ligand competition and kinetic measurements are outside this model.",
+          "Independent Gaussian measurement errors and the supplied known standard deviations are assumed. Concentration uncertainty, correlated errors and uncertainty in estimated standard deviations are not fitted.",
+          "Reduced chi-square uses nominal local model rank as a residual diagnostic, not a calibrated goodness-of-fit test or p-value.",
+          "Likelihood support is numerical support at the supplied delta chi-square cutoff. It is not automatically a calibrated confidence interval, even when the cutoff is 3.841458820694124.",
+          "The log-Kd grid and local refinements are bounded and resolution limited; extremely narrow unsampled features can be missed. Search-boundary endpoints do not exclude values beyond the search range."
+        ]
+      }
+    },
+    "measurements": {
+      "assumptions": [
+        "Explicit author-declared synthetic equilibrium measurements; arithmetic example, not measured biological affinity."
+      ],
+      "coverage": {
+        "available": 6,
+        "total": 6,
+        "unit": "records"
+      },
+      "kind": "demo",
+      "label": "Complete synthetic binding signals and declared uncertainties",
+      "limitations": [
+        "This is a conditional fit to supplied soluble 1:1 equilibrium measurements, not affinity predicted from a sequence, structure or phage selection, and not a host-range prediction.",
+        "Total receptor concentration is fixed across this curve. Signal is background plus a nonnegative amplitude times receptor occupancy; decreasing-signal assays require a different observation model.",
+        "Equilibrium, active concentrations, 1:1 stoichiometry and linear signal response are declarations, not verified experimental facts. Multivalent avidity, aggregation, ligand competition and kinetic measurements are outside this model.",
+        "Independent Gaussian measurement errors and the supplied known standard deviations are assumed. Concentration uncertainty, correlated errors and uncertainty in estimated standard deviations are not fitted.",
+        "Reduced chi-square uses nominal local model rank as a residual diagnostic, not a calibrated goodness-of-fit test or p-value.",
+        "Likelihood support is numerical support at the supplied delta chi-square cutoff. It is not automatically a calibrated confidence interval, even when the cutoff is 3.841458820694124.",
+        "The log-Kd grid and local refinements are bounded and resolution limited; extremely narrow unsampled features can be missed. Search-boundary endpoints do not exclude values beyond the search range."
+      ],
+      "units": "records",
+      "value": [
+        {
+          "ligandTotalNm": 0,
+          "sigma": 0.05,
+          "signal": 3
+        },
+        {
+          "ligandTotalNm": 2.5555555555555554,
+          "sigma": 0.05,
+          "signal": 3.7
+        },
+        {
+          "ligandTotalNm": 6.666666666666667,
+          "sigma": 0.05,
+          "signal": 4.75
+        },
+        {
+          "ligandTotalNm": 15,
+          "sigma": 0.05,
+          "signal": 6.5
+        },
+        {
+          "ligandTotalNm": 30,
+          "sigma": 0.05,
+          "signal": 8.25
+        },
+        {
+          "ligandTotalNm": 63.00000000000001,
+          "sigma": 0.05,
+          "signal": 9.3
+        }
+      ]
+    }
+  },
+  "format": "phage-explorer-analysis",
+  "inputs": [
+    {
+      "accession": null,
+      "data": "﻿{\n  \"format\": \"phage-explorer-binding-input\",\n  \"version\": 1,\n  \"measurement\": \"equilibrium-binding-signal\",\n  \"concentrationUnits\": \"nM\",\n  \"stoichiometry\": \"1:1\",\n  \"signalModel\": \"baseline-plus-receptor-occupancy\",\n  \"equilibriumDeclared\": true,\n  \"title\": \"Synthetic finite-depletion binding arithmetic example\",\n  \"provenance\": {\n    \"kind\": \"synthetic\",\n    \"source\": \"Hand-prescribed occupancies; inverse mass action with receptor total 20 nM, Kd 5 nM, background 3 and amplitude 7. No experimental data.\",\n    \"reference\": null,\n    \"license\": \"CC0-1.0\"\n  },\n  \"ligand\": {\n    \"id\": \"synthetic-ligand\",\n    \"accession\": null,\n    \"construct\": \"Invented soluble monovalent ligand; no sequence or actual affinity implied.\"\n  },\n  \"receptor\": {\n    \"id\": \"synthetic-receptor\",\n    \"accession\": null,\n    \"construct\": \"Invented soluble monovalent receptor; no sequence or actual affinity implied.\"\n  },\n  \"receptorTotalNm\": 20,\n  \"conditions\": {\n    \"temperatureC\": 25,\n    \"pH\": null,\n    \"buffer\": \"Synthetic example buffer\",\n    \"signalUnits\": \"arbitrary fluorescence units\",\n    \"sigmaSource\": \"Declared independent Gaussian sigma 0.05 for this arithmetic example; no random errors were sampled.\",\n    \"description\": \"Synthetic equilibrium increasing-signal curve with fixed receptor total; not a biological measurement.\"\n  },\n  \"csv\": \"ligand_total_nM,signal,signal_sd\\n0,3,0.05\\n2.5555555555555554,3.7,0.05\\n6.666666666666667,4.75,0.05\\n15,6.5,0.05\\n30,8.25,0.05\\n63.00000000000001,9.3,0.05\\n\",\n  \"options\": {\n    \"kdMinNm\": 0.0001,\n    \"kdMaxNm\": 100000,\n    \"gridPoints\": 65,\n    \"supportDeltaChiSquare\": 3.841458820694124\n  }\n}\n",
+      "description": "Exact original equilibrium-binding JSON, including molecular constructs, fixed receptor total, conditions, original CSV, known-sigma declaration, provenance and search options.",
+      "id": "experiment",
+      "sha256": "5a61ce0e1da1e9ff0f81a141e17a0ebc5954b6c02baabed0f8926a7d43c4af7f",
+      "source": "demo"
+    }
+  ],
+  "method": {
+    "id": "equilibrium-binding",
+    "implementation": "Finite-depletion 1:1 equilibrium; known-sigma Gaussian likelihood; analytic background/nonnegative amplitude profiling; bounded log-Kd scan, local refinement and likelihood-support crossings",
+    "version": "1"
+  },
+  "parameters": {
+    "gridPoints": 65,
+    "kdMaxNm": 100000,
+    "kdMinNm": 0.0001,
+    "supportDeltaChiSquare": 3.841458820694124
+  },
+  "references": [
+    {
+      "description": "Hand-prescribed occupancies; inverse mass action with receptor total 20 nM, Kd 5 nM, background 3 and amplitude 7. No experimental data.; reference not supplied; license CC0-1.0",
+      "id": "assay-source",
+      "version": "author-supplied"
+    },
+    {
+      "description": "https://doi.org/10.7554/eLife.57264; equation 5 and Figure 5: exact 1:1 depletion equation and the loss of Kd information in tight-binding regimes. https://pmc.ncbi.nlm.nih.gov/articles/PMC7452723/",
+      "id": "finite-depletion-binding",
+      "version": "Jarmoskaite-2020"
+    },
+    {
+      "description": "https://doi.org/10.1093/bioinformatics/btp358; profile-likelihood identifiability. This bounded known-sigma calculation reports descriptive support, not empirically calibrated coverage.",
+      "id": "profile-likelihood",
+      "version": "Raue-2009"
+    }
+  ],
+  "resultId": "471fb900577d2a44fcb8de7585e7890e51d0b9c6d466bc27d6fab09253445448",
+  "seed": null,
+  "version": 1
+}
