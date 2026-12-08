@@ -2120,6 +2120,96 @@ Saved fitted experiments reconstruct and verify the complete calculation when
 reopened. The default `--branch-lengths nj` preserves signed NJ lengths and
 existing experiment identities.
 
+### Fit JC69 likelihood branches before reconstructing ancestors
+
+The **Ancestral reconstruction** workbench now offers **Fit JC69 branch lengths**
+for an explicitly supplied homologous alignment and rooted phylogram, including
+a freshly verified rooted-NJ parent. This fits branch lengths directly to the
+selected alignment columns under a one-rate JC69 likelihood. The topology stays
+fixed. The earlier nonnegative least-squares option remains a separate method
+that fits pairwise distances.
+
+Review the fit before choosing **Reconstruct ancestors from accepted branch fit**.
+The result shows original, initialized and fitted lengths; original and fitted
+likelihoods; every retained pattern with its exact column multiplicity; original
+site coordinates and exclusions; the convergence trace; and zero, upper-bound
+and conditionally flat edges. All selected invariant columns contribute. IUPAC
+observations constrain tip states, and gaps follow the explicitly recorded
+`missing` or `exclude-column` policy. Fully missing columns retain their original
+coordinates without contributing information.
+
+JC69 is reversible, so a degree-two root does not identify two independent
+root-adjacent lengths. The fitter optimizes their combined unrooted length and
+retains the supplied root fraction. Two originally zero limbs use an explicitly
+recorded one-half split. A root at a branching vertex stays at that vertex.
+Neither case establishes a biological root. The numerical implementation rejects
+root fractions or positive fitted limbs that cannot be represented without
+silently collapsing the supplied root placement.
+
+The bounded coordinate solver reports a **local conditional fit**. A converged
+result must satisfy both the recorded maximum branch-change tolerance and the
+log-likelihood improvement per retained column. Reaching an iteration limit or
+floating-point resolution is reported separately. The branch upper bound is a
+computational bound, not a measured evolutionary length. If the original tree
+assigns zero likelihood to the observations, a recorded positive initialization
+is used and kept separate from the original tree.
+
+Use an input created by `ancestral prepare`, or a complete rooted phylogeny record:
+
+```bash
+phage-explorer ancestral fit-branches ancestral-input.json \
+  --params branch-fit-options.json --output branch-fit.json
+phage-explorer ancestral replay branch-fit.json \
+  --format tsv --output branch-fit-evidence.tsv
+phage-explorer ancestral replay branch-fit.json \
+  --format newick --output fitted-tree.nwk
+phage-explorer ancestral reconstruct-fitted branch-fit.json \
+  --output fitted-ancestors.json
+phage-explorer workflow replay-experiment --input fitted-ancestors.json \
+  --format fasta --output conditional-ancestors.fa
+
+# Alternatively, retain the complete inferred-tree and explicit-root parents:
+phage-explorer ancestral fit-rooted rooted-phylogeny.json \
+  --license "License or permission for the retained alignment" \
+  --params branch-fit-options.json --output rooted-branch-fit.json
+```
+
+`branch-fit-options.json` is a partial JSON object with `startColumn`, `endColumn`,
+`gapPolicy`, `maxBranchLength`, `maxIterations`, `tolerance` and `positiveStart`.
+Coordinates are **one-based and inclusive**. Defaults select the first up to
+4,096 columns, use gaps as missing, cap branches at 10 substitutions/site,
+allow 50 sweeps, and use tolerance 10⁻⁸ with a positive start of 0.01.
+Choose the original-column window explicitly for your alignment. Rooted-NJ
+exclusions remain in the parent record; fitting uses its separately declared
+window and gap policy. Maximum supported input is 32 tips and 4,096 selected
+columns, with at most 200 sweeps and a conservative 200-million-work budget
+checked before allocating pattern caches. Large high-diversity requests can
+exceed that work budget before reaching the individual size limits.
+
+The complete JSON is the replayable evidence. TSV includes all edges, convergence
+rows, patterns, site coordinates, diagnostics and both original and fitted trees.
+A standalone Newick or FASTA export omits the parent chain and is labeled as a
+projection. Local save/restore and generic experiment replay retain the complete
+parent record; imported claims are freshly recomputed and compared canonically.
+Refitting starts from the original source, and draft changes never relabel an
+accepted fit or its exports.
+
+Fitted reconstruction uses method `jc69-fitted-ancestral`, preserving the full
+`jc69-fixed-topology-branch-fit` parent and any original aligned/rooted parents.
+It defaults to the fitting window and gap policy; explicitly changing its
+reconstruction window does not refit branches. Both new methods use portable
+fixed-operation likelihood arithmetic. Existing ancestral method descriptors and
+their original numerical paths remain unchanged.
+
+The fitted state probabilities condition on the accepted tree and lengths.
+This capability does not search tree topology, fit a molecular clock, infer a
+root, estimate HKY/GTR or site-rate mixtures, provide branch confidence intervals,
+or propagate fitting uncertainty into ancestral states. The requirement to include
+all selected sites, including invariant sites, follows the likelihood principles
+described in the [PHYLIP DNA maximum-likelihood documentation](https://phylipweb.github.io/phylip/doc/dnaml.html).
+Independent two-tip solutions and exhaustive internal-state enumeration verify
+the fitted likelihood, with genuine JavaScriptCore/V8 record replay checks.
+
 ### Exclude alignment regions from phylogeny
 
 Phylogeny inference accepts explicit regions to exclude from every pairwise
@@ -3180,12 +3270,15 @@ temporal parent. Unavailable diagnostics and boundary fits remain unavailable.
 | Aligned-DNA neighbor-joining or explicitly rooted phylogeny | JSON |
 | Temporal diagnostics and strict-clock dating, direct or linked | JSON |
 | Ancestral reconstruction, JC69/reversible or linked | JSON |
+| Fixed-topology JC69 branch fitting | JSON and complete numerical TSV |
+| Ancestral reconstruction from a verified branch fit | JSON and conditional ancestral FASTA |
 | Non-B DNA motifs | JSON and candidate-coordinate TSV |
 | Attachment integration or prophage excision | JSON and reconstructed-product FASTA |
 | Annotated CDS export and aligned coding consequences | JSON and complete CDS/consequence TSV |
 | Annotated CDS codon bias | JSON and complete codon/coverage TSV |
 | Sourced host flux, gene knockouts and annotation-linked flux scenarios | JSON |
 | Environmental observations and deposited host interactions | JSON and evidence TSV |
+| Controlled adsorption and measured equilibrium binding | JSON and complete measured-data/profile TSV |
 | Seeded resistance/cocktail simulations | JSON and trajectory TSV |
 
 Other methods expose only their implemented projections. An unsupported method

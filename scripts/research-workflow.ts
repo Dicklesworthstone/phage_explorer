@@ -26,7 +26,10 @@ import type { PlaqueGrowthResult } from '../packages/core/src/analysis/plaque-gr
 import type { GrowthCurveFit } from '../packages/core/src/analysis/one-step-growth';
 import { INACTIVATION_METHOD, INACTIVATION_LIMITS, parseInactivationInput, createInactivationTemplate,
   exportInactivationTsv, type InactivationFit } from '../packages/core/src/analysis/virion-stability';
-import { ATTACHMENT_LIMITS, resolveAttachmentOptions, exportAttachmentProductsFasta,
+import { ancestralFasta, type AncestralResult } from '../packages/core/src/analysis/ancestral-reconstruction';
+import { FITTED_ANCESTRAL_METHOD } from '../packages/core/src/analysis/phylogeny-likelihood-fit';
+import { ATTACHMENT_LIMITS, ATTACHMENT_RECONSTRUCTION_METHOD, PROPHAGE_EXCISION_METHOD,
+  resolveAttachmentOptions, exportAttachmentProductsFasta,
   type AttachmentOptions, type AttachmentReconstructionInput, type ProphageExcisionInput } from '../packages/core/src/analysis/prophage-excision';
 import { validateTerminalResearchRequest, validateTerminalAnalysis, isTerminalGenomeSummary, terminalAnalysisRequestSha256, terminalAnalysisParametersMatch, terminalSequenceSummary,
   terminalResultsInspection, terminalResultExtraction, terminalMosaicInspection, terminalMosaicRequestSha256, prepareTerminalPeriodicity,
@@ -1119,8 +1122,27 @@ export async function runTerminalResearchWorker(request: TerminalResearchRequest
           if (submitted.outputFormat === 'json' && value.exportText !== serializeAnalysisRecord(saved)) {
             throw new Error('JSON output differs from the complete verified experiment.');
           }
-          if (submitted.outputFormat === 'fasta' && value.exportText !== exportAttachmentProductsFasta(saved)) {
-            throw new Error('FASTA output differs from the verified experiment products.');
+          if (submitted.outputFormat === 'fasta') {
+            let expected: string;
+            if (saved.method.id === FITTED_ANCESTRAL_METHOD.id && saved.method.version === FITTED_ANCESTRAL_METHOD.version) {
+              // The worker has freshly verified the complete parent chain. Bind
+              // its projection to the accepted states and threshold/window,
+              // rather than trusting arbitrary text beside a valid replay ID.
+              const field = saved.fields.reconstruction, result = field?.value as unknown as AncestralResult;
+              if (!field || (field.kind !== 'demo' && field.kind !== 'simulation') || field.units !== 'records'
+                || !result || typeof result !== 'object' || Array.isArray(result)
+                || !Array.isArray(result.nodes) || !Array.isArray(result.sites) || !Array.isArray(result.patterns)
+                || !commandValuesEqual(result.options, saved.parameters)) {
+                throw new Error('FASTA output requires the complete accepted fitted ancestral reconstruction field.');
+              }
+              expected = ancestralFasta(result);
+            } else if (saved.method.id === ATTACHMENT_RECONSTRUCTION_METHOD.id || saved.method.id === PROPHAGE_EXCISION_METHOD.id) {
+              // Retain the existing method/version, bases, topology and source-origin checks.
+              expected = exportAttachmentProductsFasta(saved);
+            } else {
+              throw new Error('FASTA output requires a supported attachment, excision or fitted ancestral experiment.');
+            }
+            if (value.exportText !== expected) throw new Error('FASTA output differs from the verified experiment projection.');
           }
           if (submitted.outputFormat === 'tsv' && saved.method.id === PERIODICITY_METHOD.id
             && value.exportText !== exportPeriodicityTsv(saved)) {

@@ -33,7 +33,7 @@ export const RESEARCH_SNAPSHOT_TYPES = {
   temporal: { title: 'temporal diagnostic experiments', format: 'phage-explorer-analysis', methods: ['fixed-root-temporal-signal', 'rooted-nj-temporal-signal'] },
   'strict-clock': { title: 'strict-clock experiments', format: 'phage-explorer-analysis', methods: ['fixed-root-strict-clock-dating', 'rooted-nj-strict-clock-dating'] },
   skyline: { title: 'conditional skyline experiments', format: 'phage-explorer-analysis', methods: ['conditional-coalescent-skyline'] },
-  ancestral: { title: 'ancestral experiments', format: 'phage-explorer-analysis', methods: ['ancestral-jc69', 'ancestral-reversible-dna', 'rooted-nj-ancestral'] },
+  ancestral: { title: 'ancestral experiments', format: 'phage-explorer-analysis', methods: ['ancestral-jc69', 'ancestral-reversible-dna', 'rooted-nj-ancestral', 'jc69-fixed-topology-branch-fit', 'jc69-fitted-ancestral'] },
   abundance: { title: 'abundance experiments', format: 'phage-explorer-analysis', methods: ['abundance-clr-nmf', 'abundance-community-permanova'] },
   environmental: { title: 'environmental experiments', format: 'phage-explorer-analysis', methods: ['local-environmental-evidence'] },
   epistasis: { title: 'measured epistasis experiments', format: 'phage-explorer-analysis', methods: ['measured-epistasis-assay'] },

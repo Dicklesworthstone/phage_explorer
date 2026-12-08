@@ -474,7 +474,43 @@ async function quantitativeResearchCommands(cwd: string, invoke: (args: string[]
   await accepted(['adsorption', 'replay', path('adsorption.json'), '--format', 'tsv', '--output', path('adsorption-profile.tsv')]);
   assert((await readFile(path('adsorption-profile.tsv'), 'utf8')).includes('deviance_residual'));
 
-  for (const name of ['population', 'gene-pair', 'binding', 'adsorption']) {
+  // Two-tip JC69 has an analytic total-path optimum: 10 differences among
+  // 100 complete columns imply -.75*log(1-4*.1/3). Invariant sites must count.
+  const ancestralInput = {
+    format: 'phage-explorer-ancestral', version: 1, name: 'Independent two-tip branch-length oracle',
+    source: { kind: 'demo', description: 'Literal synthetic pair with ten differences and ninety matches', reference: 'Analytic JC69 two-tip likelihood', license: 'CC0' },
+    tree: { newick: '(a:0.1,b:0.3)Root;', units: 'substitutions/site', method: 'Deliberately nonoptimal prescribed branches', rooting: 'Fixed synthetic quarter-edge placement' },
+    alignment: { fasta: '>a\n' + 'A'.repeat(100) + '\n>b\n' + 'G'.repeat(10) + 'A'.repeat(90) + '\n',
+      homologous: true, method: 'Explicit full synthetic alignment', reference: 'All one hundred literal columns are included' },
+  };
+  await writeJson('branch-fit-input.json', ancestralInput);
+  await writeJson('branch-fit-options.json', { startColumn: 1, endColumn: 100, maxBranchLength: 3, maxIterations: 50, tolerance: 1e-10 });
+  await accepted(['ancestral', 'fit-branches', path('branch-fit-input.json'), '--params', path('branch-fit-options.json'), '--output', path('branch-fit.json')]);
+  const branchRecord = await readJson('branch-fit.json'), branchFit = branchRecord.fields.branchFit.value;
+  const expectedPath = -.75 * Math.log(1 - 4 * .1 / 3);
+  assert.equal(branchRecord.method.id, 'jc69-fixed-topology-branch-fit'); assert.equal(branchRecord.method.version, '1');
+  assert.equal(branchFit.analyzedColumns, 100); assert.equal(branchFit.patterns.length, 2);
+  assert.equal(branchFit.patterns.reduce((sum: number, pattern: { weight: number }) => sum + pattern.weight, 0), 100);
+  assert.equal(branchFit.edges.length, 1); close(branchFit.edges[0].fittedLength, expectedPath, 1e-9);
+  close(branchFit.fittedLogLikelihood, 90 * Math.log(.9 / 4) + 10 * Math.log(.1 / 12), 1e-9);
+  assert(branchFit.fittedLogLikelihood > branchFit.originalLogLikelihood); assert.equal(branchFit.stopReason, 'converged');
+  assert.equal(branchFit.rootConstraint.kind, 'degree-two'); assert.equal(branchFit.rootConstraint.firstFraction, .25);
+  assert.equal(branchRecord.inputs[0].data.alignment.fasta, ancestralInput.alignment.fasta);
+  await accepted(['ancestral', 'replay', path('branch-fit.json'), '--format', 'newick', '--output', path('fitted-tree.nwk')]);
+  assert.equal((await readFile(path('fitted-tree.nwk'), 'utf8')).trim(), branchFit.fittedNewick);
+  await writeJson('fitted-ancestor-options.json', { minPosterior: .5 });
+  await accepted(['ancestral', 'reconstruct-fitted', path('branch-fit.json'), '--params', path('fitted-ancestor-options.json'), '--output', path('fitted-ancestors.json')]);
+  const fittedAncestors = await readJson('fitted-ancestors.json');
+  assert.equal(fittedAncestors.method.id, 'jc69-fitted-ancestral');
+  assert.equal(fittedAncestors.fields.lineage.value.branchFitResultId, branchRecord.resultId);
+  assert.deepEqual(fittedAncestors.inputs[0].data, branchRecord);
+  await accepted(['workflow', 'replay-experiment', '--input', path('fitted-ancestors.json'), '--output', path('fitted-ancestors-verified.json')]);
+  assert.deepEqual(await readJson('fitted-ancestors-verified.json'), fittedAncestors);
+  await accepted(['workflow', 'replay-experiment', '--input', path('fitted-ancestors.json'), '--format', 'fasta', '--output', path('fitted-ancestors.fa')]);
+  const fittedFasta = await readFile(path('fitted-ancestors.fa'), 'utf8');
+  assert(fittedFasta.includes('conditional-JC69')); assert.equal(fittedFasta.trim().split('\n').filter(line => !line.startsWith('>')).join(''), 'A'.repeat(100));
+
+  for (const name of ['population', 'gene-pair', 'binding', 'adsorption', 'branch-fit']) {
     const verified = await accepted(['workflow', 'replay-experiment', '--input', path(name + '.json'),
       '--output', path(name + '-verified.json')]);
     assert.equal(JSON.parse(verified.stdout).verified, true);

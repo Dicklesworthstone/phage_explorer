@@ -6,6 +6,27 @@ All notable changes to [Phage Explorer](https://github.com/Dicklesworthstone/pha
 
 ## Unreleased
 
+### Likelihood-fitted branches and complete ancestral lineage
+
+- Fit nonnegative branch lengths directly to supplied homologous DNA columns
+  under fixed-topology, one-rate JC69. Preserve exact pattern weights, invariant
+  sites, original coordinates, gap policies, original/start/fitted lengths and
+  the complete likelihood trace. Optimize a degree-two root's combined unrooted
+  edge while retaining its supplied split, and report boundaries, flat directions,
+  iteration limits and numerical stops without a global-optimum claim.
+- Add the explicit browser fit → inspect → reconstruct workflow and native
+  `ancestral fit-branches|fit-rooted|reconstruct-fitted`. Retain the complete fit
+  and any original aligned/rooted parents in reconstructed evidence. Export full
+  JSON/TSV plus clearly identified Newick/FASTA projections; support local saving
+  and fresh shared replay. Draft settings never relabel accepted results.
+- Preserve legacy ancestral descriptors and arithmetic. New fitted methods use
+  portable fixed-operation likelihood arithmetic, checked against analytic
+  two-tip optima, exhaustive state enumeration and real JavaScriptCore/V8 replay.
+  Mounted production controls run actual workers, retain lineage, and reject
+  cancelled or forged results.
+  [Workflow, commands and limitations](README.md#fit-jc69-likelihood-branches-before-reconstructing-ancestors);
+  [numerical core](https://github.com/Dicklesworthstone/phage_explorer/commit/3663fba0179c5e29a56dd5abcf93c8b30e016686).
+
 ### Controlled adsorption from raw plaque counts
 
 - Infer nonnegative host-dependent adsorption and shared background infectious-phage

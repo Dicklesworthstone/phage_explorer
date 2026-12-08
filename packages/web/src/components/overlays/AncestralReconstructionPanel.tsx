@@ -10,21 +10,22 @@ import { useTheme } from '../../hooks/useTheme';
 import { AnalysisRecordDetails } from './primitives/OverlayProvenance';
 import { SavedResearchPanel } from './SavedResearchPanel';
 import { replaySavedResearch } from '../../db/research-storage';
+import { Jc69BranchFitPanel } from './Jc69BranchFitPanel';
 
 const show=(n:number|null|undefined)=>n===null||n===undefined?'Unavailable':n.toPrecision(8);
-function TreeInspector({result,selected,onSelect}:{result:AncestralResult;selected:number;onSelect:(index:number)=>void}):React.ReactElement{
+function TreeInspector({result,selected,onSelect,fitted=false}:{result:AncestralResult;selected:number;onSelect:(index:number)=>void;fitted?:boolean}):React.ReactElement{
   const {theme}=useTheme(),nodes=result.nodes,x:number[]=[],y:number[]=[];
   let leaf=0;nodes.forEach((n,i)=>{x[i]=(n.parent===null?0:x[n.parent])+n.length;});
   for(let i=nodes.length-1;i>=0;i--)y[i]=nodes[i].children.length?nodes[i].children.reduce((s,c)=>s+y[c],0)/nodes[i].children.length:30+22*leaf++;
   const span=Math.max(1e-15,...x),pos=(i:number)=>40+440*x[i]/span,height=Math.max(130,leaf*22+60);
-  return <figure style={{margin:0}}><div style={{overflow:'auto',maxHeight:500}}><svg width={790} height={height} viewBox={`0 0 790 ${height}`} role="group" aria-label="Supplied tree and selectable ancestral nodes">
+  return <figure style={{margin:0}}><div style={{overflow:'auto',maxHeight:500}}><svg width={790} height={height} viewBox={`0 0 790 ${height}`} role="group" aria-label={`${fitted?'Fitted':'Supplied'} tree and selectable ancestral nodes`}>
     {nodes.map((n,i)=>n.parent===null?null:<path key={`edge-${n.id}`} d={`M${pos(n.parent)} ${y[n.parent]}V${y[i]}H${pos(i)}`} stroke={theme.colors.textDim} fill="none"/>)}
     {nodes.map((n,i)=><g key={n.id}><circle cx={pos(i)} cy={y[i]} r={selected===i?6:4} fill={selected===i?theme.colors.primary:theme.colors.textDim}
       role="button" tabIndex={0} aria-label={`Inspect ${n.id} ${n.label??'unlabelled ancestor'}`} onClick={()=>onSelect(i)}
       onKeyDown={event=>{if(event.key==='Enter'||event.key===' '){event.preventDefault();onSelect(i);}}}/>
       <text x={pos(i)+9} y={y[i]+4} fill={theme.colors.text} fontSize={11}>{n.id}{n.label?` · ${n.label}`:''}</text></g>)}
-    <text x={40} y={height-10} fill={theme.colors.text} fontSize={12}>Supplied branch lengths · substitutions/site · maximum root path {show(Math.max(...x))}</text>
-  </svg></div><figcaption>This is the supplied topology, not an inferred or time-scaled tree. Select a node or use the selector below.</figcaption></figure>;
+    <text x={40} y={height-10} fill={theme.colors.text} fontSize={12}>{fitted?'Fitted JC69':'Supplied'} branch lengths · substitutions/site · maximum root path {show(Math.max(...x))}</text>
+  </svg></div><figcaption>{fitted?'Branch lengths come from the accepted fixed-topology JC69 fit; the supplied topology and explicit root are retained.':'The supplied topology and branch lengths are retained.'} This is not a time-scaled tree. Select a node or use the selector below.</figcaption></figure>;
 }
 const LABELS={name:'Ancestral dataset name',description:'Ancestral source description',reference:'Ancestral source reference',license:'Ancestral license or permission',
   treeMethod:'Ancestral tree method and version',rooting:'Ancestral rooting evidence',alignmentMethod:'Homology alignment method and version',alignmentReference:'Homology alignment reference'};
@@ -67,16 +68,17 @@ export function AncestralReconstructionPanel({temporalInput,rootedInput}:{tempor
   const changed=accepted&&(start!==String(accepted.options.startColumn)||end!==String(accepted.options.endColumn)||threshold!==String(accepted.options.minPosterior)||gap!==accepted.options.gapPolicy||substitution!==(accepted.options.substitution?JSON.stringify(accepted.options.substitution,null,2):''));
   return <section aria-label="Ancestral nucleotide reconstruction" style={{display:'grid',gap:'1rem',color:theme.colors.text,overflowWrap:'anywhere'}}>
     <h3>Alignment-based ancestral nucleotide reconstruction</h3>
-    <p>Supply a homologous DNA alignment and an explicitly rooted phylogram in substitutions/site. Reconstruction is conditional on the supplied tree and the chosen JC69, HKY85 or GTR model.
-      This does not align raw genomes, fit branch lengths, infer a mutation timeline, or estimate selection. Input stays local.
+    <p>Supply a homologous DNA alignment and an explicitly rooted phylogram in substitutions/site. Reconstruct under supplied JC69, HKY85 or GTR assumptions,
+      or first fit JC69 branch lengths on the fixed topology and explicitly reconstruct from that accepted fit.
+      Input stays local. These operations do not align raw genomes, search topology, infer a clock or mutation timeline, or estimate selection.
       Save accepted evidence locally or export JSON before closing this panel.</p>
-    <label htmlFor={`${id}-import`}>Import ancestral dataset or saved evidence JSON</label><input id={`${id}-import`} type="file" accept=".json,application/json" disabled={busy} onChange={event=>{
+    <label htmlFor={`${id}-import`}>Import ancestral dataset, branch fit or saved reconstruction JSON</label><input id={`${id}-import`} type="file" accept=".json,application/json" disabled={busy} onChange={event=>{
       const file=event.currentTarget.files?.[0];event.currentTarget.value='';if(!file)return;
       run(file.size>10*1024*1024?Promise.reject(new Error('Ancestral file exceeds 10 MiB.')):file.text().then(content=>({kind:'import' as const,content})));
     }}/>
     <button type="button" disabled={!computeBusy||libraryBusy} onClick={session.cancel}>Cancel ancestral work</button>
     <p role="status" data-testid="ancestral-status">{busy?`${phase||'Working locally'}. Accepted evidence remains unchanged.`:notice??(accepted?'The accepted ancestral input and evidence remain available.':'No ancestral alignment loaded.')}</p>
-    {(error||localError)&&<p role="alert">{localError??error}</p>}
+    {(error||localError)&&<p role="alert" data-testid="ancestral-error">{localError??error}</p>}
     <SavedResearchPanel kind="ancestral" suggestedName={`${accepted?.input.name||'Ancestral reconstruction'} · evidence`}
       disabled={computeBusy} onActivityChange={setLibraryBusy}
       capture={accepted?.record?()=>serializeAnalysisRecord(accepted.record!):null}
@@ -88,8 +90,8 @@ export function AncestralReconstructionPanel({temporalInput,rootedInput}:{tempor
           return session.run({kind:'import',content});
         },cancel:session.cancel,error:()=>session.getSnapshot().error});
       }}/>
-    <p>Snapshots retain the complete accepted model and probabilities. Linked evidence also retains the original alignment, inferred tree and explicit root;
-      opening it recomputes every parent before accepting the reconstruction.</p>
+    <p>Snapshots retain the complete accepted source, model and numerical evidence. A fitted reconstruction retains its entire branch-fit parent;
+      a linked root also retains the original alignment, inferred tree and explicit root. Opening saved evidence recomputes every parent before acceptance.</p>
     {rootDraft&&<form onSubmit={event=>{
       event.preventDefault();run({kind:'prepare-rooted',content:rootDraft.content,license:rootLicense});
     }}><fieldset disabled={busy} style={{display:'grid',gap:'.75rem'}}><legend>Prepare linked ancestral input</legend>
@@ -127,10 +129,11 @@ export function AncestralReconstructionPanel({temporalInput,rootedInput}:{tempor
     {accepted&&<>
       <h4 data-testid="ancestral-name">{accepted.input.name}</h4><p>{accepted.tips} matched tips; {accepted.columns} alignment columns. {accepted.input.source.kind==='demo'?'Synthetic example':'User-supplied local data'}.
         {` ${accepted.input.source.description}; ${accepted.input.source.reference}; ${accepted.input.source.license}`}</p>
+      <Jc69BranchFitPanel accepted={accepted} busy={busy} onRun={run} onError={setLocalError}/>
       <form onSubmit={event=>{
         event.preventDefault();
         try{
-          const model=substitution.trim()?resolveNucleotideModel(JSON.parse(substitution)):undefined;
+          const model=!accepted.branchFitSource&&substitution.trim()?resolveNucleotideModel(JSON.parse(substitution)):undefined;
           run(ancestralAnalysisRequest(accepted,{startColumn:Number(start),endColumn:Number(end),minPosterior:Number(threshold),gapPolicy:gap,
             ...(model?{substitution:model}:{})}));
         }catch(cause){setLocalError(cause instanceof Error?cause.message:String(cause));}
@@ -142,7 +145,8 @@ export function AncestralReconstructionPanel({temporalInput,rootedInput}:{tempor
           <div><label htmlFor={`${id}-gap`}>Alignment gap policy</label><select id={`${id}-gap`} value={gap} onChange={e=>setGap(e.target.value as typeof gap)}>
             <option value="missing">Treat gaps as missing observations</option><option value="exclude-column">Exclude columns containing any gap</option></select></div>
         </div>
-          <details><summary>Substitution model and site-rate assumptions</summary>
+          {accepted.branchFitSource?<p data-testid="ancestral-fitted-model">Reconstruction uses the accepted fit's single-rate JC69 model. The alignment window and gap policy below are reconstruction settings;
+            changing them does not refit branches. Accepted fit window: {accepted.branchFit?.result.options.startColumn}–{accepted.branchFit?.result.options.endColumn}; gap policy: {accepted.branchFit?.result.options.gapPolicy}.</p>:<details><summary>Substitution model and site-rate assumptions</summary>
             <label style={field}>Substitution model settings (JSON)
               <textarea value={substitution} onChange={event=>setSubstitution(event.target.value)} rows={12} maxLength={20000} spellCheck={false}
                 placeholder='{"model":"HKY85","source":"State the source or assumption","frequencies":[0.25,0.25,0.25,0.25],"kappa":2,"siteRates":[{"rate":1,"weight":1}]}'/>
@@ -152,18 +156,22 @@ export function AncestralReconstructionPanel({temporalInput,rootedInput}:{tempor
             <p>Optional siteRates contains one to eight rate/weight pairs shared by each whole site. Weights must sum to one and the weighted mean rate must equal one.
               Frequencies, rates and branch lengths are supplied assumptions; they are not fitted or silently rescaled.</p>
             <button type="button" onClick={()=>setSubstitution('')}>Use default JC69 settings</button>
-          </details>
-          <p>Unresolved or tied states remain N. A posterior is conditional on the accepted substitution model and supplied tree, not empirical confidence.</p>
+          </details>}
+          <p>Unresolved or tied states remain N. A posterior is conditional on the accepted substitution model and tree. It does not include uncertainty in fitted branch lengths or topology.</p>
           {changed&&<p>Draft reconstruction settings are not applied. Results and exports retain the accepted model, site rates, window, gap policy and threshold.</p>}
-          <button type="submit">Run ancestral reconstruction</button>
+          <button type="submit">{accepted.branchFitSource?'Reconstruct ancestors from accepted branch fit':'Run ancestral reconstruction'}</button>
         </fieldset>
       </form>
-      <div><button type="button" disabled={busy} onClick={()=>save('dataset')}>{accepted.rootedSource?'Export alignment/tree only (no parent lineage)':'Export ancestral input'}</button>{' '}
-        <button type="button" disabled={busy||!accepted.record} onClick={()=>save('record')}>Export ancestral evidence</button>{' '}
+      <div><button type="button" disabled={busy} onClick={()=>save('dataset')}>{accepted.rootedSource||accepted.branchFitSource?'Export alignment/tree only (no parent lineage)':'Export ancestral input'}</button>{' '}
+        <button type="button" disabled={busy||!accepted.record||!result} onClick={()=>save('record')}>Export ancestral evidence</button>{' '}
         <button type="button" disabled={busy||!result?.analyzedColumns} onClick={()=>save('fasta')}>Export conditional ancestral FASTA</button></div>
       {accepted.rootedSource&&<p data-testid="ancestral-lineage">Original inference: {accepted.unrootedResultId}; explicit root: {accepted.rootedResultId}.
         Export ancestral evidence after reconstruction to preserve and replay the entire alignment, tree, root and reconstruction chain.
         Alignment/tree-only JSON and consensus FASTA do not retain that complete lineage.</p>}
+      {accepted.branchFitSource&&<p data-testid="ancestral-fit-lineage">Accepted branch-fit parent: {accepted.branchFitResultId}.
+        {accepted.rootedResultId&&` Original inference: ${accepted.unrootedResultId}; explicit root: ${accepted.rootedResultId}.`}
+        Reconstruction freshly replays that complete fit before computing any posterior. Export ancestral evidence after reconstruction to retain the complete chain.
+        Alignment/tree-only JSON, Newick and consensus FASTA omit this parent lineage.</p>}
     </>}
     {result&&accepted?.record&&<section data-testid="ancestral-result" data-result-id={accepted.record.resultId} style={{display:'grid',gap:'.75rem'}}>
       <h4>Conditional node and branch evidence</h4>
@@ -174,7 +182,7 @@ export function AncestralReconstructionPanel({temporalInput,rootedInput}:{tempor
       <p data-testid="ancestral-coverage">{result.analyzedColumns} analyzed columns; {result.excludedColumns} gap/all-missing exclusions; {result.impossibleColumns} zero-likelihood columns.
         Window log likelihood: {show(result.logLikelihood)}.</p>
       {result.impossibleColumns>0&&<p role="status">Some observations are impossible under the exact supplied tree. No probabilities are invented for those columns.</p>}
-      <TreeInspector result={result} selected={node} onSelect={setNode}/>
+      <TreeInspector result={result} selected={node} onSelect={setNode} fitted={!!accepted.branchFitSource}/>
       <div style={grid}><div><label htmlFor={`${id}-node`}>Inspect ancestral node</label><select id={`${id}-node`} value={node} onChange={e=>setNode(Number(e.target.value))}>
         {result.nodes.map((n,i)=><option key={n.id} value={i}>{`${n.id} · ${n.label??'unlabelled'} · ${n.children.length?'internal':'tip'}`}</option>)}</select></div>
         <label style={field}>Inspect alignment column<input type="number" min={result.options.startColumn} max={result.options.endColumn} value={site?.column??result.options.startColumn}

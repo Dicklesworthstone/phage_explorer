@@ -347,6 +347,7 @@ describe('saved research format routing', () => {
       ['strict-clock', 'fixed-root-strict-clock-dating'], ['strict-clock', 'rooted-nj-strict-clock-dating'],
       ['skyline', 'conditional-coalescent-skyline'],
       ['ancestral', 'ancestral-jc69'], ['ancestral', 'ancestral-reversible-dna'], ['ancestral', 'rooted-nj-ancestral'],
+      ['ancestral', 'jc69-fixed-topology-branch-fit'], ['ancestral', 'jc69-fitted-ancestral'],
     ] as const;
     for (const [kind, id] of routes) {
       const json = JSON.stringify({ format: 'phage-explorer-analysis', version: 1, method: { id } });

@@ -4,23 +4,52 @@ import { createAncestralRecord, parseAncestralFasta, reconstructAncestors, repla
   type AncestralResult } from '../../../core/src/analysis/ancestral-reconstruction';
 import type { AnalysisRecord } from '../../../core/src/analysis-result';
 import type { RootedAncestralSource } from '../../../core/src/analysis/phylogeny-rooting';
+import { createJc69BranchFitExperiment, replayJc69BranchFitExperiment, createFittedAncestralExperiment,
+  replayFittedAncestralExperiment, type Jc69BranchFitOptions, type Jc69BranchFitSource,
+} from '../../../core/src/analysis/phylogeny-likelihood-fit';
+
+export type AcceptedAncestralBranchFit = Awaited<ReturnType<typeof createJc69BranchFitExperiment>>;
 
 export type AncestralRequest = { kind:'load'; input:AncestralDataset }
   | { kind:'import'; content:string }
   | { kind:'prepare-rooted'; content:string; license:string }
+  | { kind:'fit-branches'; source:Jc69BranchFitSource; options:Partial<Jc69BranchFitOptions> }
+  | { kind:'analyze-fitted'; content:string; options:Partial<AncestralOptions> }
   | { kind:'analyze-rooted'; rootedSource:RootedAncestralSource; options:Partial<AncestralOptions> }
   | { kind:'analyze'; input:AncestralDataset; options:Partial<AncestralOptions> };
 export interface AncestralWork {
   input:AncestralDataset; columns:number; tips:number; options:AncestralOptions;
   result:AncestralResult|null; record:AnalysisRecord|null; verified:boolean;
   rootedSource?:RootedAncestralSource; rootedResultId?:string; unrootedResultId?:string;
+  branchFit?:AcceptedAncestralBranchFit; branchFitSource?:{content:string}; branchFitResultId?:string;
 }
 export type AncestralMessage = {kind:'progress';phase:string}|{kind:'result';value:AncestralWork}|{kind:'error';message:string};
 
 /** Re-analysis keeps the accepted alignment and explicit root as its source. */
 export function ancestralAnalysisRequest(accepted:AncestralWork, options:Partial<AncestralOptions>):AncestralRequest {
-  return accepted.rootedSource ? {kind:'analyze-rooted',rootedSource:accepted.rootedSource,options}
+  return accepted.branchFitSource ? {kind:'analyze-fitted',content:accepted.branchFitSource.content,options}
+    : accepted.rootedSource ? {kind:'analyze-rooted',rootedSource:accepted.rootedSource,options}
     : {kind:'analyze',input:accepted.input,options};
+}
+
+/** Refitting starts from the original evidence, never relabels the fitted tree
+ * as a newly supplied phylogram or discards a verified rooted parent. */
+export function ancestralBranchFitRequest(accepted:AncestralWork, options:Partial<Jc69BranchFitOptions>):Extract<AncestralRequest,{kind:'fit-branches'}> {
+  const source:Jc69BranchFitSource=accepted.branchFit?.source??(accepted.rootedSource
+    ?{kind:'rooted-nj',...accepted.rootedSource}:{kind:'ancestral',input:accepted.input});
+  return {kind:'fit-branches',source,options};
+}
+
+async function branchWork(branchFit:AcceptedAncestralBranchFit, verified:boolean):Promise<AncestralWork>{
+  const {serializeAnalysisRecord}=await import('../../../core/src/analysis-result');
+  const input=branchFit.fittedInput,rows=parseAncestralFasta(input.alignment.fasta);
+  const options=resolveAncestralOptions(rows[0].sequence.length,{
+    startColumn:branchFit.result.options.startColumn,endColumn:branchFit.result.options.endColumn,
+    gapPolicy:branchFit.result.options.gapPolicy,
+  });
+  return {input,columns:rows[0].sequence.length,tips:rows.length,options,result:null,record:branchFit.record,verified,
+    branchFit,branchFitSource:{content:serializeAnalysisRecord(branchFit.record)},branchFitResultId:branchFit.record.resultId,
+    rootedResultId:branchFit.rootedResultId,unrootedResultId:branchFit.unrootedResultId};
 }
 
 export async function executeAncestralRequest(request:AncestralRequest, progress:(phase:string)=>void=()=>{}):Promise<AncestralWork>{
@@ -33,6 +62,16 @@ export async function executeAncestralRequest(request:AncestralRequest, progress
     if(decoded&&typeof decoded==='object'&&'format' in decoded&&decoded.format==='phage-explorer-analysis'){
       progress('Verifying saved inputs and recomputing ancestral evidence');
       const method='method' in decoded?decoded.method:null;
+      if(method&&typeof method==='object'&&'id' in method&&method.id==='jc69-fixed-topology-branch-fit'){
+        progress('Recomputing fixed-topology branch fitting and its complete source chain');
+        return branchWork(await replayJc69BranchFitExperiment(content,progress),true);
+      }
+      if(method&&typeof method==='object'&&'id' in method&&method.id==='jc69-fitted-ancestral'){
+        progress('Recomputing branch fit and conditional reconstruction from original evidence');
+        const replay=await replayFittedAncestralExperiment(content,progress);
+        const rows=parseAncestralFasta(replay.input.alignment.fasta);
+        return {...replay,columns:rows[0].sequence.length,tips:rows.length,options:replay.result.options,verified:true};
+      }
       const replay=method&&typeof method==='object'&&'id' in method&&method.id==='rooted-nj-ancestral'
         ?await (await import('../../../core/src/analysis/phylogeny-rooting')).replayRootedAncestralExperiment(content,undefined,progress)
         :await replayAncestralRecord(content,progress);
@@ -40,6 +79,15 @@ export async function executeAncestralRequest(request:AncestralRequest, progress
       return {...replay,columns:rows[0].sequence.length,tips:rows.length,options:replay.result.options,verified:true};
     }
     input=validateAncestralDataset(decoded);
+  }else if(request.kind==='fit-branches'){
+    progress('Fitting JC69 branch lengths on the fixed supplied topology');
+    return branchWork(await createJc69BranchFitExperiment(request.source,request.options,progress),false);
+  }else if(request.kind==='analyze-fitted'){
+    if(typeof request.content!=='string'||new TextEncoder().encode(request.content).length>10*1024*1024)throw new Error('Branch-fit evidence exceeds the 10 MiB limit.');
+    progress('Replaying the accepted branch fit before conditional ancestral reconstruction');
+    const experiment=await createFittedAncestralExperiment(request.content,request.options,progress);
+    const rows=parseAncestralFasta(experiment.input.alignment.fasta);
+    return {...experiment,columns:rows[0].sequence.length,tips:rows.length,options:experiment.result.options,verified:false};
   }else if(request.kind==='prepare-rooted'){
     const {content,license}=request;
     progress('Recomputing the original alignment and explicit root before preparing ancestral input');
@@ -126,7 +174,10 @@ export class AncestralSession {
         catch(cause){finish(undefined,cause instanceof Error?cause:new Error(String(cause)));}
       });
       if(!current())return false;
-      this.publish({accepted:value,notice:value.verified?'Verified ancestral replay: fresh node and edge probabilities and complete evidence identity match.':value.result?'Ancestral reconstruction computed. Inspect excluded sites and conditional model assumptions.':'Alignment and tree loaded. Review inputs, then run reconstruction.'});
+      this.publish({accepted:value,notice:value.verified?'Verified fresh replay: complete numerical evidence and parent identities match.'
+        :value.result?'Ancestral reconstruction computed. Inspect excluded sites and conditional model assumptions.'
+        :value.branchFit?'Branch fit accepted. Inspect likelihood, boundaries and convergence, then explicitly reconstruct ancestors from this fit.'
+        :'Alignment and tree loaded. Review inputs, then run reconstruction.'});
       return true;
     }catch(cause){if(current())this.publish({error:cause instanceof Error?cause.message:String(cause)});return false;}
     finally{if(current()){this.owner=null;this.publish({busy:false,phase:''});}}

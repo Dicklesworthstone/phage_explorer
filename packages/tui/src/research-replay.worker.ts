@@ -679,7 +679,7 @@ export function validateTerminalResearchRequest(value: unknown): asserts value i
     || Number(request.execution) > COMMAND_LIMITS.executions)) throw new Error('Choose a 1-based execution from inspect-results.');
   if ((request.type === 'replay-experiment' || request.type === 'analyze-experiment')
     && !['none', 'json', 'tsv', ...(request.type === 'replay-experiment' ? ['fasta'] : [])].includes(String(request.outputFormat))) {
-    throw new Error('Experiment output must be none, json or tsv; attachment/excision replay also supports fasta.');
+    throw new Error('Experiment output must be none, json or tsv; supported attachment, excision and fitted ancestral replay also provide fasta.');
   }
   if (request.type === 'analyze-experiment') {
     if (request.contentId !== null && (typeof request.contentId !== 'string' || !/^[a-f0-9]{64}$/.test(request.contentId))) {
