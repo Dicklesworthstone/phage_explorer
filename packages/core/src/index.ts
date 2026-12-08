@@ -144,6 +144,7 @@ export * from './analysis/growth-profile';
 export * from './analysis/host-interactions';
 export * from './analysis/host-interaction-evidence';
 export * from './analysis/equilibrium-binding';
+export * from './analysis/adsorption-assay';
 
 // Reproducible illustrative resistance-evolution experiments
 export * from './analysis/resistance-evolution';

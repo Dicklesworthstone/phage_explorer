@@ -90,6 +90,10 @@ export async function replayAnalysisRecord(
     const { replayBindingRecord, exportBindingTsv } = await import('./analysis/equilibrium-binding');
     fresh = await replayBindingRecord(content);
     table = exportBindingTsv;
+  } else if (saved.method.id === 'controlled-adsorption') {
+    const { replayAdsorptionRecord, exportAdsorptionTsv } = await import('./analysis/adsorption-assay');
+    fresh = await replayAdsorptionRecord(content);
+    table = exportAdsorptionTsv;
   } else if (saved.method.id === 'resistance-cocktail-simulation') {
     const { replayResistanceExperimentRecord, exportResistanceExperimentTsv } = await import('./analysis/resistance-evolution');
     fresh = (await replayResistanceExperimentRecord(content)).record;
