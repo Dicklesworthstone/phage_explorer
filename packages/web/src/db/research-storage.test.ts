@@ -319,6 +319,7 @@ describe('saved research format routing', () => {
       ['abundance', 'abundance-clr-nmf'], ['environmental', 'local-environmental-evidence'],
       ['epistasis', 'measured-epistasis-assay'], ['plaque-growth', 'plaque-count-growth'],
       ['pfu-growth', 'extracellular-pfu-growth'], ['inactivation', 'plaque-count-inactivation'],
+      ['adsorption', 'controlled-adsorption'],
       ['alignment-diversity', 'aligned-dna-cohort-diversity'],
       ['protein-superposition', 'supplied-protein-rigid-superposition'],
       ['growth', 'mechanistic-growth-fit'], ['growth', 'mechanistic-growth-profile'],

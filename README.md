@@ -2383,6 +2383,91 @@ saved experiment. The new method is `supplied-protein-rigid-superposition`,
 version 1, using the proper-rotation specialization of
 [Horn's unit-quaternion least-squares method](https://people.csail.mit.edu/bkph/papers/Absolute_Orientation.pdf).
 
+### Separate adsorption from background phage loss
+
+Open the **Infection kinetics** simulation and choose **Controlled adsorption fit**
+to analyze supplied raw plaque counts of separated free phage. The assay uses a
+matched host-free control and at least one exposure at an independently measured,
+constant host density. It estimates adsorption `k` in **mL/(cell·min)** and shared
+background infectious-phage loss `d` in **min⁻¹**. Each run retains its own fitted
+free-phage concentration at its earliest sampled time, so different starting
+concentrations do not masquerade as different loss rates.
+
+Every run embeds its exact original CSV/TSV with these columns:
+
+```csv
+time_min,plaque_count,dilution_fraction,volume_ml
+```
+
+Keep independent plates as separate rows, including zero counts. Dilutions are
+fractions, not reciprocal labels, and volumes are in mL. Supply the phage batch,
+adsorption host, plaque assay host, shared conditions, separation and host-density
+measurement methods, source and license. Declare that the samples describe free
+extracellular infectious phage before progeny release, with constant host density
+and independent plate counts. The form starts empty; synthetic data require an
+explicit **Load synthetic adsorption example** action.
+
+For run `j`, the count model is
+`N ~ Poisson(dilution × volume × C_reference,j × exp[-(d + k × B_j) × (t − t_reference,j)])`.
+The two rates are nonnegative. Concentrations are profiled analytically; the
+remaining convex count likelihood uses scaled, bounded score-root searches.
+Host-free controls distinguish background loss from host-dependent loss. The
+mass-action relation and control rationale are described in the adsorption
+section of [Xu et al.](https://doi.org/10.3389/fmicb.2021.698962); the joint raw-count
+background-loss model here is a separate conditional analysis, not a reproduction
+of that study. The [profile-likelihood approach](https://doi.org/10.1093/bioinformatics/btp358)
+reoptimizes nuisance rates and concentrations at each fixed rate.
+
+Accepted results show both rates, independently profiled run concentrations,
+observed and fitted free-phage curves, signed Poisson deviance residuals,
+likelihood-support endpoints and scaled information diagnostics. All-zero or
+single-time controls remain uninformative; an optimum requiring an infinite rate
+does not become a finite estimate. Zero boundaries and unresolved numerical
+limits are explicit. **The declared support cutoff does not establish calibrated
+confidence coverage.** Fixed-density uncertainty, dilution errors, biological
+heterogeneity, overdispersion, progeny release and host-specific non-adsorptive
+loss are outside this model. Adsorption alone does not establish productive
+infection, receptor affinity or host range.
+
+The same workflow works without a catalog or browser:
+
+```bash
+phage-explorer adsorption template --output adsorption-example.json
+phage-explorer adsorption inspect adsorption-example.json
+phage-explorer adsorption fit adsorption-example.json --output adsorption-fit.json
+phage-explorer adsorption replay adsorption-fit.json \
+  --format tsv --output adsorption-measurements.tsv
+phage-explorer workflow replay-experiment --input adsorption-fit.json \
+  --output verified-adsorption-fit.json
+```
+
+The synthetic template is an independent arithmetic control: at times 0, 10 and
+20 minutes, equal-exposure plate counts are `[256,128,64]`, `[256,64,16]` and
+`[256,32,4]` at host densities 0, 10⁸ and 2×10⁸ cells/mL. The exact rate solution
+is `d = ln(2)/10` and `k = ln(2)/10⁹`; no biological measurement is implied.
+Replace every relevant measurement, identity and provenance field for supplied
+data and set `provenance.kind` to `user-supplied`.
+
+Local saving, input/evidence JSON and TSV exports retain all plates, source
+metadata, reference times, model assumptions and accepted settings. A bounded
+diagnostic selection of up to 65 evaluated profile ordinates per rate is retained
+and exported. Draft edits do not relabel previously accepted results. Method
+`controlled-adsorption` version 2 uses deterministic numerical arithmetic, and
+fresh replay compares the complete canonical evidence across JavaScript engines.
+The current convergence rule checks scaled parameter steps and score brackets;
+it avoids premature stopping when positive-count samples are close together and
+a zero-count tail is far away. Existing version-1 evidence replays with its
+original descriptor and arithmetic. The browser labels that legacy method and
+offers an explicit refit of its original input to create a separate version-2 result.
+
+Input limits are 1,000,000 UTF-8 bytes, 2–16 runs and 2,048 plates in total; saved
+evidence is limited to 10 MiB. Positive host densities are bounded to 10⁻¹²–10¹²
+cells/mL, times to 0–10⁶ minutes, and distinct times must differ by at least 10⁻⁹
+minute. The solver permits 60,000 likelihood evaluations. Exceeding the work
+budget rejects the operation without accepting partial evidence. Browser workers
+and native workers support cancellation; native input accepts `-` stdin and
+output files are created exclusively.
+
 ### Fit measured equilibrium binding curves
 
 The **Host Interactions** workbench now accepts supplied soluble 1:1 equilibrium

@@ -6,8 +6,15 @@ import { analysisJson, createAnalysisRecord, parseAnalysisRecord, serializeAnaly
   type AnalysisField, type AnalysisRecord } from '../analysis-result';
 import { deterministicExp as exp, deterministicExpm1 as expm1, deterministicLog as log } from './deterministic-math';
 
-export const ADSORPTION_METHOD = { id: 'controlled-adsorption', version: '1',
+export const ADSORPTION_METHOD_V1 = { id: 'controlled-adsorption', version: '1',
   implementation: 'Independent Poisson plate exposures; constant measured host density; host-free controls; nonnegative mass-action adsorption plus shared background loss; analytic per-run concentration profiling; scaled convex score roots and profile-likelihood support; deterministic IEEE arithmetic' } as const;
+export const ADSORPTION_METHOD = { id: 'controlled-adsorption', version: '2',
+  implementation: 'Independent Poisson plate exposures; constant measured host density; host-free controls; nonnegative mass-action adsorption plus shared background loss; analytic per-run concentration profiling; scaled convex score roots with relative Newton-step convergence; bounded profile-likelihood support; deterministic IEEE arithmetic' } as const;
+export function adsorptionMethod(version: string): typeof ADSORPTION_METHOD | typeof ADSORPTION_METHOD_V1 {
+  if (version === '1') return ADSORPTION_METHOD_V1;
+  if (version === '2') return ADSORPTION_METHOD;
+  throw new Error('Unsupported controlled-adsorption method version.');
+}
 export const ADSORPTION_LIMITS = { bytes: 1_000_000, runs: 16, rows: 2048, count: 1_000_000,
   minutes: 1_000_000, minTimeSeparation: 1e-9, hostCellsPerMl: 1e12, minPositiveHostCellsPerMl: 1e-12,
   evaluations: 60_000, maxScaledRate: 1e12 } as const;
@@ -141,7 +148,8 @@ interface PreparedRun {
 interface Evaluation { x: number; y: number; deviance: number; gradient: [number, number]; hessian: [number, number, number] }
 class NumericalLimit extends Error {}
 
-export function fitAdsorption(supplied: AdsorptionInput): AdsorptionFit {
+export function fitAdsorption(supplied: AdsorptionInput, version: string = ADSORPTION_METHOD.version): AdsorptionFit {
+  const legacy = adsorptionMethod(version).version === '1';
   const input = parseAdsorptionInput(JSON.stringify(supplied)), measured = adsorptionMeasurements(input);
   const preliminary = [...input.runs].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0).map(run => {
     const rows = parseAdsorptionCSV(run.csv), referenceTimeMin = rows[0].timeMin, total = sum(rows.map(row => row.count));
@@ -230,8 +238,13 @@ export function fitAdsorption(supplied: AdsorptionInput): AdsorptionFit {
     if (high.gradient < 0) throw new NumericalLimit('No score root within the declared numerical budget.');
     let current = Math.abs(low.gradient) < Math.abs(high.gradient) ? low : high;
     for (let iteration = 0; iteration < 100; iteration++) {
-      if (Math.abs(current.gradient) <= gradientTolerance || right - left <= 2e-12 * Math.max(1, right)) return current.result;
       const value = coordinate === 0 ? current.result.x : current.result.y;
+      // A distant zero-count time can make both score and curvature tiny while
+      // the Newton step remains large. An absolute score alone is not a fit.
+      // Retain that historical v1 stopping rule only for exact legacy replay.
+      const converged = legacy ? Math.abs(current.gradient) <= gradientTolerance
+        : current.gradient === 0 || current.curvature > 0 && Math.abs(current.gradient / current.curvature) <= 2e-12 * Math.max(1, Math.abs(value));
+      if (converged || right - left <= 2e-12 * Math.max(1, right)) return current.result;
       const proposed = current.curvature > 0 ? value - current.gradient / current.curvature : NaN;
       const next = Number.isFinite(proposed) && proposed > left && proposed < right ? proposed : left + (right - left) / 2;
       current = at(next);
@@ -282,6 +295,7 @@ export function fitAdsorption(supplied: AdsorptionInput): AdsorptionFit {
     const lowerAtZero = optimum === 0 || profile(axis, 0).deviance <= cutoff;
     const lower = lowerAtZero ? 0 : crossing(0, optimum, false);
     let upper = Math.max(1, optimum * 2 + 1);
+    if (!legacy) upper = Math.min(ADSORPTION_LIMITS.maxScaledRate, upper);
     while (upper < ADSORPTION_LIMITS.maxScaledRate && profile(axis, upper).deviance <= cutoff) upper = Math.min(ADSORPTION_LIMITS.maxScaledRate, upper * 2);
     const crossed = profile(axis, upper).deviance > cutoff;
     return { lower, upper: crossed ? crossing(optimum, upper, true) : null, lowerStatus: lowerAtZero ? 'zero-boundary' : 'crossed', upperStatus: crossed ? 'crossed' : 'numerical-limit' };
@@ -322,8 +336,9 @@ export function fitAdsorption(supplied: AdsorptionInput): AdsorptionFit {
   return base;
 }
 
-export async function createAdsorptionRecord(content: string): Promise<AnalysisRecord> {
-  const input = parseAdsorptionInput(content), measurements = adsorptionMeasurements(input), fit = fitAdsorption(input), demo = input.provenance.kind === 'synthetic';
+export async function createAdsorptionRecord(content: string, version: string = ADSORPTION_METHOD.version): Promise<AnalysisRecord> {
+  const method = adsorptionMethod(version);
+  const input = parseAdsorptionInput(content), measurements = adsorptionMeasurements(input), fit = fitAdsorption(input, version), demo = input.provenance.kind === 'synthetic';
   const base = { units: 'records' as const, coverage: { available: measurements.length, total: measurements.length, unit: 'records' as const }, limitations: fit.warnings };
   const assumptions = ['Explicit synthetic controlled-adsorption arithmetic example; no measured biological adsorption is implied.'];
   const fitField: AnalysisField = demo ? { ...base, kind: 'demo', label: 'Synthetic controlled-adsorption fit', value: analysisJson(fit), assumptions }
@@ -331,7 +346,7 @@ export async function createAdsorptionRecord(content: string): Promise<AnalysisR
       fit: { dataInput: 'experiment', objective: 'Independent Poisson exact plaque counts with known exposures, fixed host density, matched host-free controls and independently profiled run concentrations. Likelihood support is not calibrated confidence.', uncertainty: { kind: 'not-estimated' } } };
   const observations: AnalysisField = demo ? { ...base, kind: 'demo', label: 'Complete synthetic adsorption plates', value: analysisJson(measurements), assumptions }
     : { ...base, kind: 'observation', label: 'Complete supplied adsorption plates and host densities', value: analysisJson(measurements), sourceInput: 'experiment' };
-  return createAnalysisRecord({ method: ADSORPTION_METHOD,
+  return createAnalysisRecord({ method,
     inputs: [{ id: 'experiment', accession: null, source: demo ? 'demo' : 'local',
       description: 'Exact original controlled-adsorption JSON including preparation, assay declarations, shared conditions, every run’s original CSV, host densities, provenance and support cutoff.', data: content }],
     parameters: { ...input.options }, seed: null, references: [
@@ -342,14 +357,15 @@ export async function createAdsorptionRecord(content: string): Promise<AnalysisR
     ], fields: { fit: fitField, measurements: observations } });
 }
 export async function replayAdsorptionRecord(content: string): Promise<AnalysisRecord> {
-  const saved = await parseAnalysisRecord(content.replace(/^\uFEFF/, ''), { methodId: ADSORPTION_METHOD.id, methodVersion: ADSORPTION_METHOD.version });
+  const saved = await parseAnalysisRecord(content.replace(/^\uFEFF/, ''), { methodId: ADSORPTION_METHOD.id });
+  const method = adsorptionMethod(saved.method.version);
   if (saved.inputs.length !== 1 || saved.inputs[0].id !== 'experiment' || typeof saved.inputs[0].data !== 'string') throw new Error('Adsorption replay requires one exact original embedded experiment.');
-  const fresh = await createAdsorptionRecord(saved.inputs[0].data);
+  const fresh = await createAdsorptionRecord(saved.inputs[0].data, method.version);
   if (serializeAnalysisRecord(fresh) !== serializeAnalysisRecord(saved)) throw new Error('Recomputed adsorption fit, support, measurements or interpretation differs from the saved evidence.');
   return fresh;
 }
 export function exportAdsorptionTsv(record: AnalysisRecord): string {
-  if (record.method.id !== ADSORPTION_METHOD.id || record.method.version !== ADSORPTION_METHOD.version || record.inputs.length !== 1
+  if (record.method.id !== ADSORPTION_METHOD.id || !['1', '2'].includes(record.method.version) || record.inputs.length !== 1
     || record.inputs[0].id !== 'experiment' || typeof record.inputs[0].data !== 'string' || !record.fields.fit) throw new Error('Expected accepted adsorption evidence; replay imports before export.');
   const input = parseAdsorptionInput(record.inputs[0].data), fit = record.fields.fit.value as unknown as AdsorptionFit, json = JSON.stringify;
   return ['# method=' + record.method.id + '; version=' + record.method.version + '; result=' + record.resultId,

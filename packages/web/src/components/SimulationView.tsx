@@ -10,6 +10,7 @@ import { TimeControls, ParameterPanel } from './simulations';
 import { useSimulation } from '../hooks/useSimulation';
 import { downloadString } from '../utils/export';
 import { GrowthInferencePanel } from './simulations/GrowthInferencePanel';
+import { AdsorptionAssayPanel } from './simulations/AdsorptionAssayPanel';
 import type { SimulationId, SimState } from '../workers/types';
 import {
   LysogenyVisualizer,
@@ -92,7 +93,7 @@ export default function SimulationView({ repository = null }: { repository?: Pha
   const autoStartedRef = useRef(false);
   const [vizSize, setVizSize] = useState({ width: 540, height: 300 });
   const [seedInput, setSeedInput] = useState('');
-  const [fitRequested, setFitRequested] = useState(false);
+  const [experiment, setExperiment] = useState<'forward' | 'growth' | 'adsorption'>('forward');
   const [fileError, setFileError] = useState<string | null>(null);
   const fileActionRef = useRef(0);
   const currentPhage = usePhageStore(state => state.currentPhage);
@@ -106,12 +107,14 @@ export default function SimulationView({ repository = null }: { repository?: Pha
     return normalizeSimId(fromOverlay);
   }, [overlayData]);
   const isOpenSimView = isOpen('simulationView');
-  const showFit = fitRequested && simId === 'infection-kinetics';
-  useEffect(() => { setFitRequested(false); }, [simId]);
+  const showFit = experiment === 'growth' && simId === 'infection-kinetics';
+  const showAdsorption = experiment === 'adsorption' && simId === 'infection-kinetics';
+  const showExperiment = showFit || showAdsorption;
+  useEffect(() => { setExperiment('forward'); }, [simId]);
   const {
     state, isRunning, speed, avgStepMs, parameters, parameterValues,
     metadata, controls, isLoading, isStepping, error, seed, completedSteps, replayProgress, replayMessage,
-  } = useSimulation(simId, isOpenSimView && !showFit, repository, selectedGeneId);
+  } = useSimulation(simId, isOpenSimView && !showExperiment, repository, selectedGeneId);
   const controlsRef = useRef(controls);
   const openRef = useRef(isOpenSimView);
   controlsRef.current = controls;
@@ -135,18 +138,18 @@ export default function SimulationView({ repository = null }: { repository?: Pha
     const ro = new ResizeObserver(updateSize);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [isOpenSimView, showFit]);
+  }, [isOpenSimView, showExperiment]);
 
   // A new selection gets a fresh session. Parameter edits and same-seed resets
   // deliberately stay paused; errors/cancellation must not trigger retry loops.
   useEffect(() => { autoStartedRef.current = false; }, [controls, isOpenSimView]);
   useEffect(() => {
     if (replayMessage) { autoStartedRef.current = true; return; }
-    if (!showFit && isOpenSimView && state && !isRunning && !isLoading && !error && !autoStartedRef.current) {
+    if (!showExperiment && isOpenSimView && state && !isRunning && !isLoading && !error && !autoStartedRef.current) {
       autoStartedRef.current = true;
       controls.play();
     }
-  }, [controls, error, isLoading, isOpenSimView, isRunning, state, replayMessage, showFit]);
+  }, [controls, error, isLoading, isOpenSimView, isRunning, state, replayMessage, showExperiment]);
 
   if (!isOpenSimView) return null;
   const seedValue = Number(seedInput);
@@ -155,13 +158,14 @@ export default function SimulationView({ repository = null }: { repository?: Pha
   return (
     <Overlay
       id="simulationView"
-      title={showFit ? 'EXPERIMENTAL GROWTH INFERENCE' : `SIMULATION: ${metadata?.name ?? simId}`}
+      title={showAdsorption ? 'CONTROLLED ADSORPTION INFERENCE' : showFit ? 'EXPERIMENTAL GROWTH INFERENCE' : `SIMULATION: ${metadata?.name ?? simId}`}
       size="xl"
       onClose={() => close('simulationView')}
     >
-      {simId === 'infection-kinetics' && <div style={{ display: 'flex', gap: '.75rem', marginBottom: '1rem' }}>
-        <button type="button" aria-pressed={!showFit} onClick={() => setFitRequested(false)}>Forward simulation</button>
-        <button type="button" aria-pressed={showFit} onClick={() => setFitRequested(true)}>Experimental growth fit</button>
+      {simId === 'infection-kinetics' && <div style={{ display: 'flex', flexWrap: 'wrap', gap: '.75rem', marginBottom: '1rem' }}>
+        <button type="button" aria-pressed={!showExperiment} onClick={() => setExperiment('forward')}>Forward simulation</button>
+        <button type="button" aria-pressed={showFit} onClick={() => setExperiment('growth')}>Experimental growth fit</button>
+        <button type="button" aria-pressed={showAdsorption} onClick={() => setExperiment('adsorption')}>Controlled adsorption fit</button>
       </div>}
       {simId === 'ribosome-traffic' && <fieldset style={{ marginBottom: '1rem', border: `1px solid ${colors.borderLight}` }}>
         <legend>Translation input</legend>
@@ -181,7 +185,7 @@ export default function SimulationView({ repository = null }: { repository?: Pha
           </p>
         </> : <p>No genome selected: explicit synthetic mRNA demonstration.</p>}
       </fieldset>}
-      {showFit ? <GrowthInferencePanel /> : <div style={{ display: 'grid', gridTemplateColumns: '2fr 1fr', gap: '1rem' }}>
+      {showAdsorption ? <AdsorptionAssayPanel /> : showFit ? <GrowthInferencePanel /> : <div style={{ display: 'grid', gridTemplateColumns: '2fr 1fr', gap: '1rem' }}>
         <div
           style={{
             border: `1px solid ${colors.borderLight}`,

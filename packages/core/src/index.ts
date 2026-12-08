@@ -138,6 +138,9 @@ export * from './analysis/burst-kinetics';
 export * from './analysis/one-step-growth';
 export * from './analysis/plaque-growth';
 export * from './analysis/growth-inference';
+// Preserve descriptive-curve type names and expose the distinct mechanistic types explicitly.
+export type { GrowthFitOptions, GrowthObservation } from './analysis/one-step-growth';
+export type { GrowthFitOptions as MechanisticGrowthFitOptions, GrowthObservation as MechanisticGrowthObservation } from './analysis/growth-inference';
 export * from './analysis/growth-profile';
 
 // Host-Phage Protein Interaction & Effector Docking Map

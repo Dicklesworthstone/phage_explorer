@@ -1,0 +1,1132 @@
+{
+  "cacheKey": "bef37709696a26a92d4e020dfcc928f00c7185675c976cf2fac2e214f12e6fc8",
+  "fields": {
+    "fit": {
+      "assumptions": [
+        "Explicit synthetic controlled-adsorption arithmetic example; no measured biological adsorption is implied."
+      ],
+      "coverage": {
+        "available": 9,
+        "total": 9,
+        "unit": "records"
+      },
+      "kind": "demo",
+      "label": "Synthetic controlled-adsorption fit",
+      "limitations": [
+        "Conditional on fixed independently measured host density, no progeny release or bacterial growth during the supplied interval, and an effective irreversible mass-action loss of free infectious phage.",
+        "Host-free controls estimate shared background loss only when preparation, buffer, temperature, handling and plaque assay conditions match the host-containing runs. Host-specific non-adsorptive loss is not separable by this model.",
+        "Exact counts are modeled as independent Poisson aliquots with known dilution and volume. Biological run heterogeneity, dilution error, overdispersion, host-density uncertainty and censored/confluent counts are not modeled.",
+        "Likelihood support uses the supplied deviance cutoff, not a calibrated confidence percentage. These assays do not establish receptor affinity, productive infection, host range or therapeutic effect.",
+        "Each run has a separately profiled free-phage concentration at its earliest sampled time. No common inoculum or unsupported time-zero extrapolation is imposed."
+      ],
+      "units": "records",
+      "value": {
+        "adsorptionRateMlPerCellMin": 6.931471805597221e-10,
+        "backgroundLossPerMin": 0.0693147180560054,
+        "deviance": 8.97054756093884e-24,
+        "fitted": [
+          {
+            "count": 256,
+            "devianceResidual": -9.943537227477407e-13,
+            "dilution": 0.001,
+            "expectedCount": 256.0000000000159,
+            "hostCellsPerMl": 0,
+            "predictedPFUPerMl": 2560000.0000001593,
+            "runId": "control",
+            "timeMin": 0,
+            "volumeMl": 0.1
+          },
+          {
+            "count": 128,
+            "devianceResidual": 5.225267702499603e-13,
+            "dilution": 0.001,
+            "expectedCount": 127.99999999999403,
+            "hostCellsPerMl": 0,
+            "predictedPFUPerMl": 1279999.9999999402,
+            "runId": "control",
+            "timeMin": 10,
+            "volumeMl": 0.1
+          },
+          {
+            "count": 64,
+            "devianceResidual": 1.2440789662513958e-12,
+            "dilution": 0.001,
+            "expectedCount": 63.99999999999005,
+            "hostCellsPerMl": 0,
+            "predictedPFUPerMl": 639999.9999999005,
+            "runId": "control",
+            "timeMin": 20,
+            "volumeMl": 0.1
+          },
+          {
+            "count": 256,
+            "devianceResidual": 5.271441804947985e-13,
+            "dilution": 0.001,
+            "expectedCount": 255.99999999999164,
+            "hostCellsPerMl": 100000000,
+            "predictedPFUPerMl": 2559999.999999916,
+            "runId": "host-1",
+            "timeMin": 0,
+            "volumeMl": 0.1
+          },
+          {
+            "count": 64,
+            "devianceResidual": -6.53081161378626e-13,
+            "dilution": 0.001,
+            "expectedCount": 64.00000000000523,
+            "hostCellsPerMl": 100000000,
+            "predictedPFUPerMl": 640000.0000000523,
+            "runId": "host-1",
+            "timeMin": 10,
+            "volumeMl": 0.1
+          },
+          {
+            "count": 16,
+            "devianceResidual": -7.835324568128625e-13,
+            "dilution": 0.001,
+            "expectedCount": 16.000000000003137,
+            "hostCellsPerMl": 100000000,
+            "predictedPFUPerMl": 160000.00000003137,
+            "runId": "host-1",
+            "timeMin": 20,
+            "volumeMl": 0.1
+          },
+          {
+            "count": 256,
+            "devianceResidual": 7.389644451905042e-13,
+            "dilution": 0.001,
+            "expectedCount": 255.99999999998815,
+            "hostCellsPerMl": 200000000,
+            "predictedPFUPerMl": 2559999.9999998813,
+            "runId": "host-2",
+            "timeMin": 0,
+            "volumeMl": 0.1
+          },
+          {
+            "count": 32,
+            "devianceResidual": -1.6474787965068388e-12,
+            "dilution": 0.001,
+            "expectedCount": 32.00000000000933,
+            "hostCellsPerMl": 200000000,
+            "predictedPFUPerMl": 320000.0000000933,
+            "runId": "host-2",
+            "timeMin": 10,
+            "volumeMl": 0.1
+          },
+          {
+            "count": 4,
+            "devianceResidual": -1.2579616836962219e-12,
+            "dilution": 0.001,
+            "expectedCount": 4.000000000002516,
+            "hostCellsPerMl": 200000000,
+            "predictedPFUPerMl": 40000.00000002516,
+            "runId": "host-2",
+            "timeMin": 20,
+            "volumeMl": 0.1
+          }
+        ],
+        "identifiability": {
+          "conditionNumber": 9.620975456937108,
+          "controlRuns": 1,
+          "informativeRuns": 3,
+          "projectedGradientMax": 1.0057732424684218e-11,
+          "rank": 2,
+          "scaledGradient": [
+            -2.886579864025407e-15,
+            -1.0057732424684218e-11
+          ],
+          "scaledHessian": [
+            95.20156555773254,
+            23.201565557735204,
+            16.91585127202022
+          ]
+        },
+        "observations": 9,
+        "profile": [
+          {
+            "deltaDeviance": 135.63703566808914,
+            "nuisanceRate": 1.1895116407309357e-9,
+            "parameter": "backgroundLossPerMin",
+            "value": 0
+          },
+          {
+            "deltaDeviance": 32.38856832737348,
+            "nuisanceRate": 9.359343775104198e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.0346573590280027
+          },
+          {
+            "deltaDeviance": 7.864617828263472,
+            "nuisanceRate": 8.132440689382068e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.05198603854200405
+          },
+          {
+            "deltaDeviance": 4.389284750167416,
+            "nuisanceRate": 7.82981188323767e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.05631820842050439
+          },
+          {
+            "deltaDeviance": 4.027122038858076,
+            "nuisanceRate": 7.792096394647752e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.05685972965531694
+          },
+          {
+            "deltaDeviance": 3.8466031891445533,
+            "nuisanceRate": 7.772659123719997e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.05713895154201716
+          },
+          {
+            "deltaDeviance": 3.8439005647320195,
+            "nuisanceRate": 7.772364670743053e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.05714318217666413
+          },
+          {
+            "deltaDeviance": 3.841874232967264,
+            "nuisanceRate": 7.772143832011669e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.05714635515264936
+          },
+          {
+            "deltaDeviance": 3.841536564051167,
+            "nuisanceRate": 7.772107025639881e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.057146883981980236
+          },
+          {
+            "deltaDeviance": 3.8414943565022983,
+            "nuisanceRate": 7.772102424845084e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.05714695008564659
+          },
+          {
+            "deltaDeviance": 3.841462700996023,
+            "nuisanceRate": 7.77209897424923e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.057146999663396356
+          },
+          {
+            "deltaDeviance": 3.8414600630431885,
+            "nuisanceRate": 7.772098686699587e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.05714700379487551
+          },
+          {
+            "deltaDeviance": 3.8414594035551186,
+            "nuisanceRate": 7.772098614812173e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.05714700482774528
+          },
+          {
+            "deltaDeviance": 3.8414589089391127,
+            "nuisanceRate": 7.772098560896618e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.057147005602397626
+          },
+          {
+            "deltaDeviance": 3.841458826503101,
+            "nuisanceRate": 7.772098551910691e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.05714700573150635
+          },
+          {
+            "deltaDeviance": 3.8414588213508796,
+            "nuisanceRate": 7.772098551349069e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.05714700573957565
+          },
+          {
+            "deltaDeviance": 3.84145882066654,
+            "nuisanceRate": 7.77209855127448e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.05714700574064735
+          },
+          {
+            "deltaDeviance": 3.841458820626341,
+            "nuisanceRate": 7.772098551270092e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.05714700574071039
+          },
+          {
+            "deltaDeviance": 3.84145882054581,
+            "nuisanceRate": 7.772098551261316e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.057147005740836476
+          },
+          {
+            "deltaDeviance": 3.84145882006279,
+            "nuisanceRate": 7.772098551208664e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.05714700574159297
+          },
+          {
+            "deltaDeviance": 3.8414588187747283,
+            "nuisanceRate": 7.772098551068261e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.05714700574361029
+          },
+          {
+            "deltaDeviance": 3.841458805894117,
+            "nuisanceRate": 7.772098549664208e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.05714700576378353
+          },
+          {
+            "deltaDeviance": 3.8414587852851065,
+            "nuisanceRate": 7.772098547417727e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.05714700579606071
+          },
+          {
+            "deltaDeviance": 3.841458744067104,
+            "nuisanceRate": 7.772098542924763e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.05714700586061507
+          },
+          {
+            "deltaDeviance": 3.841452149190205,
+            "nuisanceRate": 7.772097824050659e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.05714701618931295
+          },
+          {
+            "deltaDeviance": 3.8413677352764486,
+            "nuisanceRate": 7.772088622462927e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.057147148396645676
+          },
+          {
+            "deltaDeviance": 3.841198910290606,
+            "nuisanceRate": 7.772070219291934e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.0571474128113111
+          },
+          {
+            "deltaDeviance": 3.8088547072349765,
+            "nuisanceRate": 7.768536920886528e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.05719818042707477
+          },
+          {
+            "deltaDeviance": 3.7659463104790363,
+            "nuisanceRate": 7.763826198075717e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.057265870581426334
+          },
+          {
+            "deltaDeviance": 3.6808739107838626,
+            "nuisanceRate": 7.754405923836993e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.05740125089012947
+          },
+          {
+            "deltaDeviance": 1.93515457889246,
+            "nuisanceRate": 7.528786465013791e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.06065037829900473
+          },
+          {
+            "deltaDeviance": 0.020397696735709632,
+            "nuisanceRate": 6.992966101337782e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.06841851313669209
+          },
+          {
+            "deltaDeviance": 6.7105174268339104e-18,
+            "nuisanceRate": 6.931471806713724e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.06931471803972496
+          },
+          {
+            "deltaDeviance": 0,
+            "nuisanceRate": 6.931471805597221e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.0693147180560054
+          },
+          {
+            "deltaDeviance": 1.3888995074918207,
+            "nuisanceRate": 6.422339572329102e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.07677188793450576
+          },
+          {
+            "deltaDeviance": 3.632636156286045,
+            "nuisanceRate": 6.106415810692007e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.08143261910856847
+          },
+          {
+            "deltaDeviance": 3.7718738289088645,
+            "nuisanceRate": 6.090665170908003e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.0816656556672716
+          },
+          {
+            "deltaDeviance": 3.8070814088058773,
+            "nuisanceRate": 6.086728185344218e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.08172391480694738
+          },
+          {
+            "deltaDeviance": 3.833591533160927,
+            "nuisanceRate": 6.083775623135801e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.08176760916170422
+          },
+          {
+            "deltaDeviance": 3.838018588385506,
+            "nuisanceRate": 6.083283544179778e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.0817748915541637
+          },
+          {
+            "deltaDeviance": 3.8402330481518745,
+            "nuisanceRate": 6.083037506281539e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.08177853275039344
+          },
+          {
+            "deltaDeviance": 3.8414097326573455,
+            "nuisanceRate": 6.082906799076464e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.08178046713589049
+          },
+          {
+            "deltaDeviance": 3.8414443436801076,
+            "nuisanceRate": 6.082902954751402e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.08178052402958158
+          },
+          {
+            "deltaDeviance": 3.841452996459501,
+            "nuisanceRate": 6.082901993670179e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.08178053825300435
+          },
+          {
+            "deltaDeviance": 3.841458404451445,
+            "nuisanceRate": 6.082901392994421e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.08178054714264357
+          },
+          {
+            "deltaDeviance": 3.841458674851138,
+            "nuisanceRate": 6.082901362960631e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.08178054758712554
+          },
+          {
+            "deltaDeviance": 3.841458818500969,
+            "nuisanceRate": 6.082901347005183e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.08178054782325658
+          },
+          {
+            "deltaDeviance": 3.8414588206134797,
+            "nuisanceRate": 6.082901346770544e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.0817805478267291
+          },
+          {
+            "deltaDeviance": 3.841458820679479,
+            "nuisanceRate": 6.082901346763212e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.08178054782683761
+          },
+          {
+            "deltaDeviance": 3.8414588208775466,
+            "nuisanceRate": 6.082901346741213e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.08178054782716317
+          },
+          {
+            "deltaDeviance": 3.8414588211415928,
+            "nuisanceRate": 6.082901346711883e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.08178054782759722
+          },
+          {
+            "deltaDeviance": 3.841458821669724,
+            "nuisanceRate": 6.082901346653224e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.08178054782846536
+          },
+          {
+            "deltaDeviance": 3.841458826950983,
+            "nuisanceRate": 6.082901346066625e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.08178054783714664
+          },
+          {
+            "deltaDeviance": 3.841458843850944,
+            "nuisanceRate": 6.082901344189515e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.08178054786492676
+          },
+          {
+            "deltaDeviance": 3.8414588776508953,
+            "nuisanceRate": 6.08290134043529e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.08178054792048702
+          },
+          {
+            "deltaDeviance": 3.8414594860502707,
+            "nuisanceRate": 6.08290127285927e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.08178054892057143
+          },
+          {
+            "deltaDeviance": 3.84146164924838,
+            "nuisanceRate": 6.082901032588967e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.08178055247642713
+          },
+          {
+            "deltaDeviance": 3.84147895485457,
+            "nuisanceRate": 6.082899110426598e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.08178058092327266
+          },
+          {
+            "deltaDeviance": 3.8418943007816484,
+            "nuisanceRate": 6.082852978549e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.08178126364756574
+          },
+          {
+            "deltaDeviance": 3.842448129334129,
+            "nuisanceRate": 6.082791469436469e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.08178217394662317
+          },
+          {
+            "deltaDeviance": 4.204854415230642,
+            "nuisanceRate": 6.04343913078201e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.08236476534338101
+          },
+          {
+            "deltaDeviance": 5.470731622181989,
+            "nuisanceRate": 5.917692258366986e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.08422905781300609
+          },
+          {
+            "deltaDeviance": 21.19351910539939,
+            "nuisanceRate": 4.921445887012265e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.09914339757000676
+          },
+          {
+            "deltaDeviance": 79.23109059716124,
+            "nuisanceRate": 2.9782326311555247e-10,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.1289720770840081
+          },
+          {
+            "deltaDeviance": 276.8061599261519,
+            "nuisanceRate": 0,
+            "parameter": "backgroundLossPerMin",
+            "value": 0.18862943611201083
+          },
+          {
+            "deltaDeviance": 103.09143874740104,
+            "nuisanceRate": 0.11518202962531188,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 0
+          },
+          {
+            "deltaDeviance": 23.78835588564649,
+            "nuisanceRate": 0.08903948474409536,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 3.4657359027986104e-10
+          },
+          {
+            "deltaDeviance": 4.32273408634997,
+            "nuisanceRate": 0.07722431657193359,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 5.415212348122829e-10
+          },
+          {
+            "deltaDeviance": 4.01348244686738,
+            "nuisanceRate": 0.07692334742083125,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 5.469364471604057e-10
+          },
+          {
+            "deltaDeviance": 3.8633219325683053,
+            "nuisanceRate": 0.07677339268642966,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 5.496440533344671e-10
+          },
+          {
+            "deltaDeviance": 3.8447607295482706,
+            "nuisanceRate": 0.07675467313620805,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 5.499825041062247e-10
+          },
+          {
+            "deltaDeviance": 3.8418647309032807,
+            "nuisanceRate": 0.07675174870381758,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 5.50035387039312e-10
+          },
+          {
+            "deltaDeviance": 3.8415751933062583,
+            "nuisanceRate": 0.07675145626797067,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 5.500406753326207e-10
+          },
+          {
+            "deltaDeviance": 3.841502810675937,
+            "nuisanceRate": 0.07675138315921892,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 5.500419974059479e-10
+          },
+          {
+            "deltaDeviance": 3.84146661962611,
+            "nuisanceRate": 0.07675134660487457,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 5.500426584426115e-10
+          },
+          {
+            "deltaDeviance": 3.8414598338239663,
+            "nuisanceRate": 0.07675133975093733,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 5.500427823869859e-10
+          },
+          {
+            "deltaDeviance": 3.8414592683407522,
+            "nuisanceRate": 0.07675133917977593,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 5.500427927156837e-10
+          },
+          {
+            "deltaDeviance": 3.84145898559913,
+            "nuisanceRate": 0.07675133889419523,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 5.500427978800326e-10
+          },
+          {
+            "deltaDeviance": 3.8414588442283333,
+            "nuisanceRate": 0.07675133875140489,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 5.500428004622071e-10
+          },
+          {
+            "deltaDeviance": 3.841458822139151,
+            "nuisanceRate": 0.07675133872909388,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 5.50042800865672e-10
+          },
+          {
+            "deltaDeviance": 3.841458821034692,
+            "nuisanceRate": 0.07675133872797833,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 5.500428008858451e-10
+          },
+          {
+            "deltaDeviance": 3.841458820758568,
+            "nuisanceRate": 0.07675133872769946,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 5.500428008908884e-10
+          },
+          {
+            "deltaDeviance": 3.8414588206895526,
+            "nuisanceRate": 0.07675133872762974,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 5.500428008921492e-10
+          },
+          {
+            "deltaDeviance": 3.8414588206205043,
+            "nuisanceRate": 0.07675133872756001,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 5.5004280089341e-10
+          },
+          {
+            "deltaDeviance": 3.8414588204824573,
+            "nuisanceRate": 0.07675133872742057,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 5.500428008959317e-10
+          },
+          {
+            "deltaDeviance": 3.8414588199302306,
+            "nuisanceRate": 0.07675133872686281,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 5.500428009060183e-10
+          },
+          {
+            "deltaDeviance": 3.8414588088856423,
+            "nuisanceRate": 0.0767513387157073,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 5.500428011077507e-10
+          },
+          {
+            "deltaDeviance": 3.841458773542952,
+            "nuisanceRate": 0.07675133868000972,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 5.500428017532944e-10
+          },
+          {
+            "deltaDeviance": 3.841458702857534,
+            "nuisanceRate": 0.07675133860861455,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 5.500428030443815e-10
+          },
+          {
+            "deltaDeviance": 3.841457571891298,
+            "nuisanceRate": 0.07675133746629177,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 5.500428237017774e-10
+          },
+          {
+            "deltaDeviance": 3.8414304287531773,
+            "nuisanceRate": 0.07675131005055122,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 5.500433194792751e-10
+          },
+          {
+            "deltaDeviance": 3.8412856670304136,
+            "nuisanceRate": 0.07675116383346775,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 5.500459636259294e-10
+          },
+          {
+            "deltaDeviance": 3.840127675137901,
+            "nuisanceRate": 0.07674999410889614,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 5.500671167991642e-10
+          },
+          {
+            "deltaDeviance": 3.8354975188902407,
+            "nuisanceRate": 0.07674531542564429,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 5.501517294921035e-10
+          },
+          {
+            "deltaDeviance": 3.7893553140935476,
+            "nuisanceRate": 0.07669854751232293,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 5.509978564214978e-10
+          },
+          {
+            "deltaDeviance": 3.7161300969887368,
+            "nuisanceRate": 0.07662379036501904,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 5.523516595085285e-10
+          },
+          {
+            "deltaDeviance": 3.156926545532344,
+            "nuisanceRate": 0.07602889296004582,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 5.631820842047742e-10
+          },
+          {
+            "deltaDeviance": 2.4206523318448636,
+            "nuisanceRate": 0.06386233796337477,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 8.110405781296875e-10
+          },
+          {
+            "deltaDeviance": 3.7499626404028903,
+            "nuisanceRate": 0.06258774376743562,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 8.405139275221787e-10
+          },
+          {
+            "deltaDeviance": 3.795964308046992,
+            "nuisanceRate": 0.0625484614618114,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 8.41434969690694e-10
+          },
+          {
+            "deltaDeviance": 3.8190655602367003,
+            "nuisanceRate": 0.06252883267962998,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 8.418954907749516e-10
+          },
+          {
+            "deltaDeviance": 3.8364354089552295,
+            "nuisanceRate": 0.06251411650267247,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 8.422408815881451e-10
+          },
+          {
+            "deltaDeviance": 3.8393340418957287,
+            "nuisanceRate": 0.06251166425721644,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 8.422984467236772e-10
+          },
+          {
+            "deltaDeviance": 3.8407837502586917,
+            "nuisanceRate": 0.06251043818277256,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 8.423272292914432e-10
+          },
+          {
+            "deltaDeviance": 3.841146218170417,
+            "nuisanceRate": 0.06251013166919106,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 8.423344249333848e-10
+          },
+          {
+            "deltaDeviance": 3.8414180798195705,
+            "nuisanceRate": 0.06250990178532514,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 8.423398216648409e-10
+          },
+          {
+            "deltaDeviance": 3.8414407353715783,
+            "nuisanceRate": 0.06250988262838743,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 8.423402713924622e-10
+          },
+          {
+            "deltaDeviance": 3.841452063171505,
+            "nuisanceRate": 0.0625098730499215,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 8.423404962562728e-10
+          },
+          {
+            "deltaDeviance": 3.841457727077452,
+            "nuisanceRate": 0.06250986826068929,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 8.423406086881781e-10
+          },
+          {
+            "deltaDeviance": 3.841458789060271,
+            "nuisanceRate": 0.06250986736270828,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 8.423406297691605e-10
+          },
+          {
+            "deltaDeviance": 3.841458811184907,
+            "nuisanceRate": 0.06250986734400035,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 8.423406302083476e-10
+          },
+          {
+            "deltaDeviance": 3.8414588167160724,
+            "nuisanceRate": 0.06250986733932337,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 8.423406303181444e-10
+          },
+          {
+            "deltaDeviance": 3.841458819481647,
+            "nuisanceRate": 0.06250986733698487,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 8.423406303730428e-10
+          },
+          {
+            "deltaDeviance": 3.841458820518742,
+            "nuisanceRate": 0.06250986733610794,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 8.423406303936296e-10
+          },
+          {
+            "deltaDeviance": 3.8414588206916003,
+            "nuisanceRate": 0.06250986733596178,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 8.423406303970608e-10
+          },
+          {
+            "deltaDeviance": 3.8414588207347964,
+            "nuisanceRate": 0.06250986733592526,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 8.423406303979187e-10
+          },
+          {
+            "deltaDeviance": 3.841458820864434,
+            "nuisanceRate": 0.06250986733581562,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 8.423406304004919e-10
+          },
+          {
+            "deltaDeviance": 3.8414588222472057,
+            "nuisanceRate": 0.06250986733464638,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 8.423406304279412e-10
+          },
+          {
+            "deltaDeviance": 3.8414588333095376,
+            "nuisanceRate": 0.06250986732529241,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 8.423406306475347e-10
+          },
+          {
+            "deltaDeviance": 3.8414588775588587,
+            "nuisanceRate": 0.06250986728787652,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 8.42340631525909e-10
+          },
+          {
+            "deltaDeviance": 3.841459143054557,
+            "nuisanceRate": 0.06250986706338131,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 8.423406367961546e-10
+          },
+          {
+            "deltaDeviance": 3.8414605590319155,
+            "nuisanceRate": 0.06250986586607335,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 8.423406649041309e-10
+          },
+          {
+            "deltaDeviance": 3.841463390987369,
+            "nuisanceRate": 0.06250986347145754,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 8.423407211200835e-10
+          },
+          {
+            "deltaDeviance": 3.84150870241032,
+            "nuisanceRate": 0.06250982515762137,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 8.423416205753262e-10
+          },
+          {
+            "deltaDeviance": 3.9355748612006156,
+            "nuisanceRate": 0.06243081235449337,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 8.441980961962401e-10
+          },
+          {
+            "deltaDeviance": 4.125460016207742,
+            "nuisanceRate": 0.06227440753419979,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 8.478822648703015e-10
+          },
+          {
+            "deltaDeviance": 4.517990716759996,
+            "nuisanceRate": 0.06196317151176746,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 8.552506022184243e-10
+          },
+          {
+            "deltaDeviance": 5.353686314404228,
+            "nuisanceRate": 0.06134695094646493,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 8.699872769146701e-10
+          },
+          {
+            "deltaDeviance": 34.90786691031254,
+            "nuisanceRate": 0.05063079130295772,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 1.1647207708395832e-9
+          },
+          {
+            "deltaDeviance": 121.72781913810209,
+            "nuisanceRate": 0.03863195781226846,
+            "parameter": "adsorptionRateMlPerCellMin",
+            "value": 1.6362943611194443e-9
+          }
+        ],
+        "reason": "The supplied controls and host-density runs identify separate finite rates under the declared count model. Inspect residuals and conditional support before interpreting them.",
+        "residualDegreesOfFreedom": 4,
+        "runs": [
+          {
+            "effectiveLossPerMin": 0.0693147180560054,
+            "hostCellsPerMl": 0,
+            "id": "control",
+            "informative": true,
+            "referencePFUPerMl": 2560000.0000001597,
+            "referenceTimeMin": 0,
+            "totalPlaques": 448
+          },
+          {
+            "effectiveLossPerMin": 0.13862943611197762,
+            "hostCellsPerMl": 100000000,
+            "id": "host-1",
+            "informative": true,
+            "referencePFUPerMl": 2559999.999999916,
+            "referenceTimeMin": 0,
+            "totalPlaques": 336
+          },
+          {
+            "effectiveLossPerMin": 0.2079441541679498,
+            "hostCellsPerMl": 200000000,
+            "id": "host-2",
+            "informative": true,
+            "referencePFUPerMl": 2559999.9999998813,
+            "referenceTimeMin": 0,
+            "totalPlaques": 292
+          }
+        ],
+        "search": {
+          "budget": 60000,
+          "evaluations": 1265,
+          "hostDensityScale": 200000000,
+          "maxScaledRate": 1000000000000,
+          "method": "scaled-convex-profile-score-roots",
+          "timeScaleMin": 20
+        },
+        "status": "estimated",
+        "support": {
+          "adsorptionRate": {
+            "lower": 5.50042800891834e-10,
+            "lowerStatus": "crossed",
+            "upper": 8.423406303974897e-10,
+            "upperStatus": "crossed"
+          },
+          "backgroundLoss": {
+            "lower": 0.05714700574061583,
+            "lowerStatus": "crossed",
+            "upper": 0.08178054782689187,
+            "upperStatus": "crossed"
+          },
+          "deviance": 3.841458820694124,
+          "interpretation": "Profile likelihood support after reoptimizing the other nonnegative rate and every run concentration; cutoff is not a confidence level."
+        },
+        "totalPlaques": 1076,
+        "warnings": [
+          "Conditional on fixed independently measured host density, no progeny release or bacterial growth during the supplied interval, and an effective irreversible mass-action loss of free infectious phage.",
+          "Host-free controls estimate shared background loss only when preparation, buffer, temperature, handling and plaque assay conditions match the host-containing runs. Host-specific non-adsorptive loss is not separable by this model.",
+          "Exact counts are modeled as independent Poisson aliquots with known dilution and volume. Biological run heterogeneity, dilution error, overdispersion, host-density uncertainty and censored/confluent counts are not modeled.",
+          "Likelihood support uses the supplied deviance cutoff, not a calibrated confidence percentage. These assays do not establish receptor affinity, productive infection, host range or therapeutic effect.",
+          "Each run has a separately profiled free-phage concentration at its earliest sampled time. No common inoculum or unsupported time-zero extrapolation is imposed."
+        ]
+      }
+    },
+    "measurements": {
+      "assumptions": [
+        "Explicit synthetic controlled-adsorption arithmetic example; no measured biological adsorption is implied."
+      ],
+      "coverage": {
+        "available": 9,
+        "total": 9,
+        "unit": "records"
+      },
+      "kind": "demo",
+      "label": "Complete synthetic adsorption plates",
+      "limitations": [
+        "Conditional on fixed independently measured host density, no progeny release or bacterial growth during the supplied interval, and an effective irreversible mass-action loss of free infectious phage.",
+        "Host-free controls estimate shared background loss only when preparation, buffer, temperature, handling and plaque assay conditions match the host-containing runs. Host-specific non-adsorptive loss is not separable by this model.",
+        "Exact counts are modeled as independent Poisson aliquots with known dilution and volume. Biological run heterogeneity, dilution error, overdispersion, host-density uncertainty and censored/confluent counts are not modeled.",
+        "Likelihood support uses the supplied deviance cutoff, not a calibrated confidence percentage. These assays do not establish receptor affinity, productive infection, host range or therapeutic effect.",
+        "Each run has a separately profiled free-phage concentration at its earliest sampled time. No common inoculum or unsupported time-zero extrapolation is imposed."
+      ],
+      "units": "records",
+      "value": [
+        {
+          "count": 256,
+          "dilution": 0.001,
+          "hostCellsPerMl": 0,
+          "runId": "control",
+          "timeMin": 0,
+          "volumeMl": 0.1
+        },
+        {
+          "count": 128,
+          "dilution": 0.001,
+          "hostCellsPerMl": 0,
+          "runId": "control",
+          "timeMin": 10,
+          "volumeMl": 0.1
+        },
+        {
+          "count": 64,
+          "dilution": 0.001,
+          "hostCellsPerMl": 0,
+          "runId": "control",
+          "timeMin": 20,
+          "volumeMl": 0.1
+        },
+        {
+          "count": 256,
+          "dilution": 0.001,
+          "hostCellsPerMl": 100000000,
+          "runId": "host-1",
+          "timeMin": 0,
+          "volumeMl": 0.1
+        },
+        {
+          "count": 64,
+          "dilution": 0.001,
+          "hostCellsPerMl": 100000000,
+          "runId": "host-1",
+          "timeMin": 10,
+          "volumeMl": 0.1
+        },
+        {
+          "count": 16,
+          "dilution": 0.001,
+          "hostCellsPerMl": 100000000,
+          "runId": "host-1",
+          "timeMin": 20,
+          "volumeMl": 0.1
+        },
+        {
+          "count": 256,
+          "dilution": 0.001,
+          "hostCellsPerMl": 200000000,
+          "runId": "host-2",
+          "timeMin": 0,
+          "volumeMl": 0.1
+        },
+        {
+          "count": 32,
+          "dilution": 0.001,
+          "hostCellsPerMl": 200000000,
+          "runId": "host-2",
+          "timeMin": 10,
+          "volumeMl": 0.1
+        },
+        {
+          "count": 4,
+          "dilution": 0.001,
+          "hostCellsPerMl": 200000000,
+          "runId": "host-2",
+          "timeMin": 20,
+          "volumeMl": 0.1
+        }
+      ]
+    }
+  },
+  "format": "phage-explorer-analysis",
+  "inputs": [
+    {
+      "accession": null,
+      "data": "{\"format\":\"phage-explorer-adsorption-input\",\"version\":1,\"measurement\":\"separated-free-phage-plaque-counts\",\"constantHostDensityDeclared\":true,\"preReplicationDeclared\":true,\"independentPlatesDeclared\":true,\"title\":\"Synthetic controlled-adsorption arithmetic example\",\"provenance\":{\"kind\":\"synthetic\",\"source\":\"Hand-prescribed halving traces at 0, 10 and 20 minutes; background loss ln(2)/10 per minute and adsorption ln(2)/(10*1e8) mL/(cell*minute). Exact means, no sampled noise or biological data.\",\"reference\":null,\"license\":\"CC0-1.0\"},\"preparation\":{\"phageId\":\"synthetic-phage\",\"accession\":null,\"batchId\":\"synthetic-preparation\"},\"conditions\":{\"hostId\":\"synthetic-adsorbing-host\",\"assayHost\":\"synthetic-plaque-host\",\"temperatureC\":25,\"pH\":null,\"buffer\":\"Synthetic common buffer\",\"separationMethod\":\"Synthetic separated-free-phage endpoint; no experimental procedure was performed.\",\"densityMethod\":\"Exact prescribed synthetic constant cell densities; not inferred from OD.\",\"description\":\"Synthetic pre-replication arithmetic control; fixed host densities and common background loss are stipulated.\"},\"runs\":[{\"id\":\"control\",\"hostCellsPerMl\":0,\"csv\":\"time_min,plaque_count,dilution_fraction,volume_ml\\n0,256,0.001,0.1\\n10,128,0.001,0.1\\n20,64,0.001,0.1\\n\"},{\"id\":\"host-1\",\"hostCellsPerMl\":100000000,\"csv\":\"time_min,plaque_count,dilution_fraction,volume_ml\\n0,256,0.001,0.1\\n10,64,0.001,0.1\\n20,16,0.001,0.1\\n\"},{\"id\":\"host-2\",\"hostCellsPerMl\":200000000,\"csv\":\"time_min,plaque_count,dilution_fraction,volume_ml\\n0,256,0.001,0.1\\n10,32,0.001,0.1\\n20,4,0.001,0.1\\n\"}],\"options\":{\"supportDeviance\":3.841458820694124}}",
+      "description": "Exact original controlled-adsorption JSON including preparation, assay declarations, shared conditions, every run’s original CSV, host densities, provenance and support cutoff.",
+      "id": "experiment",
+      "sha256": "41385450d76feaf5277429d2ad7030312f50a364a9458e09f7f1204e8d0c82c2",
+      "source": "demo"
+    }
+  ],
+  "method": {
+    "id": "controlled-adsorption",
+    "implementation": "Independent Poisson plate exposures; constant measured host density; host-free controls; nonnegative mass-action adsorption plus shared background loss; analytic per-run concentration profiling; scaled convex score roots and profile-likelihood support; deterministic IEEE arithmetic",
+    "version": "1"
+  },
+  "parameters": {
+    "supportDeviance": 3.841458820694124
+  },
+  "references": [
+    {
+      "description": "Hand-prescribed halving traces at 0, 10 and 20 minutes; background loss ln(2)/10 per minute and adsorption ln(2)/(10*1e8) mL/(cell*minute). Exact means, no sampled noise or biological data.; reference not supplied; license CC0-1.0",
+      "id": "assay-source",
+      "version": "author-supplied"
+    },
+    {
+      "description": "https://pmc.ncbi.nlm.nih.gov/articles/PMC8427288/; Phage Adsorption Rate: free-phage plaque measurement, host-free control and k=-ln(P/P0)/(Bt). The joint raw-count background-loss model here is not a reproduction of that experiment.",
+      "id": "mass-action-adsorption",
+      "version": "Xu-2021"
+    },
+    {
+      "description": "https://doi.org/10.1128/am.23.4.784-790.1972; statistical analysis of dilution assays. Independent Poisson plates are an explicit conditional assumption.",
+      "id": "plaque-count-likelihood",
+      "version": "Wyshak-Detre-1972"
+    },
+    {
+      "description": "https://doi.org/10.1093/bioinformatics/btp358; profile-likelihood identifiability. Boundary/support output is not a calibrated confidence percentage.",
+      "id": "profile-likelihood",
+      "version": "Raue-2009"
+    }
+  ],
+  "resultId": "bc27a39a395bff5be9cae7c883059edd07ca443bbdaf37e524cdc9d71cc3f265",
+  "seed": null,
+  "version": 1
+}

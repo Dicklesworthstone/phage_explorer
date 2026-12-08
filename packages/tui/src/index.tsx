@@ -198,6 +198,11 @@ export async function main(args: readonly string[] = process.argv.slice(2)): Pro
     await runBindingProcess(args.slice(1));
     return;
   }
+  if (args[0] === 'adsorption') {
+    const { runAdsorptionProcess } = await import('./commands/adsorption');
+    await runAdsorptionProcess(args.slice(1));
+    return;
+  }
   if (args[0] === 'ancestral') {
     const { runAncestralProcess } = await import('./commands/ancestral');
     await runAncestralProcess(args.slice(1));
@@ -331,6 +336,7 @@ export async function main(args: readonly string[] = process.argv.slice(2)): Pro
       '  phage-explorer host-range eop inspect|analyze|replay INPUT ...\n' +
       '  phage-explorer protein-alignment inspect|analyze|replay ...\n' +
       '  phage-explorer binding template|inspect|fit|replay ...\n' +
+      '  phage-explorer adsorption template|inspect|fit|replay ...\n' +
       '  phage-explorer protein-structure prepare|prepare-comparison|inspect|analyze|compare|replay ...\n' +      '  phage-explorer protein-interaction inspect|analyze|replay ...\n' +      '  phage-explorer ancestral prepare|inspect|analyze|replay ...\n' +      '  phage-explorer mosaic prepare|inspect|analyze|replay ...\n' +      '  phage-explorer codon-selection prepare|inspect|analyze|replay ...\n' +      '  phage-explorer cds-consequences prepare|inspect|analyze|replay ...\n' +
       '  phage-explorer growth inspect|fit|profile|replay ...\n' +      '  phage-explorer pfu-growth inspect|fit|replay ...\n' +      '  phage-explorer plaque-growth inspect|fit|replay ...\n' +      '  phage-explorer resistance-sim run|replay ...\n' +      '  phage-explorer spacer inspect|analyze|replay ...\n' +
       '  phage-explorer epistasis inspect|analyze|replay ...\n' +

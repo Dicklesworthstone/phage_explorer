@@ -41,6 +41,7 @@ export const RESEARCH_SNAPSHOT_TYPES = {
   'plaque-growth': { title: 'plaque-count growth experiments', format: 'phage-explorer-analysis', methods: ['plaque-count-growth'] },
   'pfu-growth': { title: 'corrected PFU growth experiments', format: 'phage-explorer-analysis', methods: ['extracellular-pfu-growth'] },
   inactivation: { title: 'measured inactivation experiments', format: 'phage-explorer-analysis', methods: ['plaque-count-inactivation'] },
+  adsorption: { title: 'controlled adsorption experiments', format: 'phage-explorer-analysis', methods: ['controlled-adsorption'] },
   'host-metabolism': { title: 'host-model experiments', format: 'phage-explorer-analysis', methods: ['sourced-host-flux', 'host-gene-knockout', 'host-gene-interactions', 'host-annotation-flux'] },
   binding: { title: 'measured equilibrium-binding experiments', format: 'phage-explorer-analysis', methods: ['equilibrium-binding'] },
   attachment: { title: 'attachment experiments', format: 'phage-explorer-analysis', methods: ['attachment-reconstruction', 'prophage-excision-reconstruction'] },

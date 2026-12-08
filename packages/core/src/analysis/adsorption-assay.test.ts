@@ -3,7 +3,7 @@ import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { analysisJson, createAnalysisRecord, serializeAnalysisRecord, type AnalysisRecord } from '../analysis-result';
-import { ADSORPTION_LIMITS, adsorptionMeasurements, createAdsorptionRecord, createAdsorptionTemplate, exportAdsorptionTsv,
+import { ADSORPTION_LIMITS, adsorptionMethod, adsorptionMeasurements, createAdsorptionRecord, createAdsorptionTemplate, exportAdsorptionTsv,
   fitAdsorption, parseAdsorptionCSV, parseAdsorptionInput, replayAdsorptionRecord, type AdsorptionInput } from './adsorption-assay';
 
 const header = 'time_min,plaque_count,dilution_fraction,volume_ml\n';
@@ -14,6 +14,11 @@ const near = (actual: number | null, expected: number, tolerance: number) => {
 function noisy(): AdsorptionInput {
   const input = createAdsorptionTemplate();
   [[251, 133, 61], [240, 72, 19], [269, 29, 6]].forEach((counts, i) => { input.runs[i].csv = csv(counts); });
+  return input;
+}
+function widelySpaced(large = true): AdsorptionInput {
+  const input = createAdsorptionTemplate();
+  input.runs.forEach(run => { run.csv = csv(large ? [256, 128, 0] : [2, 1, 0], [0, 1e-6, 1e6]); });
   return input;
 }
 async function rehash(record: AnalysisRecord): Promise<AnalysisRecord> {
@@ -56,6 +61,46 @@ describe('controlled free-phage adsorption', () => {
     near(fit.support.backgroundLoss.upper, .07937038268752633, 1e-10);
     near(fit.support.adsorptionRate.lower, 5.222737924864439e-10, 1e-18);
     near(fit.support.adsorptionRate.upper, 8.027426258480519e-10, 1e-18);
+  });
+
+  it('uses Newton-step convergence when distant zero-count samples make absolute scores tiny', () => {
+    // The far tail contributes exp(-6.9e11); the analytical two-time optimum is
+    // d=ln(2)/1e-6, k=0. The former absolute-score rule returned d=549755.8
+    // and a spurious k=.000687 despite deviance2.264. A small score was only
+    // a coordinate effect. Independent mpmath60 direct conditional-binomial
+    // profiles with both physical nonnegative boundaries give the roots below.
+    const fit = fitAdsorption(widelySpaced());
+    near(fit.backgroundLossPerMin, Math.LN2 / 1e-6, 2e-6);
+    expect(fit.adsorptionRateMlPerCellMin!).toBeLessThan(1e-12); expect(fit.deviance!).toBeLessThan(1e-15);
+    near(fit.support.backgroundLoss.lower, 501165.32238059616, 2e-5);
+    near(fit.support.backgroundLoss.upper, 816518.6056158211, 2e-5);
+    near(fit.support.adsorptionRate.upper, .0015010666592885756, 1e-12);
+    expect(fit.support.adsorptionRate.lower).toBe(0);
+  });
+
+  it('reports unresolved support at the numerical ceiling instead of extending its declared range', () => {
+    const fit = fitAdsorption(widelySpaced(false));
+    expect(fit.status).toBe('numerical-limit'); near(fit.backgroundLossPerMin, Math.LN2 / 1e-6, 2e-6);
+    for (const support of [fit.support.backgroundLoss, fit.support.adsorptionRate]) {
+      expect(support.upper).toBeNull(); expect(support.upperStatus).toBe('numerical-limit');
+    }
+    for (const point of fit.profile) {
+      const scale = fit.search.timeScaleMin * (point.parameter === 'backgroundLossPerMin' ? 1 : fit.search.hostDensityScale);
+      expect(point.value * scale).toBeLessThanOrEqual(fit.search.maxScaledRate * (1 + 1e-14));
+    }
+  });
+
+  it('preserves a genuine published v1 identity and gives explicit corrected refits a v2 identity', async () => {
+    const original = await Bun.file(new URL('./fixtures/controlled-adsorption-v1.json', import.meta.url)).text();
+    const saved = JSON.parse(original) as AnalysisRecord;
+    expect(saved.resultId).toBe('bc27a39a395bff5be9cae7c883059edd07ca443bbdaf37e524cdc9d71cc3f265');
+    expect(saved.method.version).toBe('1');
+    expect(serializeAnalysisRecord(await replayAdsorptionRecord(original))).toBe(serializeAnalysisRecord(saved));
+    const updated = await createAdsorptionRecord(saved.inputs[0].data as string);
+    expect(updated.method.version).toBe('2'); expect(updated.inputs).toEqual(saved.inputs); expect(updated.resultId).not.toBe(saved.resultId);
+    const legacy = fitAdsorption(widelySpaced(), '1');
+    expect(legacy.backgroundLossPerMin).toBe(549755.813888); expect(legacy.deviance!).toBeGreaterThan(2);
+    expect(() => adsorptionMethod('3')).toThrow('Unsupported');
   });
 
   it('profiles a distinct initial concentration for each run and uses reference sampling times', () => {
@@ -167,7 +212,7 @@ describe('controlled free-phage adsorption', () => {
       (copy: AnalysisRecord) => { copy.fields.fit.label = 'Guaranteed therapeutic adsorption'; },
       (copy: AnalysisRecord) => { copy.fields.fit.limitations = ['Unsupported replacement']; },
       (copy: AnalysisRecord) => { copy.references[0].description = 'Unrelated source'; },
-      (copy: AnalysisRecord) => { copy.method.version = '2'; },
+      (copy: AnalysisRecord) => { copy.method.version = '999'; },
     ]) {
       const copy = structuredClone(record); mutate(copy);
       await expect(replayAdsorptionRecord(serializeAnalysisRecord(await rehash(copy)))).rejects.toThrow();
@@ -179,7 +224,7 @@ describe('controlled free-phage adsorption', () => {
 
 const node = Bun.which('node');
 (node ? it : it.skip)('V8 and JavaScriptCore reproduce complete adsorption evidence and replay both directions', async () => {
-  const cases = [createAdsorptionTemplate(), noisy(), createAdsorptionTemplate(), createAdsorptionTemplate()];
+  const cases = [createAdsorptionTemplate(), noisy(), createAdsorptionTemplate(), createAdsorptionTemplate(), widelySpaced(), widelySpaced(false)];
   cases[2].runs.forEach(run => { run.csv = csv([50, 100, 200]); }); cases[3].runs[0].csv = csv([0, 0, 0]);
   const sources = cases.map(input => '\uFEFF' + JSON.stringify(input, null, 2) + '\r\n');
   const records = await Promise.all(sources.map(source => createAdsorptionRecord(source)));
@@ -187,13 +232,14 @@ const node = Bun.which('node');
   const entry = join(folder, 'entry.ts'), output = join(folder, 'oracle.mjs');
   await Bun.write(entry, `import {createAdsorptionRecord,replayAdsorptionRecord} from ${JSON.stringify(new URL('./adsorption-assay.ts', import.meta.url).pathname)};
 import {serializeAnalysisRecord} from ${JSON.stringify(new URL('../analysis-result.ts', import.meta.url).pathname)};
-const chunks=[]; for await(const chunk of process.stdin) chunks.push(chunk); const input=JSON.parse(Buffer.concat(chunks).toString());
+const chunks=[]; for await(const chunk of process.stdin) chunks.push(chunk); const input=JSON.parse(Buffer.concat(chunks).toString());await replayAdsorptionRecord(input.legacy);
 const results=[]; for(let i=0;i<input.sources.length;i++){await replayAdsorptionRecord(input.saved[i]);results.push(serializeAnalysisRecord(await createAdsorptionRecord(input.sources[i])));}process.stdout.write(JSON.stringify(results));`);
   const built = await Bun.build({ entrypoints: [entry], target: 'node', format: 'esm' });
   expect(built.success).toBe(true);
   await Bun.write(output, built.outputs[0]);
   const child = Bun.spawn([node!, output], { stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' });
-  child.stdin.write(JSON.stringify({ sources, saved: records.map(serializeAnalysisRecord) })); child.stdin.end();
+  const legacy = await Bun.file(new URL('./fixtures/controlled-adsorption-v1.json', import.meta.url)).text();
+  child.stdin.write(JSON.stringify({ sources, saved: records.map(serializeAnalysisRecord), legacy })); child.stdin.end();
   const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
   expect(stderr).toBe(''); expect(code).toBe(0);
   const fresh = JSON.parse(stdout) as string[];

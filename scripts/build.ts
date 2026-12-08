@@ -16,6 +16,7 @@ export const EXECUTABLE_WORKERS = [
   { source: 'packages/tui/src/workers/growth-worker.ts', bundle: 'growth-worker.js', define: 'PHAGE_GROWTH_WORKER' },
   { source: 'packages/tui/src/workers/pfu-growth-worker.ts', bundle: 'pfu-growth-worker.js', define: 'PHAGE_PFU_GROWTH_WORKER' },
   { source: 'packages/tui/src/workers/plaque-growth-worker.ts', bundle: 'plaque-growth-worker.js', define: 'PHAGE_PLAQUE_GROWTH_WORKER' },
+  { source: 'packages/tui/src/workers/adsorption-worker.ts', bundle: 'adsorption-worker.js', define: 'PHAGE_ADSORPTION_WORKER' },
   { source: 'packages/tui/src/workers/protein-structure-worker.ts', bundle: 'protein-structure-worker.js', define: 'PHAGE_PROTEIN_STRUCTURE_WORKER' },
   { source: 'packages/tui/src/workers/ancestral-worker.ts', bundle: 'ancestral-worker.js', define: 'PHAGE_ANCESTRAL_WORKER' },
   { source: 'packages/tui/src/workers/mosaic-worker.ts', bundle: 'mosaic-worker.js', define: 'PHAGE_MOSAIC_WORKER' },

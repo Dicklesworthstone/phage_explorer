@@ -441,7 +441,40 @@ async function quantitativeResearchCommands(cwd: string, invoke: (args: string[]
   await accepted(['binding', 'replay', path('binding.json'), '--format', 'tsv', '--output', path('binding-profile.tsv')]);
   assert((await readFile(path('binding-profile.tsv'), 'utf8')).includes('profile_Kd_nM'));
 
-  for (const name of ['population', 'gene-pair', 'binding']) {
+  // Independent integer trajectories: background ln(2)/10, and an extra
+  // ln(2)/10 per 1e8 host cells/mL. Each expected plate equals its literal count.
+  const adsorptionInput = {
+    format: 'phage-explorer-adsorption-input', version: 1, measurement: 'separated-free-phage-plaque-counts',
+    constantHostDensityDeclared: true, preReplicationDeclared: true, independentPlatesDeclared: true,
+    title: 'Independent raw-count adsorption control',
+    provenance: { kind: 'synthetic', source: 'Literal integer halving trajectories; no biological measurements', reference: null, license: 'CC0' },
+    preparation: { phageId: 'literal-phage', accession: null, batchId: 'literal-preparation' },
+    conditions: { hostId: 'literal-host', assayHost: 'literal-assay-host', temperatureC: 25, pH: null,
+      buffer: 'Synthetic shared buffer', separationMethod: 'Synthetic free-phage endpoint',
+      densityMethod: 'Prescribed independently known constant densities', description: 'Analytic pre-replication count oracle' },
+    runs: [
+      { id: 'control', hostCellsPerMl: 0, csv: 'time_min,plaque_count,dilution_fraction,volume_ml\n0,256,.001,.1\n10,128,.001,.1\n20,64,.001,.1\n' },
+      { id: 'host-1', hostCellsPerMl: 1e8, csv: 'time_min,plaque_count,dilution_fraction,volume_ml\n0,256,.001,.1\n10,64,.001,.1\n20,16,.001,.1\n' },
+      { id: 'host-2', hostCellsPerMl: 2e8, csv: 'time_min,plaque_count,dilution_fraction,volume_ml\n0,256,.001,.1\n10,32,.001,.1\n20,4,.001,.1\n' },
+    ], options: { supportDeviance: 3.841458820694124 },
+  };
+  const adsorptionSource = '\uFEFF' + JSON.stringify(adsorptionInput, null, 2) + '\r\n';
+  await writeFile(path('adsorption-input.json'), adsorptionSource, { flag: 'wx' });
+  await accepted(['adsorption', 'fit', path('adsorption-input.json'), '--output', path('adsorption.json')]);
+  const adsorptionRecord = await readJson('adsorption.json'), adsorption = adsorptionRecord.fields.fit.value;
+  assert.equal(adsorptionRecord.method.id, 'controlled-adsorption'); assert.equal(adsorptionRecord.method.version, '2');
+  assert.equal(adsorptionRecord.inputs[0].data, adsorptionSource);
+  assert.equal(adsorption.status, 'estimated'); close(adsorption.backgroundLossPerMin, Math.log(2) / 10, 1e-11);
+  close(adsorption.adsorptionRateMlPerCellMin, Math.log(2) / 1e9, 1e-19);
+  assert(adsorption.deviance < 1e-15); assert.equal(adsorption.fitted.length, 9); assert.equal(adsorption.identifiability.rank, 2);
+  for (const support of [adsorption.support.adsorptionRate, adsorption.support.backgroundLoss]) {
+    assert.equal(support.lowerStatus, 'crossed'); assert.equal(support.upperStatus, 'crossed');
+  }
+  for (const row of adsorption.fitted) close(row.expectedCount, row.count, 1e-7);
+  await accepted(['adsorption', 'replay', path('adsorption.json'), '--format', 'tsv', '--output', path('adsorption-profile.tsv')]);
+  assert((await readFile(path('adsorption-profile.tsv'), 'utf8')).includes('deviance_residual'));
+
+  for (const name of ['population', 'gene-pair', 'binding', 'adsorption']) {
     const verified = await accepted(['workflow', 'replay-experiment', '--input', path(name + '.json'),
       '--output', path(name + '-verified.json')]);
     assert.equal(JSON.parse(verified.stdout).verified, true);

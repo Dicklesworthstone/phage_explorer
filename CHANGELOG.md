@@ -6,6 +6,27 @@ All notable changes to [Phage Explorer](https://github.com/Dicklesworthstone/pha
 
 ## Unreleased
 
+### Controlled adsorption from raw plaque counts
+
+- Infer nonnegative host-dependent adsorption and shared background infectious-phage
+  loss from raw Poisson plate counts with independently measured host densities
+  and matched host-free controls. Profile a separate concentration at each run's
+  earliest measured time; preserve dilution, volume, zero counts and replicates.
+- Retain conditional likelihood support, residuals, identifiability and boundary
+  diagnostics. Uninformative controls, infinite-rate optima and numerical limits
+  remain explicit. Exact integer trajectories and independent 60-digit noisy-data
+  and support-endpoint calculations verify the fit; V8/JavaScriptCore reproduce
+  complete canonical evidence in both directions.
+- Add the Infection kinetics **Controlled adsorption fit** workbench, dedicated
+  cancellable workers, local saving, source-bound JSON/TSV exports, native
+  `adsorption template|inspect|fit|replay` and shared experiment replay. Mounted
+  controls execute real workers and reject rehashed false rates.
+- Version 2 checks parameter-step convergence for uneven sampling times, with an
+  independent long-tail regression. Keep the exact version-1 method and numerical
+  replay path for prior evidence; an explicit refit creates a separate current result.
+  [Inputs, model and commands](README.md#separate-adsorption-from-background-phage-loss);
+  [numerical core](https://github.com/Dicklesworthstone/phage_explorer/commit/3740c2905ea813305c1279283ee38a6b18fee1db).
+
 ### Quantitative fits to supplied equilibrium-binding measurements
 
 - Fit soluble 1:1 titration signals using the exact ligand-depletion quadratic,
