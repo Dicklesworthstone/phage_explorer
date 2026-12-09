@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { exportLocalGenomeBundle, GENOME_IMPORT_LIMITS, type GenomeImportResult, type GenomeInput, type LocalGenomeView,
+import { exportLocalGenomeBundle, GENOME_IMPORT_LIMITS, validateLocalGenomeView, type GenomeImportResult, type GenomeInput, type LocalGenomeView,
   type PhageFull } from '@phage-explorer/core';
 import { usePhageStore } from '@phage-explorer/state';
 import { prepareCatalogGenomeSnapshot, useLocalGenomes } from '../../db/local-genomes';
@@ -77,24 +77,30 @@ export function GenomeImportOverlay({ repository = null, onSelectPhage }: {
   };
   const captureCatalog = async () => {
     const state = usePhageStore.getState(), selectedPhage = state.currentPhage;
-    if (!repository || !selectedPhage || selectedPhage.localGenome || state.isLoadingPhage) {
+    if (!repository || !selectedPhage || selectedPhage.localGenome || state.isLoadingPhage
+      || state.phages[state.currentPhageIndex]?.id !== selectedPhage.id) {
       setError('Select a loaded catalog genome before capturing it.'); return;
     }
     workerRef.current?.terminate(); workerRef.current = null; savedImport.current?.abort();
     const controller = new AbortController(), current = ++generation.current;
     const owner = { repository, phage: selectedPhage, controller };
     captureOwner.current = owner; savedImport.current = controller;
-    const selectedView = { viewMode: state.viewMode, readingFrame: state.readingFrame, scrollPosition: state.scrollPosition };
+    const selectedView = { viewMode: state.viewMode, readingFrame: state.readingFrame, scrollPosition: state.scrollPosition,
+      ...(state.selectedGeneId === null ? {} : { geneId: state.selectedGeneId }) };
+    const isCurrent = () => {
+      const active = usePhageStore.getState();
+      return generation.current === current && repositoryRef.current === repository
+        && active.currentPhage === selectedPhage && !active.isLoadingPhage && active.phages === state.phages
+        && active.currentPhageIndex === state.currentPhageIndex
+        && active.viewMode === state.viewMode && active.readingFrame === state.readingFrame
+        && active.scrollPosition === state.scrollPosition && active.selectedGeneId === state.selectedGeneId;
+    };
     setBusy(true); setError(null); setResult(null); setAllowCollisions(false);
     setStatus(`Capturing the complete sequence and displayed annotations for ${selectedPhage.name}…`);
     try {
       const parsed = await prepareCatalogGenomeSnapshot(repository, selectedPhage, {
         signal: controller.signal,
-        isCurrent: () => {
-          const active = usePhageStore.getState();
-          return generation.current === current && repositoryRef.current === repository
-            && active.currentPhage === selectedPhage && !active.isLoadingPhage;
-        },
+        isCurrent,
         parse: async (input, signal) => {
           const response = await runResearchWorker({ type: 'parse', input }, signal);
           if (response.type !== 'parsed') throw new Error('Expected parsed catalog snapshot.');
@@ -102,9 +108,11 @@ export function GenomeImportOverlay({ repository = null, onSelectPhage }: {
         },
       });
       if (controller.signal.aborted || generation.current !== current) return;
+      if (!isCurrent()) throw new Error('The catalog or selected view changed during capture. Capture the current selection again.');
       const genome = parsed.genomes[0];
-      setResult({ ...parsed, view: { ...selectedView, contentId: genome.phage.localGenome!.contentId,
-        scrollPosition: Math.min(Math.max(0, selectedView.scrollPosition), genome.sequence.length - 1) } });
+      const view = { ...selectedView, contentId: genome.phage.localGenome!.contentId };
+      validateLocalGenomeView(view, genome);
+      setResult({ ...parsed, view });
       setSourceMode('single'); setAnnotationSource(null); setSequenceSource(null);
       setText(genome.original.text); setName(genome.original.name); setFilePreview(genome.original.text.length > 2000);
       setStatus('Catalog snapshot prepared. Review it and allow the matching accession to keep a separate session copy.');
@@ -238,9 +246,13 @@ export function GenomeImportOverlay({ repository = null, onSelectPhage }: {
     const state = usePhageStore.getState();
     const snapshot = useLocalGenomes.getState().genomes;
     if (!snapshot.length) throw new Error('No imported genomes are available to save.');
+    if (state.isLoadingPhage || state.phages[state.currentPhageIndex]?.id !== state.currentPhage?.id) {
+      throw new Error('Wait for the selected genome to finish loading before saving the workspace.');
+    }
     const contentId = state.currentPhage?.localGenome?.contentId;
     const view: LocalGenomeView | undefined = contentId ? {
       contentId, viewMode: state.viewMode, readingFrame: state.readingFrame, scrollPosition: state.scrollPosition,
+      ...(state.selectedGeneId === null ? {} : { geneId: state.selectedGeneId }),
     } : undefined;
     return exportLocalGenomeBundle(snapshot, view);
   };
@@ -324,6 +336,7 @@ export function GenomeImportOverlay({ repository = null, onSelectPhage }: {
         {error && <p role="alert">{error}</p>}
         {result && <>
           <h3>{result.genomes.length} local records ready</h3>
+          {result.view?.geneId != null && <p>Opening this workspace restores feature {result.view.geneId} on its saved genome.</p>}
           <ul>{result.genomes.map(genome => <li key={genome.phage.id}>
             <strong>{genome.phage.name}</strong> — {genome.sequence.length.toLocaleString()} bases, {genome.phage.genes.length} mapped features, {genome.phage.localGenome?.topology}.
             {genome.phage.localGenome?.format === 'catalog-snapshot' && <p>Catalog snapshot: exact captured bases and loaded annotations. GenBank-only analyses require a separately supplied original GenBank record.</p>}

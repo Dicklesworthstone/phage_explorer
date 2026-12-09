@@ -137,7 +137,7 @@ export class TerminalGenomeSession {
     this.publish({ review: null, reviewGeneId: null });
     try {
       const result = sequencePath === undefined ? await this.load(path, controller.signal) : await this.loadPair(path, sequencePath, controller.signal);
-      if (this.current(controller)) this.publish({ review: structuredClone(result), notice: 'Parsed for review only. Nothing has been added.' });
+      if (this.current(controller)) this.publish({ review: structuredClone(result), reviewGeneId: result.view?.geneId ?? null, notice: 'Parsed for review only. Nothing has been added.' });
     } catch (cause) {
       if (this.current(controller)) this.publish({ error: terminalGenomeLabel(cause instanceof Error ? cause.message : String(cause)) });
     } finally {
@@ -145,7 +145,7 @@ export class TerminalGenomeSession {
     }
   };
   private reviewView(result: GenomeImportResult, view?: LocalGenomeView & { geneId: number | null }): number | null {
-    if (!view) return null;
+    if (!view) return result.view?.geneId ?? null;
     const selected = result.genomes.find(genome => genome.phage.localGenome?.contentId === view.contentId);
     const positions = selected ? view.viewMode === 'aa' ? Math.ceil(selected.sequence.length / 3) : selected.sequence.length : 0;
     if (!selected || !['dna', 'aa', 'dual'].includes(view.viewMode) || ![0, 1, 2, -1, -2, -3].includes(view.readingFrame)
@@ -153,7 +153,8 @@ export class TerminalGenomeSession {
       || view.geneId !== null && (!Number.isSafeInteger(view.geneId) || !selected.phage.genes.some(gene => gene.id === view.geneId))) {
       throw new Error('The requested view or selected feature is unavailable in its exact input bundle.');
     }
-    result.view = { contentId: view.contentId, viewMode: view.viewMode, readingFrame: view.readingFrame, scrollPosition: view.scrollPosition };
+    result.view = { contentId: view.contentId, viewMode: view.viewMode, readingFrame: view.readingFrame,
+      scrollPosition: view.scrollPosition, ...(view.geneId === null ? {} : { geneId: view.geneId }) };
     return view.geneId;
   }
   /** Capture a selected catalog genome through the same source-bound producer
@@ -174,6 +175,7 @@ export class TerminalGenomeSession {
         }), signal),
       });
       check(controller.signal);
+      if (this.state.repository !== repository || !isCurrent()) throw new Error('The catalog or selected view changed during capture. Capture the current selection again.');
       const geneId = this.reviewView(result, { ...capturedView, contentId: result.genomes[0].phage.localGenome!.contentId });
       if (!this.current(controller)) return false;
       this.publish({ review: result, reviewGeneId: geneId,
@@ -243,12 +245,6 @@ export class TerminalGenomeSession {
   };
   exportBundle = (view?: LocalGenomeView): string => {
     if (!this.genomes.length) throw new Error('No local genomes are available to export.');
-    if (view) {
-      const genome = this.genomes.find(item => item.phage.localGenome?.contentId === view.contentId);
-      const positions = genome ? view.viewMode === 'aa' ? Math.ceil(genome.sequence.length / 3) : genome.sequence.length : 0;
-      if (!genome || !['dna', 'aa', 'dual'].includes(view.viewMode) || ![0, 1, 2, -1, -2, -3].includes(view.readingFrame)
-        || !Number.isSafeInteger(view.scrollPosition) || view.scrollPosition < 0 || view.scrollPosition >= positions) throw new Error('Current local view cannot be represented in this bundle.');
-    }
     const content = exportLocalGenomeBundle(this.genomes, view);
     if (new TextEncoder().encode(content).length > GENOME_IMPORT_LIMITS.bytes) throw new Error('Local bundle exceeds 10 MiB.');
     return content;

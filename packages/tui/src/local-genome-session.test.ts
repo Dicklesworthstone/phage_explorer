@@ -64,10 +64,12 @@ describe('interactive terminal local genome sessions', () => {
       assert.equal(await session.accept(true, value => { installed = value; }), true);
       assert.equal(installed!.phages.length, catalog.length + 1);
       assert.equal(await installed!.repository.getSequenceWindow(snapshot.phage.id, 0, sequence.length), sequence);
-      assert.deepEqual(installed!.view, { viewMode: 'aa', readingFrame: -2, scrollPosition: 3, contentId: snapshot.phage.localGenome!.contentId });
+      assert.deepEqual(installed!.view, { viewMode: 'aa', readingFrame: -2, scrollPosition: 3,
+        contentId: snapshot.phage.localGenome!.contentId, geneId: phage.genes[0].id });
       const bundle = session.exportBundle(installed!.view);
       const restored = await importLocalGenomes({ name: 'catalog-research.json', text: bundle });
       assert.deepEqual(restored.genomes, review.genomes);
+      assert.deepEqual(restored.view, installed!.view);
       assert.equal(await research.createDraft('Captured catalog composition', bundle,
         { ...installed!.view, geneId: installed!.selectedGeneId ?? null }), true);
       research.setStep({ actionId: ActionIds.OverlayGCSkew, parameters: {
@@ -329,7 +331,8 @@ describe('interactive terminal local genome sessions', () => {
   it('writes source-and-view bundles exclusively and reparses the exact reverse-frame residue view', async () => {
     const { directory } = await fixture();
     const imported = await parsed(), genome = imported.genomes[0];
-    const view = { contentId: genome.phage.localGenome!.contentId, viewMode: 'aa' as const, readingFrame: -2 as const, scrollPosition: 3 };
+    const view = { contentId: genome.phage.localGenome!.contentId, viewMode: 'aa' as const, readingFrame: -2 as const,
+      scrollPosition: 3, geneId: genome.phage.genes[0].id };
     const session = new TerminalGenomeSession(null, imported.genomes);
     const target = join(directory, 'saved.json');
     assert.equal(await session.save(target, view), true);
@@ -345,6 +348,7 @@ describe('interactive terminal local genome sessions', () => {
     let installed: TerminalGenomeAccepted | undefined;
     assert.equal(await reopened.accept(false, value => { installed = value; }), true);
     assert.deepEqual(installed!.view, view);
+    assert.equal(installed!.selectedGeneId, view.geneId);
     const link = join(directory, 'existing-link.json');
     await symlink(target, link);
     assert.equal(await session.save(link, view), false);

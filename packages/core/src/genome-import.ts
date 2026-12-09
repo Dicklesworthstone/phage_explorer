@@ -47,6 +47,8 @@ export interface LocalGenome {
 }
 export interface LocalGenomeView {
   contentId: string;
+  /** Mapped feature in this exact record. Older bundles omit the selection. */
+  geneId?: number | null;
   viewMode: ViewMode;
   readingFrame: ReadingFrame;
   scrollPosition: number;
@@ -906,8 +908,21 @@ function validateView(value: unknown): LocalGenomeView | undefined {
   if (typeof view.contentId !== 'string' || !/^[a-f0-9]{64}$/.test(view.contentId)
     || !['dna', 'aa', 'dual'].includes(view.viewMode as string)
     || ![0, 1, 2, -1, -2, -3].includes(view.readingFrame as number)
-    || !Number.isSafeInteger(view.scrollPosition) || (view.scrollPosition as number) < 0) throw new Error('Invalid imported view');
-  return { contentId: view.contentId, viewMode: view.viewMode as ViewMode, readingFrame: view.readingFrame as ReadingFrame, scrollPosition: view.scrollPosition as number };
+    || !Number.isSafeInteger(view.scrollPosition) || (view.scrollPosition as number) < 0
+    || (view.geneId !== undefined && view.geneId !== null && !Number.isSafeInteger(view.geneId))) throw new Error('Invalid imported view');
+  return { contentId: view.contentId, viewMode: view.viewMode as ViewMode, readingFrame: view.readingFrame as ReadingFrame,
+    scrollPosition: view.scrollPosition as number, ...(view.geneId === undefined ? {} : { geneId: view.geneId as number | null }) };
+}
+
+/** Check the saved coordinates and feature against the same captured annotation. */
+export function validateLocalGenomeView(view: LocalGenomeView, genome: Pick<LocalGenome, 'phage' | 'sequence'> | undefined): void {
+  validateView(view);
+  if (!genome || genome.phage.localGenome?.contentId !== view.contentId) throw new Error('Saved view refers to a different genome.');
+  const positions = view.viewMode === 'aa' ? Math.ceil(genome.sequence.length / 3) : genome.sequence.length;
+  if (view.scrollPosition >= positions) throw new Error('Saved position is outside the selected sequence view.');
+  if (view.geneId != null && !genome.phage.genes.some(gene => gene.id === view.geneId)) {
+    throw new Error('Saved feature is unavailable in the selected genome.');
+  }
 }
 
 /** Read the preserved sources before deduplicating genomes or excluding unmapped
@@ -1022,13 +1037,12 @@ export async function importLocalGenomes(input: GenomeInput, onProgress?: (compl
     });
     onProgress?.(genomes.length, records.length);
   }
-  if (view && !genomes.some(genome => genome.phage.localGenome?.contentId === view.contentId && view.scrollPosition < genome.sequence.length)) {
-    throw new Error('Imported view does not refer to a bundled genome position');
-  }
+  if (view) validateLocalGenomeView(view, genomes.find(genome => genome.phage.localGenome?.contentId === view.contentId));
   return { genomes, ...(view ? { view } : {}) };
 }
 
 export function exportLocalGenomeBundle(genomes: readonly LocalGenome[], view?: LocalGenomeView): string {
+  if (view) validateLocalGenomeView(view, genomes.find(genome => genome.phage.localGenome?.contentId === view.contentId));
   const inputs = new Map<string, GenomeInput>();
   for (const genome of genomes) inputs.set(JSON.stringify(genome.original), genome.original);
   return JSON.stringify({ format: 'phage-explorer-local-genomes', version: 1, inputs: [...inputs.values()], ...(view ? { view } : {}) }, null, 2);

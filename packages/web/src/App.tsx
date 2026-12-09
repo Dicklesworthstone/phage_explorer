@@ -26,6 +26,7 @@ import { BrowserNavigationSession } from './hooks/BrowserNavigationSession';
 import { useCollaborationExplorer } from './hooks/useCollaboration';
 import { ShareStateController } from './components/ShareStateController';
 import type { SelectedCdsSource } from '@phage-explorer/core';
+import { validateLocalGenomeView } from '../../core/src/genome-import';
 import { SelectedGeneDock } from './components/mobile/SelectedGeneDock';
 import { ActionIds, getOverlayHotkeyActions } from './keyboard/actionRegistry';
 import {
@@ -551,17 +552,19 @@ export default function App(): React.ReactElement {
   const loadPhage = useCallback(
     async (repo: PhageRepository, index: number) => {
       if (selectionSession.getSnapshot().repository !== repo) return false;
-      const accepted = await selectionSession.select(index, usePhageStore.getState().phages[index]?.id);
-      if (!accepted || selectionSession.getSnapshot().repository !== repo || selectionSession.getSnapshot().selection?.index !== index) return false;
+      const id = usePhageStore.getState().phages[index]?.id;
       const local = useLocalGenomes.getState();
-      if (local.requestedId !== null && usePhageStore.getState().currentPhage?.id === local.requestedId) {
-        if (local.requestedView) {
-          const state = usePhageStore.getState();
-          state.setViewMode(local.requestedView.viewMode);
-          state.setReadingFrame(local.requestedView.readingFrame);
-          state.setScrollPosition(local.requestedView.scrollPosition);
-        }
-        local.acknowledgeSelection(local.requestedId);
+      const view = local.requestedId === id ? local.requestedView : undefined;
+      const accepted = await selectionSession.select(index, id, view ? {
+        verify: async selection => {
+          validateLocalGenomeView(view, selection);
+          return { viewMode: view.viewMode, readingFrame: view.readingFrame,
+            scrollPosition: view.scrollPosition, selectedGeneId: view.geneId ?? null };
+        },
+      } : {});
+      if (!accepted || selectionSession.getSnapshot().repository !== repo || selectionSession.getSnapshot().selection?.index !== index) return false;
+      if (id !== undefined && local.requestedId === id && useLocalGenomes.getState() === local) {
+        local.acknowledgeSelection(id);
       }
       return true;
     },

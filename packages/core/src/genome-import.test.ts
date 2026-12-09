@@ -337,10 +337,27 @@ describe('private genome import', () => {
     expect(() => parseLocalFeatureLocation(`${'complement('.repeat(18)}1..3${')'.repeat(18)}`, 24)).toThrow('16');
   });
 
-  test('rejects a bundle view that points outside its original input', async () => {
+  test('rejects a bundle view that points outside its original input on export and import', async () => {
     const { genomes } = await importLocalGenomes({ name: 'x.fa', text: '>x\nACGT' });
     const view = { contentId: genomes[0].phage.localGenome!.contentId, viewMode: 'dna' as const, readingFrame: 0 as const, scrollPosition: 4 };
-    await expect(importLocalGenomes({ name: 'bad.json', text: exportLocalGenomeBundle(genomes, view) })).rejects.toThrow('position');
+    expect(() => exportLocalGenomeBundle(genomes, view)).toThrow('position');
+    const source = JSON.parse(exportLocalGenomeBundle(genomes));
+    await expect(importLocalGenomes({ name: 'bad.json', text: JSON.stringify({ ...source, view }) })).rejects.toThrow('position');
+  });
+
+  test('binds saved residue coordinates and selected annotations to the exact source genome', async () => {
+    const annotated = (await importLocalGenomes({ name: 'private.gb', text: genbank })).genomes[0];
+    const other = (await importLocalGenomes({ name: 'same-accession.fa', text: '>LOCAL1\nACGTACG' })).genomes[0];
+    const genomes = [annotated, other];
+    const view = { contentId: annotated.phage.localGenome!.contentId, viewMode: 'aa' as const,
+      readingFrame: -2 as const, scrollPosition: 7, geneId: annotated.phage.genes[0].id };
+    const bundle = exportLocalGenomeBundle(genomes, view);
+    expect((await importLocalGenomes({ name: 'saved.json', text: bundle })).view).toEqual(view);
+    const loadView = (saved: unknown) => importLocalGenomes({ name: 'bad.json', text: JSON.stringify({ ...JSON.parse(bundle), view: saved }) });
+    await expect(loadView({ ...view, scrollPosition: 8 })).rejects.toThrow('position');
+    await expect(loadView({ ...view, contentId: other.phage.localGenome!.contentId, scrollPosition: 0 })).rejects.toThrow('feature');
+    await expect(loadView({ ...view, geneId: 9999 })).rejects.toThrow('feature');
+    await expect(loadView({ ...view, geneId: '1' })).rejects.toThrow();
   });
 });
 

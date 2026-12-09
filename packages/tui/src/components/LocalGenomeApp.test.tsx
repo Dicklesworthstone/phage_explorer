@@ -10,7 +10,7 @@ import { gzipSync } from 'node:zlib';
 import { usePhageStore } from '@phage-explorer/state';
 import { importLocalGenomes, exportLocalGenomeBundle, type GenomeImportResult } from '../../../core/src/genome-import';
 import { TerminalGenomeSession } from '../local-genome-session';
-import { captureTerminalCatalogGenome, currentTerminalResearchView, LocalGenomeApp, TerminalGenomeView } from './LocalGenomeApp';
+import { captureTerminalCatalogGenome, currentTerminalGenomeView, currentTerminalResearchView, LocalGenomeApp, TerminalGenomeView } from './LocalGenomeApp';
 import type { PhageRepository } from '../../../db-runtime/src/types';
 import { initializeCommands } from '../commands/definitions';
 import { getCommands } from '../commands/registry';
@@ -73,7 +73,9 @@ describe('native Ink private-genome input and review', () => {
       assert.equal(accepted.selectedGeneId, phage.genes[0].id);
       assert.deepEqual(accepted.currentPhage?.genes[0].qualifiers?._segments,
         [{ start: 12, end: 18, strand: '-' }, { start: 0, end: 6, strand: '-' }]);
-      const restored = await importLocalGenomes({ name: 'saved.json', text: session.exportBundle() });
+      const restored = await importLocalGenomes({ name: 'saved.json', text: session.exportBundle(currentTerminalGenomeView()) });
+      assert.equal(restored.view?.geneId, phage.genes[0].id);
+      assert.equal(restored.view?.scrollPosition, 3);
       assert.equal(restored.genomes[0].sequence, original.sequence);
       assert.deepEqual(JSON.parse(restored.genomes[0].original.text).genome.genes, phage.genes);
     } finally { test.ui.unmount(); await session.close(); usePhageStore.setState(previous); }

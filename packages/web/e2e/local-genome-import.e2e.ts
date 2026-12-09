@@ -536,12 +536,14 @@ test('private GenBank reaches sequence, gene map, analysis and a portable reimpo
     await page.reload();
     await expect(page.locator('[data-testid^="phage-list-item"]')).toHaveCount(24);
     overlay = await importPanel(page);
-    await parseInput(overlay, exported);
+    const annotatedBundle = { ...bundle, view: { ...bundle.view, scrollPosition: 2, geneId: 1 } };
+    await parseInput(overlay, JSON.stringify(annotatedBundle));
+    await expect(overlay).toContainText('restores feature 1 on its saved genome');
     await overlay.getByRole('button', { name: 'Add records to explorer' }).click();
     await expect(page.getByTestId('phage-list-item-selected')).toContainText('Private α genome.');
     await page.getByRole('button', { name: 'Export local data: genome bundle' }).click();
     const second = JSON.parse(await downloadText(page, () => page.getByTestId('overlay-genomeImport').getByRole('button', { name: 'Export local genome bundle' }).click()));
-    expect(second).toEqual(bundle);
+    expect(second).toEqual(annotatedBundle);
     expect(requests.some(request => `${request.url} ${request.body ?? ''}`.includes('ATGAAACCCGGGTTTAAACCCTAG'))).toBe(false);
     expect(requests.some(request => `${request.url} ${request.body ?? ''}`.includes('Private α genome'))).toBe(false);
     expect(pageErrors).toEqual([]);
@@ -795,7 +797,7 @@ test('recorded private-genome workflow reopens, navigates, recomputes and reject
     expect(tape.commands[2].parameters).toMatchObject({ minLength: 4, maxGap: 18 });
     expect(JSON.parse((tape.context as { bundle: string }).bundle).inputs).toEqual([{ name: 'pasted-genomes.txt', text: WORKFLOW_INPUTS }]);
     const viewBundle = JSON.parse(await downloadText(page, () => overlay.getByRole('button', { name: 'Export local genome bundle', exact: true }).click()));
-    expect(viewBundle.view).toMatchObject({ viewMode: 'dual', readingFrame: -2, scrollPosition: 0 });
+    expect(viewBundle.view).toMatchObject({ viewMode: 'dual', readingFrame: -2, scrollPosition: 0, geneId: 1 });
 
     await page.reload();
     await expect(page.locator('[data-testid^="phage-list-item"]')).toHaveCount(24);

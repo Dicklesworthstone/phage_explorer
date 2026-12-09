@@ -18,18 +18,17 @@ export function currentTerminalGenomeView(): LocalGenomeView | undefined {
   const state = usePhageStore.getState();
   // App loads the selected record asynchronously. Never attach an old record's
   // identity to the position of a newly selected (not yet loaded) genome.
-  if (state.phages[state.currentPhageIndex]?.id !== state.currentPhage?.id) {
+  if (state.isLoadingPhage || state.phages[state.currentPhageIndex]?.id !== state.currentPhage?.id) {
     throw new Error('The selected genome is still loading. Return to the explorer before exporting its view.');
   }
   const contentId = state.currentPhage?.localGenome?.contentId;
-  return contentId ? { contentId, viewMode: state.viewMode, readingFrame: state.readingFrame, scrollPosition: state.scrollPosition } : undefined;
+  return contentId ? { contentId, viewMode: state.viewMode, readingFrame: state.readingFrame, scrollPosition: state.scrollPosition,
+    ...(state.selectedGeneId === null ? {} : { geneId: state.selectedGeneId }) } : undefined;
 }
-/** Capture only a fully accepted private selection; preserve the feature ID
- * separately from the portable genome bundle's sequence-view fields.
- */
+/** A workflow view explicitly records whether a feature was selected. */
 export function currentTerminalResearchView(): ResearchView | null {
   const view = currentTerminalGenomeView();
-  return view ? { ...view, geneId: usePhageStore.getState().selectedGeneId } : null;
+  return view ? { ...view, geneId: view.geneId ?? null } : null;
 }
 /** The selected source and view are captured together before any catalog read.
  * Changing either while the worker runs invalidates the proposed snapshot.
@@ -57,7 +56,7 @@ export function installTerminalGenomes(accepted: TerminalGenomeAccepted): void {
   usePhageStore.setState({
     phages: accepted.phages, currentPhageIndex, currentPhage: accepted.selected,
     viewMode: accepted.view.viewMode, readingFrame: accepted.view.readingFrame, scrollPosition: accepted.view.scrollPosition,
-    selectedGeneId: accepted.selectedGeneId ?? null, overlays: [], overlayData: {}, model3DFullscreen: false, isLoadingPhage: false, error: null, quitConfirmPending: false,
+    selectedGeneId: accepted.selectedGeneId ?? accepted.view.geneId ?? null, overlays: [], overlayData: {}, model3DFullscreen: false, isLoadingPhage: false, error: null, quitConfirmPending: false,
     diffEnabled: false, diffReferencePhageId: null, diffReferenceSequence: null,
   });
 }
@@ -201,7 +200,7 @@ export function TerminalGenomeView({ session, onReturn, onWorkflow }: {
       </Box>)}
       <Text>Page {currentPage + 1}/{pages} · Left/Right changes page</Text>
       <Text>{review.view ? `Restore saved ${review.view.viewMode} view, frame ${review.view.readingFrame}, position ${review.view.scrollPosition}.` : 'Select the first imported record in DNA view.'}</Text>
-      {state.reviewGeneId !== null && <Text>Restore selected feature {state.reviewGeneId} from the replayed annotation snapshot.</Text>}
+      {state.reviewGeneId !== null && <Text>Restore selected feature {state.reviewGeneId} from the saved annotation.</Text>}
       <Text>[C] Keep different records with matching accessions: {allowCollisions ? 'YES — keep both' : 'NO — reject collisions'}</Text>
       <Text bold>Enter: add reviewed records and return · I: another file · G: GFF3 + FASTA · Esc: discard</Text>
     </> : <>

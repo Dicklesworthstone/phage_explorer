@@ -323,6 +323,11 @@ bun run dev --import paired-source.json --no-catalog
 bun run dev --import my-session.json --no-catalog --export-bundle next-session.json
 ```
 
+A saved local workspace now restores the selected annotation alongside the genome,
+view mode, reading frame and scroll position. Browser and terminal check that the
+feature belongs to the captured genome and that the offset fits the saved view.
+Older bundles without a feature selection reopen with no annotation selected.
+
 The export destination must not exist. Imports keep the curated database read-only.
 Use `--allow-accession-collisions` to explicitly retain different records with the
 same accession. In the TUI, `N` switches DNA/amino acids, `F` cycles the reading
