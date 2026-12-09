@@ -2,6 +2,7 @@
 /** Headless replay of browser research tapes, with interruptible private computation. */
 import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
+import { basename } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { createHash } from 'node:crypto';
 import { COMMAND_LIMITS, parseCommandTape, parseCommandPlan, commandValuesEqual, type CommandPlan } from '../packages/core/src/command-session';
@@ -12,7 +13,7 @@ import { PERIODICITY_METHOD, PERIODICITY_LIMITS, resolvePeriodicityOptions, pars
   exportPeriodicityTsv } from '../packages/core/src/analysis/periodicity';
 import { ANNOTATED_CODON_BIAS_LIMITS, parseAnnotatedCodonBiasRecord, exportAnnotatedCodonBiasTsv } from '../packages/core/src/analysis/codon-bias';
 import { resolveExactRepeatOptions } from '../packages/core/src/analysis/exact-repeat-pairs';
-import { GENOME_IMPORT_LIMITS } from '../packages/core/src/genome-import';
+import { decodeGenomeFile, GENOME_IMPORT_LIMITS } from '../packages/core/src/genome-import';
 import { parseRNAInterval, parseRNAStructureRecord, exportRNAStructureTsv } from '../packages/core/src/analysis/rna-structure-experiment';
 import { resolveRNAStructureOptions, RNA_STRUCTURE_LIMITS, type RNAStructureOptions, type RNAStructureAnalysis } from '../packages/core/src/analysis/rna-structure';
 import { MOSAIC_METHOD, parseMosaicDataset, resolveMosaicRadarConfig, exportMosaicTsv,
@@ -217,8 +218,12 @@ are unavailable, not zero; their likelihood contributions are retained instead.
 Neither export anonymizes measurements. Existing PFU curve fits
 and demonstration growth methods are not silently reinterpreted as plate counts.
 
-inspect-genomes accepts DNA FASTA, GenBank or a version-1 local genome bundle.
-It reports unique record content IDs, sequence hashes, lengths, topology and
+inspect-genomes, analyze-experiment, inspect-rna and analyze-rna accept plain or
+gzipped genome inputs, including DNA FASTA, GenBank, GFF3 with embedded FASTA,
+and version-1 local genome bundles. A gzip header is detected with any filename.
+Both the input file and its expanded UTF-8 text must fit within 10 MiB. Input
+hashes use the expanded text after removing one leading UTF-8 byte order mark.
+inspect-genomes reports unique record content IDs, sequence hashes, lengths, topology and
 annotation/ambiguity coverage without computing an analysis or printing bases.
 analyze-experiment uses the same importer and numerical methods as the browser.
 annotated-codon-bias preserves every imported annotation, joined/reverse-strand
@@ -1172,9 +1177,7 @@ export async function runTerminalResearchWorker(request: TerminalResearchRequest
     try { abort(signal); worker.postMessage(submitted); } catch (cause) { finish(undefined, cause); }
   });
 }
-/** Shared by headless commands and the interactive terminal research workspace. */
-export async function readInput(path: string, signal: AbortSignal, limit = COMMAND_LIMITS.bytes,
-  preserveByteOrderMark = false): Promise<string> {
+async function readInputBytes(path: string, signal: AbortSignal, limit: number): Promise<Uint8Array> {
   abort(signal);
   const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK);
   try {
@@ -1189,8 +1192,29 @@ export async function readInput(path: string, signal: AbortSignal, limit = COMMA
       if (!bytesRead) break; offset += bytesRead;
     }
     if (offset > limit) throw new Error(`Workflow input exceeds ${limit / 1024 / 1024} MiB.`);
-    abort(signal); return new TextDecoder('utf-8', { fatal: true, ignoreBOM: preserveByteOrderMark }).decode(bytes.subarray(0, offset));
+    abort(signal);
+    return bytes.subarray(0, offset);
   } finally { await file.close(); }
+}
+
+/** Shared by headless commands and the interactive terminal research workspace. */
+export async function readInput(path: string, signal: AbortSignal, limit = COMMAND_LIMITS.bytes,
+  preserveByteOrderMark = false): Promise<string> {
+  const bytes = await readInputBytes(path, signal, limit);
+  abort(signal);
+  return new TextDecoder('utf-8', { fatal: true, ignoreBOM: preserveByteOrderMark }).decode(bytes);
+}
+
+async function readGenomeInput(path: string, signal: AbortSignal): Promise<string> {
+  const bytes = await readInputBytes(path, signal, GENOME_IMPORT_LIMITS.bytes);
+  try {
+    const { text } = await decodeGenomeFile(bytes, basename(path), signal);
+    // Workflow reports historically bind the UTF-8 text after one leading BOM.
+    return text.replace(/^\uFEFF/, '');
+  } finally {
+    // Keep the workflow deadline's TimeoutError when the decoder observes cancellation.
+    abort(signal);
+  }
 }
 /** Exclusive creation preserves existing files, including symlink destinations. */
 export async function writeNewOutput(path: string, content: string, signal: AbortSignal): Promise<void> {
@@ -1267,8 +1291,11 @@ export async function executeWorkflowCommand(command: Exclude<WorkflowCommand, {
     const archiveInput = command.type === 'replay-results' || command.type === 'inspect-results' || command.type === 'extract-result';
     const proteinInput = command.type === 'inspect-protein-reference' || command.type === 'analyze-protein-structure';
     const attachmentInput = command.type === 'analyze-attachment' || command.type === 'analyze-excision';
-    const content = await readInput(command.input, signal, attachmentInput ? ATTACHMENT_LIMITS.inputBytes : command.type === 'fit-stability' ? INACTIVATION_LIMITS.bytes : proteinInput ? PROTEIN_STRUCTURE_LIMITS.referenceBytes
-      : archiveInput ? WORKFLOW_RESULTS_LIMITS.bytes : COMMAND_LIMITS.bytes, command.type === 'replay-experiment');
+    const genomeInput = command.type === 'inspect-genomes' || command.type === 'analyze-experiment'
+      || command.type === 'inspect-rna' || command.type === 'analyze-rna';
+    const content = genomeInput ? await readGenomeInput(command.input, signal)
+      : await readInput(command.input, signal, attachmentInput ? ATTACHMENT_LIMITS.inputBytes : command.type === 'fit-stability' ? INACTIVATION_LIMITS.bytes : proteinInput ? PROTEIN_STRUCTURE_LIMITS.referenceBytes
+        : archiveInput ? WORKFLOW_RESULTS_LIMITS.bytes : COMMAND_LIMITS.bytes, command.type === 'replay-experiment');
     const request: TerminalResearchRequest = command.type === 'inspect' || command.type === 'inspect-genomes' || command.type === 'inspect-mosaic' || command.type === 'inspect-protein-reference' || command.type === 'replay-results' || command.type === 'inspect-results' || command.type === 'fit-growth' || command.type === 'fit-pfu-growth' || command.type === 'fit-stability' ? { type: command.type, content }
       : command.type === 'analyze-attachment' || command.type === 'analyze-excision' ? { type: command.type, content, options: command.options }
       : command.type === 'inspect-rna' ? { type: 'inspect-rna', content, contentId: command.contentId, geneId: command.geneId }
