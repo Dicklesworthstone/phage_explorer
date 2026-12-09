@@ -7,6 +7,7 @@ import { WORKFLOW_RESULTS_LIMITS } from './workflow-results';
 export const RESEARCH_SNAPSHOT_TYPES = {
   experiment: { title: 'standalone experiments', format: 'phage-explorer-analysis', methods: [] },
   genomes: { title: 'local genome workspaces', format: 'phage-explorer-local-genomes', methods: [] },
+  'command-plan': { title: 'editable command plans', format: 'phage-explorer-command-plan', methods: [] },
   workflow: { title: 'command workflows', format: 'phage-explorer-commands', methods: [] },
   'workflow-results': { title: 'complete workflow results', format: 'phage-explorer-workflow-results', methods: [] },
   views: { title: 'named explorer views', format: 'phage-explorer-saved-views', methods: [] },

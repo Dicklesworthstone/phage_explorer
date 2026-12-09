@@ -6,6 +6,22 @@ All notable changes to [Phage Explorer](https://github.com/Dicklesworthstone/pha
 
 ## Unreleased
 
+### Transfer and resume private research workspaces
+
+- Use the native `collection` commands to list browser backups, extract a snapshot
+  by ID, or package a native export in a new browser-importable collection.
+  [Native collection transfer](https://github.com/Dicklesworthstone/phage_explorer/commit/1cd2170c8fc9959bf2abc3e2b0a6a9dd02b3f81c).
+- Save an editable command plan in the browser library or transfer it as the
+  `command-plan` snapshot kind. Opening reviews its captured inputs and steps.
+  A previously open draft can be kept or replaced before computation.
+  [Saving and reopening plans](README.md#save-and-reopen-an-editable-command-plan).
+- Restore the selected annotation and view coordinates from a portable local
+  genome workspace in the terminal or browser.
+  [Portable selection](https://github.com/Dicklesworthstone/phage_explorer/commit/e65b8a924abbcfdd302982df8b06ea6895ed5b0d).
+- Accept compressed genome sources in headless genome inspection and analysis
+  with the same limits and decoded input identity as plain files.
+  [Headless input support](https://github.com/Dicklesworthstone/phage_explorer/commit/4c1bdce86b1daf394963a6a8f20b018b72ab0d45).
+
 ### Likelihood-fitted branches and complete ancestral lineage
 
 - Fit nonnegative branch lengths directly to supplied homologous DNA columns

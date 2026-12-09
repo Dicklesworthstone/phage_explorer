@@ -3241,6 +3241,20 @@ aggregate **10 MiB / 128-command** limit, including embedded record text.
 Complete-result archives are limited to **32 MiB**. Exports contain the private
 source data captured by their experiments and remain local.
 
+### Save and reopen an editable command plan
+
+In **Edit and run a command plan**, apply or discard any pending edits. Open
+**Saved editable command plans on this device** and choose **Save snapshot
+locally**. The snapshot contains the accepted plan, captured inputs and requested
+steps. Opening it reviews the plan without executing a command. If a different
+draft is already open, choose **Replace editable plan** or **Keep current plan**.
+
+A terminal user can package a draft for this same panel:
+
+```bash
+phage-explorer collection pack draft.json --kind command-plan --name "Field study" --output transfer.json
+```
+
 ### Transfer a saved research collection between browser and terminal
 
 Export a research collection from **Saved research on this device** in a browser

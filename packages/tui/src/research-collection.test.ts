@@ -4,7 +4,7 @@ import { mkdtemp, readFile, writeFile, stat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { runCollectionCommand } from './commands/research-collection';
-import { parseResearchCollection } from '../../web/src/db/research-storage';
+import { parseResearchCollection } from '../../core/src/research-collection';
 
 const hash = (text: string) => createHash('sha256').update(text, 'utf8').digest('hex');
 const format = 'phage-explorer-research-collection';
@@ -47,10 +47,10 @@ test('native launcher lists a browser backup, and extraction preserves its exact
 
 test('pack writes a browser-compatible collection and preserves every base snapshot', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'research-pack-'));
-  const source = join(dir, 'views.json'), base = join(dir, 'base.json'), dest = join(dir, 'transfer.json');
-  const body = '{ "format": "phage-explorer-saved-views", "version": 1, "views": [] }\n';
+  const source = join(dir, 'draft.json'), base = join(dir, 'base.json'), dest = join(dir, 'transfer.json');
+  const body = '{ "format": "phage-explorer-command-plan", "version": 1, "name": "Draft", "context": { "bundle": null }, "commands": [] }\n';
   await writeFile(source, body);
-  const first = await run(['pack', source, '--kind', 'views', '--name', 'My views', '--output', base]);
+  const first = await run(['pack', source, '--kind', 'command-plan', '--name', 'My draft', '--output', base]);
   const firstText = await readFile(base, 'utf8');
   await writeFile(source, content);
   const next = await run(['pack', source, '--kind', 'experiment', '--name', 'Saved original', '--base', base, '--output', dest]);

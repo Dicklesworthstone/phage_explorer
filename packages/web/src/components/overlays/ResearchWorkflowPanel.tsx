@@ -664,22 +664,33 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
       setPlanNotice('Replacement reviewed. Choose whether to replace the editable plan. Completed outputs and the loaded recording are unchanged.');
     } else acceptPlan(next, notice);
   };
-  const loadPlan = async (file: File | undefined) => {
-    if (!file || planLocked || planDirty) return;
-    inputOperation.current?.abort(); const controller = new AbortController(); inputOperation.current = controller;
+  const loadPlan = async (source: File | string, signal?: AbortSignal) => {
+    if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
+    if (inputOperation.current || planDirty || planReplacement || workflow.commands.getSnapshot().mode !== 'idle') {
+      if (signal) throw new Error('Finish the current edit or review before opening a saved plan.');
+      return;
+    }
+    const controller = new AbortController(); inputOperation.current = controller;
+    const abort = () => controller.abort();
+    signal?.addEventListener('abort', abort, { once: true });
     setInputBusy(true); setError(null); setPlanNotice('Checking every command and reading the embedded inputs.');
     try {
-      const content = await readLocalTextFile(file, 10 * 1024 * 1024, controller.signal);
-      if (inputOperation.current !== controller || controller.signal.aborted) return;
+      const content = typeof source === 'string' ? source : await readLocalTextFile(source, COMMAND_LIMITS.bytes, controller.signal);
+      if (inputOperation.current !== controller || controller.signal.aborted) throw new DOMException('Cancelled', 'AbortError');
       const reviewed = await runResearchWorker({ type: 'plan-review', content }, controller.signal);
-      if (inputOperation.current !== controller || controller.signal.aborted) return;
+      if (inputOperation.current !== controller || controller.signal.aborted) throw new DOMException('Cancelled', 'AbortError');
       reviewPlanResponse(reviewed, 'Plan reviewed. Edit its commands or compute from the captured inputs. No commands ran and the active workflow was not replaced.', true);
     } catch (cause) {
-      if (inputOperation.current === controller && !controller.signal.aborted) {
-        setError(cause instanceof Error ? cause.message : 'Command plan could not be read.');
-        setPlanNotice('Review failed. The preceding reviewed plan and completed output are unchanged.');
+      if (inputOperation.current === controller) {
+        if (controller.signal.aborted) setPlanNotice('Plan review cancelled.');
+        else {
+          setError(cause instanceof Error ? cause.message : 'Command plan could not be read.');
+          setPlanNotice('Review failed. The preceding reviewed plan and completed output are unchanged.');
+        }
       }
+      if (signal) throw cause;
     } finally {
+      signal?.removeEventListener('abort', abort);
       if (inputOperation.current === controller) { inputOperation.current = null; setInputBusy(false); }
     }
   };
@@ -937,9 +948,12 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
       <h4>Edit and run a command plan</h4>
       <p>A plan contains captured inputs and requested settings. Import a plan, start from your local genomes or captured experiments, or make an editable copy of the loaded recording.
         Edit and save the draft before computing a new baseline. Completed results retain the exact plan that produced them. Saved views are recorded without moving the explorer.</p>
+      <SavedResearchPanel kind="command-plan" suggestedName={planReview?.review.plan.name ?? 'Editable command plan'}
+        disabled={planLocked || planDirty} capture={planReview && !planDirty && !planLocked ? () => planReview.content : null}
+        restore={loadPlan} onActivityChange={setLibraryBusy} />
       <label>Review command plan JSON (up to 10 MiB)
         <input type="file" accept=".json,application/json" disabled={planLocked || planDirty} onChange={event => {
-          const file = event.currentTarget.files?.[0]; event.currentTarget.value = ''; void loadPlan(file);
+          const file = event.currentTarget.files?.[0]; event.currentTarget.value = ''; if (file) void loadPlan(file);
         }} /></label>
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: '.5rem' }}>
         <button type="button" disabled={planLocked || planDirty} onClick={createPlan}>{genomes.length ? 'New plan from local genomes' : 'New experiment-only plan'}</button>

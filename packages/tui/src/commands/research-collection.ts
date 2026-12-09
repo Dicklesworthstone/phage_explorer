@@ -69,11 +69,12 @@ export async function runCollectionCommand(args: readonly string[], print: (text
     throw new Error('Unknown collection command. See collection --help.');
   }
   const option = { type: 'string' as const };
-  const { values, positionals, tokens } = parseArgs({ args: rest, allowPositionals: true, tokens: true, options: {
+  const options: Record<string, typeof option> = {
     ...(action === 'extract' ? { id: option } : {}),
     ...(action === 'pack' ? { base: option, kind: option, name: option } : {}),
     ...(action !== 'list' ? { output: option } : {}),
-  } });
+  };
+  const { values, positionals, tokens } = parseArgs({ args: rest, allowPositionals: true, tokens: true, options });
   const seen = new Set<string>();
   for (const token of tokens) if (token.kind === 'option') {
     if (seen.has(token.name)) throw new Error('Repeated --' + token.name + '.');

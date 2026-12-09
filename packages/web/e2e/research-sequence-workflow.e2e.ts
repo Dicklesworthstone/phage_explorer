@@ -943,6 +943,66 @@ test('preserves captured plans, original recordings and complete results on reje
   expect(await download(page, 'Export all computed results')).toBe(computed);
 });
 
+test('saves an editable plan and reopens it after reload or explicit draft replacement', async ({ page }) => {
+  await page.getByRole('button', { name: 'New plan from local genomes', exact: true }).click();
+  const editor = page.getByTestId('workflow-plan-review');
+  await expect(editor).toContainText('0 requested commands');
+  await editor.getByRole('button', { name: 'Append command', exact: true }).click();
+  await editor.getByRole('button', { name: 'Validate and save command', exact: true }).click();
+  await expect(editor).toContainText('1 requested commands');
+  const original = await download(page, 'Export editable command plan');
+  const library = page.getByLabel('Saved editable command plans', { exact: true });
+  await library.locator('summary').click();
+  const save = library.getByRole('button', { name: 'Save snapshot locally', exact: true });
+  const open = library.getByRole('button', { name: 'Open saved snapshot', exact: true });
+  await save.click();
+  await expect(library.getByRole('status')).toContainText('Saved an immutable local snapshot');
+  const savedId = await library.getByLabel('Saved snapshot', { exact: true }).inputValue();
+  expect(savedId).not.toBe('');
+  expect(await download(page, 'Export saved JSON')).toBe(original);
+
+  await editor.getByRole('button', { name: 'Compute command plan', exact: true }).click();
+  await expect(page.getByTestId('workflow-plan-output')).toContainText('1 commands');
+  const results = await download(page, 'Export all computed results');
+  await editor.getByLabel('Command plan name', { exact: true }).fill('Working copy');
+  await expect(save).toBeDisabled();
+  await expect(open).toBeDisabled();
+  await editor.getByRole('button', { name: 'Apply plan name', exact: true }).click();
+  await expect(editor).toContainText('Working copy');
+
+  // Hold the real worker reply, cancel its storage owner, then release it.
+  const replacement = page.getByRole('region', { name: 'Review plan replacement', exact: true });
+  await page.evaluate(() => { (window as unknown as WorkflowFixture).holdWorkflowReply = true; });
+  await open.click();
+  await expect.poll(() => page.evaluate(() => (window as unknown as WorkflowFixture).workflowReplyHeld)).toBe(true);
+  await library.getByRole('button', { name: 'Cancel local operation', exact: true }).click();
+  await page.evaluate(() => (window as unknown as WorkflowFixture).releaseWorkflowReply());
+  await expect(open).toBeEnabled();
+  await expect(replacement).toHaveCount(0);
+  await expect(editor).toContainText('Working copy');
+
+  await open.click();
+  await expect(replacement).toBeVisible();
+  await expect(library.getByRole('status')).toContainText('Saved draft reviewed');
+  await expect(editor).toContainText('Working copy');
+  await replacement.getByRole('button', { name: 'Keep current plan', exact: true }).click();
+  await expect(editor).toContainText('Working copy');
+  await open.click();
+  await replacement.getByRole('button', { name: 'Replace editable plan', exact: true }).click();
+  expect(await download(page, 'Export editable command plan')).toBe(original);
+  expect(await download(page, 'Export all computed results')).toBe(results);
+
+  await page.reload();
+  await library.locator('summary').click();
+  await library.getByLabel('Saved snapshot', { exact: true }).selectOption(savedId);
+  await open.click();
+  await expect(library.getByRole('status')).toContainText('Saved draft reviewed');
+  expect(await download(page, 'Export editable command plan')).toBe(original);
+  await expect(page.getByTestId('workflow-plan-output')).toHaveCount(0);
+  await expect(page.getByTestId('workflow-status')).toContainText('0 recorded commands');
+  expect(await page.evaluate(() => (window as unknown as WorkflowFixture).workflowRequestTypes)).toEqual(['plan-review']);
+});
+
 test('forks and edits a browser command plan without relabeling recorded results or accepting invalid and cancelled edits', async ({ page }) => {
   const original = await captureMixed(page);
   const originalTape = parseCommandTape(original.tape);

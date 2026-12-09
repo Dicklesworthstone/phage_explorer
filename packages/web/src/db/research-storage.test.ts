@@ -135,6 +135,29 @@ async function completeArchiveFixture(): Promise<string> {
   return serializeWorkflowResults({ format: 'phage-explorer-workflow-results', version: 1, tapeJson, repetitions: 2, records: [record] });
 }
 
+describe('editable command plan storage', () => {
+  it('transfers the exact unexecuted plan separately from recorded workflows', async () => {
+    const plan = ' \n' + JSON.stringify({ format: 'phage-explorer-command-plan', version: 1, name: 'Unexecuted draft',
+      context: { bundle: null }, commands: [] }) + '\r\n';
+    let collection = '';
+    await fixture(async ({ store }) => {
+      const saved = await store.save('command-plan', 'Editable draft', plan);
+      assert.equal((await store.read(saved.id, 'command-plan')).content, plan);
+      await assert.rejects(store.read(saved.id, 'workflow'), /another panel/);
+      await assert.rejects(store.save('workflow', 'Wrong kind', plan), /does not match/);
+      collection = await store.exportCollection();
+    });
+    await fixture(async ({ store }) => {
+      const preview = await store.previewCollection(collection);
+      assert.deepEqual(preview.entries.map(entry => entry.kind), ['command-plan']);
+      await store.importCollection(preview);
+      const [saved] = await store.list('command-plan');
+      assert.equal((await store.read(saved.id, 'command-plan')).content, plan);
+      assert.equal(await store.exportCollection(), collection);
+    });
+  });
+});
+
 describe('complete workflow archive storage', () => {
   it('reopens both snapshot kinds and transfers exact loaded evidence without claiming numerical verification', async () => {
     const original = await parseWorkflowResults(await completeArchiveFixture()), forged = structuredClone(original);
