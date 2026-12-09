@@ -3236,6 +3236,33 @@ aggregate **10 MiB / 128-command** limit, including embedded record text.
 Complete-result archives are limited to **32 MiB**. Exports contain the private
 source data captured by their experiments and remain local.
 
+### Transfer a saved research collection between browser and terminal
+
+Export a research collection from **Saved research on this device** in a browser
+research panel. List its snapshots to find the identifier of the record you want.
+Extraction writes that record's original UTF-8 JSON to a new file.
+
+```bash
+phage-explorer collection list browser-backup.json
+phage-explorer collection extract browser-backup.json --id SNAPSHOT_ID --output original.json
+```
+
+To bring native exports into the browser, package a snapshot with its panel kind.
+Use `collection kinds` to see the supported kinds. Use `--base` to carry the
+snapshots in an existing collection into a new collection along with another export.
+
+```bash
+phage-explorer collection pack experiment.json --kind experiment --name "Run 1" --output first.json
+phage-explorer collection pack views.json --kind views --name "Named views" --base first.json --output transfer.json
+```
+
+In the browser's saved-research panel, preview and import the collection, then
+open the snapshot from its panel. List and extract validate the entire collection,
+including each snapshot's byte count, panel kind, content checksum and the
+collection manifest. Numerical verification is a separate action when opening a
+supported experiment. All commands operate on local files. Output paths must be
+new. The browser and terminal share the 64-snapshot / 64 MiB collection limits.
+
 ### Open standalone experiments in the browser
 
 In **Local genomes: import or export** → **Saved research workflows**, use

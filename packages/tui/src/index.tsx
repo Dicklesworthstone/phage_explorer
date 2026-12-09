@@ -143,6 +143,11 @@ export async function main(args: readonly string[] = process.argv.slice(2)): Pro
     return;
   }
   // Headless scientific workflows must not require a catalog or initialize Ink.
+  if (args[0] === 'collection') {
+    const { runCollectionCommand } = await import('./commands/research-collection');
+    await runCollectionCommand(args.slice(1), text => { process.stdout.write(text); });
+    return;
+  }
   if (args[0] === 'comparison') {
     const { runGenomeComparisonProcess } = await import('./commands/genome-comparison');
     await runGenomeComparisonProcess(args.slice(1));
@@ -325,6 +330,7 @@ export async function main(args: readonly string[] = process.argv.slice(2)): Pro
       '--export-bundle saves the complete original inputs and selected local view on exit.\n' +
       'The destination must not exist. Input/view bundles are separate from command recordings.\n\n' +
       'Database-free research commands (also work without an installed Bun or source checkout in a compiled build):\n' +
+      '  phage-explorer collection list|extract|pack|kinds ...\n' +
       '  phage-explorer comparison inspect|run|regions|replay ...\n' +
       '  phage-explorer genome-cds inspect|prepare|export|replay ...\n' +
       '  phage-explorer alignment-compatibility prepare|inspect|analyze|replay ...\n' +
