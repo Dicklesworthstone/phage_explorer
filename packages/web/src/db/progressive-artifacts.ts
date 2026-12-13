@@ -225,7 +225,9 @@ export class VerifiedArtifactStore {
       const cache = await this.requireCache();
       await this.options.assertSelectionWritable?.();
       cancelled(combined);
-      await cache.delete(selectionKey(this.options.manifestUrl));
+      const key = selectionKey(this.options.manifestUrl);
+      await cache.delete(key);
+      if (await cache.match(key)) throw new Error('The offline reservation could not be released. Recheck the saved selection.');
     });
   }
   /** Under the shared cache lock: missing protected bytes still reserve budget. */
@@ -294,6 +296,10 @@ export class VerifiedArtifactStore {
       }
       // A failed metadata write must not evict the previous saved selection.
       await cache.put(key, new Response(text, { headers: { 'content-type': 'application/json' } }));
+      // Read back the entire replacement while still holding the lock. Its ID
+      // alone cannot prove that the new set of protected paths was retained.
+      const saved = await readOfflineSelection(cache, this.options.manifestUrl);
+      if (JSON.stringify(saved) !== text) throw new Error('The new offline reservation could not be verified. Recheck the saved selection.');
       await this.makeRoom(cache, protectedItems);
     });
     const job = new VerifiedArtifactStore({ ...this.options, openCache: () => this.cachePromise });
@@ -382,12 +388,14 @@ export class VerifiedArtifactStore {
   private save(cache: ArtifactCache, url: string, bytes: Uint8Array): Promise<void> {
     this.writes = this.writes.then(() => withArtifactCacheLock(async () => {
       if (this.closed) return;
-      try {
-        await this.makeRoom(cache, await this.protections(cache), { url, bytes: bytes.length });
-        this.assertOpen();
-        await cache.put(url, new Response(new Uint8Array(bytes).buffer, { headers: { 'x-phage-bytes': String(bytes.length), 'content-type': 'application/octet-stream' } }));
-      } catch (error) { this.unavailable(error); }
-    }));
+      await this.makeRoom(cache, await this.protections(cache), { url, bytes: bytes.length });
+      this.assertOpen();
+      await cache.put(url, new Response(new Uint8Array(bytes).buffer, { headers: { 'x-phage-bytes': String(bytes.length), 'content-type': 'application/octet-stream' } }));
+    })).catch(error => {
+      // Lock acquisition can fail before the critical section even starts.
+      // Keep verified network data usable without making an unlocked write.
+      if (!this.closed) this.unavailable(error);
+    });
     return this.writes;
   }
   async close(): Promise<void> {

@@ -134,6 +134,51 @@ describe('verified on-demand artifacts', () => {
     assert.equal(new TextDecoder().decode((await store.read(asset('[1]'))).data), '[1]');
     assert.equal(warnings, 1); assert.equal(store.getTransferLedger().storageAvailable, false); await store.close();
   });
+  test('denied Web Locks do not poison verified reads or permit unlocked cache writes', async () => {
+    const original = Object.getOwnPropertyDescriptor(navigator, 'locks');
+    const cache = new MemoryCache(), item = asset('[1]');
+    const warnings: unknown[] = [];
+    const store = new VerifiedArtifactStore({ manifestUrl: base, openCache: async () => cache,
+      fetch: async () => new Response('[1]'), onStorageUnavailable: error => warnings.push(error) });
+    const denied = new DOMException('Lock denied', 'SecurityError');
+    Object.defineProperty(navigator, 'locks', { configurable: true, value: { request: async () => { throw denied; } } });
+    try {
+      for (let i = 0; i < 2; i++) {
+        const result = await store.read(item);
+        assert.equal(result.cached, false);
+        assert.equal(new TextDecoder().decode(result.data), '[1]');
+      }
+      assert.deepEqual(warnings, [denied, denied]);
+      assert.equal(store.getTransferLedger().storageAvailable, false);
+      await assert.rejects(store.prepareOffline('a'.repeat(64), [item]), { name: 'SecurityError' });
+      assert.equal(cache.entries.size, 0);
+    } finally {
+      if (original) Object.defineProperty(navigator, 'locks', original);
+      else Reflect.deleteProperty(navigator, 'locks');
+      await store.close();
+    }
+  });
+  test('a discarded replacement marker cannot evict the previous reserved files', async () => {
+    const cache = new MemoryCache(), previous = [asset('[1]'), asset('[2]')];
+    const requests: string[] = [];
+    const store = new VerifiedArtifactStore({ manifestUrl: base, openCache: async () => cache, cacheBudget: 6,
+      fetch: async url => {
+        requests.push(String(url));
+        return new Response(String(url) === dataArtifactUrl(base, previous[0]) ? '[1]' : '[2]');
+      } });
+    try {
+      await store.prepareOffline('a'.repeat(64), previous);
+      const saved = await store.getOfflineSelection();
+      cache.put = async () => {};
+      await assert.rejects(store.prepareOffline('b'.repeat(64), [previous[0], asset('[3]')]), /reservation|selection/i);
+      assert.deepEqual(await store.inspect(previous), ['available', 'available']);
+      assert.deepEqual(await store.getOfflineSelection(), saved);
+      assert.deepEqual(requests, previous.map(item => dataArtifactUrl(base, item)));
+      cache.delete = async () => true;
+      await assert.rejects(store.releaseOfflineSelection(), /reservation/i);
+      assert.deepEqual(await store.getOfflineSelection(), saved);
+    } finally { await store.close(); }
+  });
   test('bounds persistent bytes while pinning the current catalog', async () => {
     const cache = new MemoryCache(); const texts = ['[1]', '[2]', '[3]'];
     const byUrl = new Map(texts.map(text => [dataArtifactUrl(base, asset(text)), text]));
