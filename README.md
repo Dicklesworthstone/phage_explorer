@@ -606,8 +606,11 @@ curl -fsSL .../install.sh | bash -s -- --easy-mode
 For an offline install, copy `install.sh`, the executable for your platform, the
 release’s `sha256.txt`, and either `phage.db.gz` or `phage.db` from a trusted
 release to the machine. Pass the asset directory to `--release-dir`. The checksum
-for `phage.db` covers the decompressed catalog. Use `--without-database` for a
-binary-only install, or `--with-database` to replace an existing catalog.
+for `phage.db` covers the decompressed catalog. The offline installer upgrades
+an existing standalone catalog automatically only when it recognizes both
+checksums and the staged catalog comes from a newer release. It keeps unknown,
+modified, newer, and in-use catalogs. Use `--without-database` for a binary-only
+install or `--with-database` to explicitly replace a closed catalog.
 
 Save the full commit SHA to repeat a source install. With `--revision`, both the
 build and the catalog come from that commit. The installer uses its frozen Bun

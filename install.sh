@@ -554,8 +554,7 @@ release_sha256() {
 }
 
 # Last stable release to ship each distinct phage.db (GitHub release asset SHA-256).
-# Require a forward version transition, even when the user pins an older binary.
-catalog_predates_release() {
+catalog_last_release() {
   local last
   case "$1" in
     7c1ca2c973c2ad2ce704dfcb209aa9f31de64c603ea43168d64d284384e9977d) last=1.1.0 ;;
@@ -567,8 +566,19 @@ catalog_predates_release() {
     c07f30d2019fea6ca5d9b5d244a5f9aea84d01e2997580a49bfa9dcb4783e9b9) last=1.9.0 ;;
     *) return 1 ;;
   esac
-  [[ "$VERSION" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
-  awk -v target="${VERSION#v}" -v previous="$last" 'BEGIN {
+  printf '%s\n' "$last"
+}
+
+# Offline directories have no trusted tag. Only compare known catalog identities,
+# never infer a version from a directory name or run a staged executable.
+catalog_predates_release() {
+  local last target="$VERSION"
+  last="$(catalog_last_release "$1")" || return 1
+  if [[ -n "$RELEASE_DIR" ]]; then
+    target="$(catalog_last_release "$2")" || return 1
+  fi
+  [[ "$target" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+  awk -v target="${target#v}" -v previous="$last" 'BEGIN {
     split(target, t, /[.]/)
     split(previous, p, /[.]/)
     for (i = 1; i <= 3; i++) {
@@ -606,15 +616,19 @@ source_catalog_sha256() {
 select_existing_catalog() {
   local actual
   DATABASE_MODE=keep
-  [[ -n "${VERSION:-$SOURCE_REVISION}" && $SKIP_CHECKSUMS -eq 0 ]] || return 0
+  [[ $SKIP_CHECKSUMS -eq 0 && ( -n "$VERSION" || -n "$SOURCE_REVISION" || -n "$RELEASE_DIR" ) ]] || return 0
   if [[ $FROM_SOURCE -eq 0 ]]; then EXPECTED_DB="$(release_sha256 phage.db)"; fi
   [[ -n "$EXPECTED_DB" ]] || return 0
   actual="$(sha256_of "$DB_PATH")" || return 0
   [[ "$actual" != "$EXPECTED_DB" ]] || return 0
-  if [[ "$OWNER/$REPO" == Dicklesworthstone/phage_explorer ]] && standalone_catalog && catalog_predates_release "$actual"; then
+  if [[ "$OWNER/$REPO" == Dicklesworthstone/phage_explorer ]] && standalone_catalog && catalog_predates_release "$actual" "$EXPECTED_DB"; then
     DATABASE_MODE=replace
     AUTO_PREVIOUS_SHA="$actual"
-    log "Updating the unmodified release catalog at $DB_PATH to the catalog shipped with $VERSION."
+    log "Updating the unmodified release catalog at $DB_PATH to the catalog shipped with ${VERSION:-$RELEASE_DIR}."
+    return 0
+  fi
+  if [[ -n "$RELEASE_DIR" ]]; then
+    log_warn "The kept catalog at $DB_PATH differs from the catalog in $RELEASE_DIR. To replace it, re-run with the same --release-dir and --with-database."
     return 0
   fi
   if [[ -n "$SOURCE_REVISION" ]]; then

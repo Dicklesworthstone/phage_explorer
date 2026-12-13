@@ -197,10 +197,17 @@ function prepareInstall(release: Release, opts: InstallOptions = {}) {
 
 const V141_DB_SHA = '245d0b5115a28d780637816f1b9524b253620d11363a1ab4fcd9749043694b99';
 
-// Model the identity of the old release without checking a 3 MB binary into the
-// test suite. The opt-in published upgrade below exercises the actual v1.4.1 bytes.
+const V190_DB_SHA = 'c07f30d2019fea6ca5d9b5d244a5f9aea84d01e2997580a49bfa9dcb4783e9b9';
+
 function prepareReleasedCatalog(release: Release, opts: InstallOptions = {}) {
   const prepared = prepareInstall(release, { ...opts, previous: true, databaseMode: 'default' });
+  modelCatalogHashes(prepared);
+  return prepared;
+}
+
+// Model published identities only for the two unchanged fixtures. Corrupt
+// downloads, edited catalogs and binaries still use their actual checksums.
+function modelCatalogHashes(prepared: ReturnType<typeof prepareInstall>, target = sha256(GOOD_DB)) {
   const wrapper = join(prepared.tmp, 'old-release');
   mkdirSync(wrapper);
   const hashTool = Bun.which('sha256sum');
@@ -209,11 +216,11 @@ function prepareReleasedCatalog(release: Release, opts: InstallOptions = {}) {
 sum="$(${command})" || exit 1
 case "\${sum%% *}" in
   ${sha256(OLD_DB)}) echo '${V141_DB_SHA}  -' ;;
+  ${sha256(GOOD_DB)}) echo '${target}  -' ;;
   *) echo "$sum" ;;
 esac
 `, { mode: 0o755 });
   prepared.env.PATH = wrapper + ':' + prepared.env.PATH;
-  return prepared;
 }
 
 function runPrepared(prepared: ReturnType<typeof prepareInstall>): Run {
@@ -300,6 +307,60 @@ describe.skipIf(!supported)('install.sh on a stock shell without flock', () => {
     expect(leftovers(run)).toEqual([]);
   });
 
+  function stagedUpgrade(target = V190_DB_SHA, mode: InstallOptions['databaseMode'] = 'default', db = GOOD_DB) {
+    const { prepared } = stagedRelease({
+      binary: GOOD_BINARY, db,
+      sums: [`${sha256(GOOD_BINARY)}  ${ASSET}`, `${target}  phage.db`],
+    }, { previous: true, databaseMode: mode });
+    modelCatalogHashes(prepared, target);
+    return prepared;
+  }
+
+  test('offline upgrade recognizes a newer published catalog without a tag', () => {
+    const run = runPrepared(stagedUpgrade());
+    expect(run.code).toBe(0);
+    expect(run.stdout).toContain('Updating the unmodified release catalog');
+    expect(installedBinary(run)).toEqual(Buffer.from(GOOD_BINARY));
+    expect(installedDb(run)).toEqual(Buffer.from(GOOD_DB));
+    expect(existsSync(join(run.tmp, 'network-attempt'))).toBe(false);
+    expect(leftovers(run)).toEqual([]);
+  });
+
+  test('offline upgrade rejects damaged bytes even with a known target checksum', () => {
+    const run = runPrepared(stagedUpgrade(V190_DB_SHA, 'default', flipped(GOOD_DB)));
+    expect(run.code).not.toBe(0);
+    expect(run.stderr).toContain('Checksum mismatch');
+    expectUnchanged(run);
+    expect(existsSync(join(run.tmp, 'network-attempt'))).toBe(false);
+  });
+
+  test('explicit offline replacement still installs a verified custom catalog', () => {
+    const run = runPrepared(stagedUpgrade(sha256(GOOD_DB), 'replace'));
+    expect(run.code).toBe(0);
+    expect(installedDb(run)).toEqual(Buffer.from(GOOD_DB));
+    expect(existsSync(join(run.tmp, 'network-attempt'))).toBe(false);
+  });
+
+  test.each(['older', 'unknown', 'custom', 'journal', 'same', 'skip'])('offline upgrade preserves the catalog (%s)', (reason) => {
+    const target = reason === 'older' ? '2023229a666bb626cda85e32045e10fc157937686ea2137395994d43f8168235'
+      : reason === 'unknown' ? sha256(GOOD_DB) : V190_DB_SHA;
+    const prepared = stagedUpgrade(target, reason === 'skip' ? 'skip' : 'default');
+    const file = join(prepared.home, '.phage-explorer', 'phage.db');
+    if (reason === 'custom') writeFileSync(file, flipped(OLD_DB));
+    if (reason === 'same') writeFileSync(file, GOOD_DB);
+    if (reason === 'journal') writeFileSync(file + '-wal', 'in use');
+    const before = readFileSync(file);
+    const run = runPrepared(prepared);
+    expect(run.code).toBe(0);
+    expect(installedBinary(run)).toEqual(Buffer.from(GOOD_BINARY));
+    expect(installedDb(run)).toEqual(before);
+    expect(run.stdout).not.toContain('Updating the unmodified release catalog');
+    if (reason === 'same' || reason === 'skip') expect(run.stderr).not.toContain('differs from');
+    else expect(run.stderr).toContain('same --release-dir and --with-database');
+    expect(existsSync(join(run.tmp, 'network-attempt'))).toBe(false);
+    expect(leftovers(run)).toEqual([]);
+  });
+
   test.each(['missing executable', 'bad checksum', 'bad catalog', 'no checksum'])('rejects a local release with %s before replacing either file', (failure) => {
     const { prepared, directory } = stagedRelease({
       binary: failure === 'bad checksum' ? flipped(GOOD_BINARY) : GOOD_BINARY,
@@ -323,8 +384,9 @@ describe.skipIf(!supported)('install.sh on a stock shell without flock', () => {
     expect(existsSync(join(run.tmp, 'network-attempt'))).toBe(false);
   });
 
-  test.each([['--from-source'], ['--insecure-skip-checksums'], ['--version', VERSION], ['--revision', 'a'.repeat(40)]])(
-    'rejects conflicting local release option %s', (...args) => {
+  test.each(['--from-source', '--insecure-skip-checksums', '--version', '--revision'])(
+    'rejects conflicting local release option %s', option => {
+      const args = option === '--version' ? [option, VERSION] : option === '--revision' ? [option, 'a'.repeat(40)] : [option];
       const { prepared } = stagedRelease({ binary: GOOD_BINARY, db: GOOD_DB }, { args, previous: true });
       const run = runPrepared(prepared);
       expect(run.code).not.toBe(0);
@@ -373,8 +435,8 @@ describe.skipIf(!supported)('install.sh on a stock shell without flock', () => {
     expect(leftovers(run)).toEqual([]);
   });
 
-  test('failure to publish the binary restores the automatically upgraded catalog', () => {
-    const prepared = prepareReleasedCatalog({ binary: GOOD_BINARY, db: GOOD_DB });
+  test.each(['online', 'offline'])('failure to publish the binary restores the automatically upgraded catalog (%s)', mode => {
+    const prepared = mode === 'offline' ? stagedUpgrade() : prepareReleasedCatalog({ binary: GOOD_BINARY, db: GOOD_DB });
     const wrapper = join(prepared.tmp, 'old-release');
     writeFileSync(join(wrapper, 'mv'), `#!${SHELL}
 case "$2" in */.phage-explorer.download.*) exit 1 ;; esac
