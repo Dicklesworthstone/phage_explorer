@@ -338,6 +338,49 @@ test('corrupt update cannot replace a verified cached catalog, including after a
   }
 });
 
+test('a checksum-valid but incompatible SQLite update cannot displace the working offline catalog', async ({ page }, testInfo) => {
+  const { pageErrors, finalize } = setupTestHarness(page, testInfo);
+  try {
+    await page.goto('/?phage=lambda&model=0');
+    await expectCatalog(page);
+    await expectOfflineCache(page);
+    const original = await cachedIdentity(page);
+    expect(original?.valid).toBe(true);
+
+    // Publish a valid SQLite database from a different application. Both
+    // checksums, the SQLite integrity check and SELECT 1 all succeed.
+    const output = testInfo.outputPath('incompatible');
+    await mkdir(output, { recursive: true });
+    const source = resolve(output, 'unrelated.db');
+    execFileSync('bun', ['-e', `import { Database } from 'bun:sqlite';
+      const db = new Database(process.argv[1], { create: true });
+      try { db.exec("CREATE TABLE unrelated(id INTEGER PRIMARY KEY)"); }
+      finally { db.close(); }`, source]);
+    execFileSync('bun', [resolve(process.cwd(), '../../scripts/build-web-db.ts'), '--source', source, '--output', output, '--immutable']);
+    const descriptor = JSON.parse(await readFile(resolve(output, 'phage.db.manifest.json'), 'utf8'));
+    const gzip = await readFile(resolve(output, descriptor.artifacts.gzip.path));
+    let transfers = 0;
+    await page.route('**/phage.db.manifest.json', route => route.fulfill({ json: descriptor }));
+    await page.route(GZIP_ASSET, route => {
+      transfers++;
+      return route.fulfill({ body: gzip, contentType: 'application/gzip' });
+    });
+    await page.reload();
+    await expectCatalog(page);
+    await expect(page.getByRole('region', { name: 'Database update status' })).toContainText('Database update failed');
+    expect(transfers).toBe(1);
+    expect(await cachedIdentity(page)).toEqual(original);
+
+    await page.route(url => DATABASE_ASSET.test(url.href) || url.pathname.endsWith('/phage.db.manifest.json'),
+      route => route.abort('internetdisconnected'));
+    await page.reload();
+    await expectCatalog(page);
+    await expectOfflineCache(page);
+    expect(await cachedIdentity(page)).toEqual(original);
+    expect(pageErrors).toEqual([]);
+  } finally { await finalize(); }
+});
+
 test('cold load rejects a mismatched descriptor instead of displaying unverified data', async ({ page }, testInfo) => {
   const { finalize } = setupTestHarness(page, testInfo);
   try {

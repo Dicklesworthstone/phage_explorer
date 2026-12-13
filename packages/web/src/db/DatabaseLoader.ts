@@ -355,6 +355,22 @@ async function fetchManifestWithETag(
 }
 
 /**
+ * Transport integrity alone cannot prove a SQLite file works with this build.
+ * Prepare the actual reader's required statements and exercise its catalog query
+ * before accepting a download, including unattended background replacements.
+ */
+async function openCatalog(db: Database): Promise<SqlJsRepository> {
+  try {
+    const repository = new SqlJsRepository(db);
+    if (!(await repository.listPhages()).length) throw new Error('The catalog has no phages.');
+    return repository;
+  } catch (cause) {
+    db.close();
+    throw new Error('The SQLite catalog is empty or incompatible with this version of Phage Explorer.', { cause });
+  }
+}
+
+/**
  * Database loader class
  */
 export class DatabaseLoader {
@@ -469,8 +485,8 @@ export class DatabaseLoader {
       return new SQL.Database(entry.data);
     } catch (error) {
       console.error('Failed to load from cache:', error);
-      // Clear potentially corrupted cache
-      await this.clearCache().catch(() => {});
+      // A failed WASM initialization or transient read does not invalidate
+      // verified bytes. A concurrent tab may also have saved a newer copy.
       return null;
     }
   }
@@ -945,8 +961,6 @@ export class DatabaseLoader {
 
     this.timing?.startStage('dbOpen');
     const db = new SQL.Database(combined);
-    // Run a simple query to warm up the database
-    db.exec('SELECT 1');
     this.timing?.endStage('dbOpen');
 
     return { db, data: combined };
@@ -1003,27 +1017,29 @@ export class DatabaseLoader {
           this.timing.endStage('sqlJsInit');
 
           this.timing.startStage('dbOpen');
-          const db = new SQL.Database(cachedData);
-          // Run a simple query to warm up the database
-          db.exec('SELECT 1');
+          let repository: SqlJsRepository | null = null;
+          try {
+            repository = await openCatalog(new SQL.Database(cachedData));
+          } catch (error) {
+            // Older clients could cache incompatible updates. Recover through
+            // the verified download path only when a different version exists.
+            if (!stale) throw error;
+          }
           this.timing.endStage('dbOpen');
 
-          this.progress(
-            'ready',
-            100,
-            stale ? 'Database ready (cached, update available)' : 'Database ready (cached)',
-            true
-          );
-          this.repository = new SqlJsRepository(db);
-          setDatabaseCacheVersion(cacheStatus.entry.contentVersion);
-
-          // Finalize and log timing
-          this.finalizeTiming();
-
-          // Check for updates in background
-          if (stale) void this.checkForUpdates();
-
-          return this.repository;
+          if (repository) {
+            this.repository = repository;
+            setDatabaseCacheVersion(cacheStatus.entry.contentVersion);
+            this.progress(
+              'ready',
+              100,
+              stale ? 'Database ready (cached, update available)' : 'Database ready (cached)',
+              true
+            );
+            this.finalizeTiming();
+            if (stale) void this.checkForUpdates();
+            return repository;
+          }
         }
       }
 
@@ -1038,7 +1054,7 @@ export class DatabaseLoader {
 
       // Integrity and SQLite opening have succeeded. Do not hold first use
       // behind IndexedDB persistence, which can be slow on a busy device.
-      const repository = new SqlJsRepository(db);
+      const repository = await openCatalog(db);
       this.repository = repository;
       this.progress('ready', 100, 'Database ready. Saving the offline copy...', false, undefined, 'saving');
       this.timing.startStage('cacheWrite');
@@ -1118,12 +1134,9 @@ export class DatabaseLoader {
         }
         // Download new version
         const { db, data } = await this.downloadDatabase(manifest);
-        let saved: CacheWriteResult;
-        try {
-          saved = await this.persistSnapshot(data, manifest, expectedId);
-        } finally {
-          db.close();
-        }
+        const candidate = await openCatalog(db);
+        await candidate.close();
+        const saved = await this.persistSnapshot(data, manifest, expectedId);
         if (!saved.success) {
           if (saved.superseded) {
             this.progress('ready', 100, 'The saved dataset changed during update. Reload to use the current copy.', true, 'ready');
