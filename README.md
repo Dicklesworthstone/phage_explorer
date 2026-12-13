@@ -138,8 +138,13 @@ custom catalogs and catalogs with SQLite journals. Use `--without-database` for 
 close applications using the catalog and let SQLite finish recovery before retrying.
 
 On current `main`, `phage-explorer --catalog-info` prints the resolved SQLite path,
-logical content version, phage count, and gene count as JSON. Detailed terminal help
-shows the active catalog path. Set `PHAGE_EXPLORER_DB_PATH` to select a specific
+logical content version, phage count, and gene count as JSON. Compare
+`contentVersion` with `buildContentVersion` using `matchesBuildCatalog`. A mismatch
+can indicate a custom or locally modified database. The hashes alone cannot tell
+which catalog is newer. In `annotationRows`, a missing table appears as `null`
+and an empty table as `0`. Use these counts to check which annotations came
+with an upgrade. Detailed terminal help shows the active catalog path.
+Set `PHAGE_EXPLORER_DB_PATH` to select a specific
 database. A missing or invalid selection reports an error. Use `--no-catalog` for a
 private workspace.
 

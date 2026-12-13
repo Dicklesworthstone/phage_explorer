@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path';
 import { Database } from 'bun:sqlite';
 import { computeDatabaseContentDigest } from '../../../scripts/build-web-db';
 import { version } from '../../../package.json';
+import { contentVersion as buildContentVersion } from '../../web/public/phage.db.manifest.json';
 
 test('source or compiled entrypoint reports its version without a catalog or terminal', async () => {
   const cwd = await mkdtemp(join(tmpdir(), 'phage-version-'));
@@ -34,6 +35,9 @@ test('catalog diagnostics follow the interactive resolver and fingerprint one re
       db.exec('CREATE TABLE phages(name TEXT); CREATE TABLE genes(id INTEGER PRIMARY KEY)');
       db.query('INSERT INTO phages VALUES (?)').run(name);
       db.exec('INSERT INTO genes VALUES (1), (2)');
+      if (name === 'alternate') {
+        db.exec('CREATE TABLE models(id INTEGER); CREATE TABLE protein_domains(id INTEGER); INSERT INTO protein_domains VALUES (1)');
+      }
       return computeDatabaseContentDigest(db);
     } finally { db.close(); }
   }
@@ -51,9 +55,26 @@ test('catalog diagnostics follow the interactive resolver and fingerprint one re
   ] as [Record<string, string>, string, string][]) {
     const run = invoke(env);
     expect(run.exitCode).toBe(0);
-    expect(JSON.parse(run.stdout.toString())).toEqual({ path, contentVersion, phages: 1, genes: 2 });
+    expect(JSON.parse(run.stdout.toString())).toEqual({
+      path, contentVersion, buildContentVersion, matchesBuildCatalog: false, phages: 1, genes: 2,
+      annotationRows: {
+        protein_domains: path === other ? 1 : null, models: path === other ? 0 : null,
+        codon_adaptation: null, host_trna_pools: null, fold_embeddings: null,
+        fold_embedding_coords: null, defense_systems: null, amg_annotations: null,
+      },
+    });
     expect(run.stderr.toString()).toBe('');
   }
+  const published = resolve(import.meta.dir, '../../web/public/phage.db');
+  const current = invoke({ PHAGE_EXPLORER_DB_PATH: published });
+  expect(current.exitCode).toBe(0);
+  const info = JSON.parse(current.stdout.toString());
+  expect(info.path).toBe(published);
+  expect(info.contentVersion).toBe(buildContentVersion);
+  expect(info.matchesBuildCatalog).toBe(true);
+  expect(info.annotationRows.protein_domains).toBeGreaterThan(0);
+  expect(info.annotationRows.fold_embedding_coords).toBeGreaterThan(0);
+
   for (const invalid of [join(cwd, 'missing.db'), publicDir]) {
     const env = { PHAGE_EXPLORER_DB_PATH: invalid, PHAGE_DB_PATH: other };
     for (const args of [['--catalog-info'], []]) {

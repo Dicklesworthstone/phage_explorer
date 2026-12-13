@@ -8,6 +8,7 @@ import { lstat, stat } from 'node:fs/promises';
 import path from 'path';
 import { homedir } from 'os';
 import { version } from '../../../package.json';
+import { contentVersion as buildContentVersion } from '../../web/public/phage.db.manifest.json';
 
 const terminalLabel = (value: string): string =>
   stripVTControlCharacters(value).replace(/[\u0000-\u001f\u007f-\u009f]/g, '�');
@@ -132,12 +133,27 @@ export async function main(args: readonly string[] = process.argv.slice(2)): Pro
     const db = new Database(dbPath, { readonly: true });
     try {
       // Counts and identity must describe the same snapshot, including committed WAL pages.
-      const info = db.transaction(() => ({
-        path: dbPath,
-        contentVersion: computeDatabaseContentDigest(db),
-        phages: db.query<{ n: number }, []>('SELECT COUNT(*) AS n FROM phages').get()!.n,
-        genes: db.query<{ n: number }, []>('SELECT COUNT(*) AS n FROM genes').get()!.n,
-      }))();
+      const info = db.transaction(() => {
+        const contentVersion = computeDatabaseContentDigest(db);
+        const tables = new Set(db.query<{ name: string }, []>(
+          "SELECT name FROM sqlite_master WHERE type = 'table'"
+        ).all().map(row => row.name));
+        // Only fixed table names from this list enter SQL. Missing tables on
+        // older installations are distinct from present tables with zero rows.
+        const annotationRows = Object.fromEntries([
+          'protein_domains', 'codon_adaptation', 'host_trna_pools', 'models',
+          'fold_embeddings', 'fold_embedding_coords', 'defense_systems', 'amg_annotations',
+        ].map(table => [table, tables.has(table)
+          ? db.query<{ n: number }, []>(`SELECT COUNT(*) AS n FROM "${table}"`).get()!.n
+          : null]));
+        return {
+          path: dbPath, contentVersion, buildContentVersion,
+          matchesBuildCatalog: contentVersion === buildContentVersion,
+          phages: db.query<{ n: number }, []>('SELECT COUNT(*) AS n FROM phages').get()!.n,
+          genes: db.query<{ n: number }, []>('SELECT COUNT(*) AS n FROM genes').get()!.n,
+          annotationRows,
+        };
+      })();
       process.stdout.write(JSON.stringify(info) + '\n');
     } finally { db.close(); }
     return;
