@@ -6,6 +6,22 @@ All notable changes to [Phage Explorer](https://github.com/Dicklesworthstone/pha
 
 ## Unreleased
 
+### Reuse analysis recipes and preserve complete signature PCA
+
+- Create a separately named, unexecuted plan using explicit simultaneous genome
+  bindings. Browser review identifies the affected steps before accepting the
+  new draft; native `workflow rebind-plan` provides the same source-aware operation.
+  Preserve original recordings and results, and require explicit edits for
+  source-specific features and coordinates.
+  [Recipe reuse](docs/TERMINAL_RESEARCH_REPLAY.md#reuse-an-analysis-recipe-with-new-samples).
+- Capture original DNA and the complete k-mer/PCA calculation in a portable
+  experiment, with JSON, neighbor/feature TSV and original FASTA exports. Save
+  immutable local snapshots and recompute the full analysis when reopening,
+  including without its original repository. Integrate the deterministic method
+  with browser/native standalone replay and captured workflow experiments.
+  [Complete PCA workflow](docs/GENOMIC_SIGNATURE_PCA_WORKFLOW.md);
+  [sequence-backed producer](https://github.com/Dicklesworthstone/phage_explorer/commit/5a8bc0fb411a8a3c6d32e5818252c5c8486a69c1).
+
 ### Transfer and resume private research workspaces
 
 - Use the native `collection` commands to list browser backups, extract a snapshot

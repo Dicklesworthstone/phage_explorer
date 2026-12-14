@@ -2955,9 +2955,28 @@ whether distinct genomes may retain matching accessions, then Enter to add them.
 Exact duplicates are skipped. Matching accessions with different content require
 an explicit choice, and existing genomes are never replaced. The complete merged
 original sources are reparsed and bounded before the revised plan is accepted.
-Edit the appropriate step to use the newly available content IDs, then compute a
-new baseline. Adding inputs alone does not alter earlier commands, recordings or
-the complete results that those commands previously produced.
+Use **Reuse these commands with different genomes** to apply the recipe to the
+new sample. Enter a different plan name, choose explicit source replacements,
+and select **Review new source bindings**. Review every affected step, then use
+**Use recipe with new genomes** to accept an unexecuted draft. Source mappings
+apply simultaneously, including ordered comparisons, pangenome references and
+nested phylogenies. Selected CDS IDs, RNA intervals and nondefault saved-view
+coordinates require explicit editing before their sources can be replaced.
+Adding inputs or accepting a source mapping preserves earlier recordings and
+their completed results. Compute the new draft to produce a fresh baseline.
+
+The same operation is available without the browser:
+
+```bash
+phage-explorer workflow rebind-plan --input captured-plan.json \
+  --name "New cohort analysis" --bindings source-map.json --output new-plan.json
+```
+
+Each mapping in `source-map.json` contains `fromContentId` and `toContentId` as
+complete content IDs already captured in the plan. Mappings must preserve distinct
+recipe sources, and outputs must be new files. See
+[terminal recipe reuse](docs/TERMINAL_RESEARCH_REPLAY.md#reuse-an-analysis-recipe-with-new-samples)
+for the mapping format and constraints.
 
 Plans are limited to 10 MiB and 128 commands; complete-result archives are limited
 to 32 MiB. Empty command lists can be saved as drafts and need a command before
@@ -3248,6 +3267,29 @@ Individual experiments are limited to **10 MiB**; plans and recordings have an
 aggregate **10 MiB / 128-command** limit, including embedded record text.
 Complete-result archives are limited to **32 MiB**. Exports contain the private
 source data captured by their experiments and remain local.
+
+### Preserve and reopen a complete genomic signature PCA
+
+**Genomic Signature PCA** (**Alt+P**) now captures the original genome sequences,
+normalized k-mer vectors, fitted axes, explained variance, projections and complete
+neighbor rankings in one portable experiment. Export the complete JSON, full
+neighbor or feature TSV, or original DNA FASTA. **Saved genomic signature PCA
+experiments on this device** preserves immutable local snapshots and includes
+them in collection backups.
+
+**Reopen complete PCA experiment JSON** recomputes the vectors, fit and distances
+before restoring the plot, loadings and source labels. It works without the
+original repository or imported-genome session. Failed or cancelled reopening
+preserves the accepted experiment, and the current explorer selection does not
+relabel restored sources. The same record can be verified with
+`phage-explorer workflow replay-experiment --input genomic-signature-pca.json`.
+
+The method accepts 3–256 source records, k from 1–6, 4 MiB of inputs and a 10 MiB
+complete record, subject to numerical work limits. Genomes without counted k-mers
+remain visible in exports and are excluded from fitting. Neighbors are ranked in
+the full frequency space; projected proximity does not establish biological
+similarity. See [the complete PCA workflow](docs/GENOMIC_SIGNATURE_PCA_WORKFLOW.md)
+for controls, exports and the deterministic numerical contract.
 
 ### Save and reopen an editable command plan
 

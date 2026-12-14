@@ -7,6 +7,7 @@
  */
 import * as Comlink from 'comlink';
 import type { KmerFrequencyOptions, KmerVector, PCAOptions, PCAResult, PhasePortraitResult } from '@phage-explorer/core';
+import type { GenomicSignatureSource, GenomicSignatureOptions, GenomicSignatureExperiment } from '../../../core/src/analysis/genomic-signature-experiment';
 import type {
   SimulationWorkerAPI,
   AnalysisRequest,
@@ -250,6 +251,19 @@ export class ComputeOrchestrator {
       const request: GenomicSignaturePcaRequest = { vectors: metas, frequencies: flat, dim, options: optionSnapshot };
       return (instance.api as SharedAnalysisWorkerAPI).computeGenomicSignaturePca(Comlink.transfer(request, [flat.buffer]));
     }, signal);
+  }
+
+  async createGenomicSignatureExperiment(
+    sources: GenomicSignatureSource[], options?: Partial<GenomicSignatureOptions>, signal?: AbortSignal,
+  ): Promise<GenomicSignatureExperiment> {
+    const snapshot = structuredClone(sources), settings = structuredClone(options);
+    return this.runTask('analysis', 'sequence-signature-experiment', instance =>
+      (instance.api as SharedAnalysisWorkerAPI).createGenomicSignatureExperiment(snapshot, settings), signal);
+  }
+
+  async replayGenomicSignatureExperiment(content: string, signal?: AbortSignal): Promise<GenomicSignatureExperiment> {
+    return this.runTask('analysis', 'sequence-signature-replay', instance =>
+      (instance.api as SharedAnalysisWorkerAPI).replayGenomicSignatureExperiment(content), signal);
   }
 
   async computeBiasDecompositionWithSharedBuffer(

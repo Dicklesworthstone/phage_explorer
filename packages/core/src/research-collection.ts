@@ -26,6 +26,7 @@ export const RESEARCH_SNAPSHOT_TYPES = {
   'population-differentiation': { title: 'two-population differentiation experiments', format: 'phage-explorer-analysis', methods: ['aligned-dna-population-differentiation'] },
   'region-comparison': { title: 'genomic region comparisons', format: 'phage-explorer-analysis', methods: ['genome-region-comparison'] },
   comparison: { title: 'genome comparison experiments', format: 'phage-explorer-analysis', methods: ['genome-comparison'] },
+  'signature-pca': { title: 'genomic signature PCA experiments', format: 'phage-explorer-analysis', methods: ['sequence-genomic-signature-pca'] },
   phylogeny: { title: 'phylogeny experiments', format: 'phage-explorer-analysis', methods: ['aligned-dna-neighbor-joining', 'explicit-outgroup-rooted-nj'] },
   temporal: { title: 'temporal diagnostic experiments', format: 'phage-explorer-analysis', methods: ['fixed-root-temporal-signal', 'rooted-nj-temporal-signal'] },
   'strict-clock': { title: 'strict-clock experiments', format: 'phage-explorer-analysis', methods: ['fixed-root-strict-clock-dating', 'rooted-nj-strict-clock-dating'] },

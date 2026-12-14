@@ -29,6 +29,7 @@ import { gpuCompute } from './gpu/GPUCompute';
 import { getWasmCompute, getWasmComputeVariant } from '../lib/wasm-loader';
 import { createWorkerAnalysisRecord } from './analysis-evidence';
 import { resolveGCSkewOptions } from '../../../core/src/analysis/gc-skew';
+import { createGenomicSignatureExperiment, replayGenomicSignatureExperiment } from '../../../core/src/analysis/genomic-signature-experiment';
 import type {
   AnalysisRequest,
   AnalysisResult,
@@ -1206,6 +1207,8 @@ const workerAPI: SharedAnalysisWorkerAPI = {
 
   computeKmerVector: computeKmerVectorImpl,
   computeGenomicSignaturePca: computeGenomicSignaturePcaImpl,
+  createGenomicSignatureExperiment,
+  replayGenomicSignatureExperiment,
   computeBiasDecomposition: computeBiasDecompositionImpl,
   computePhasePortrait: computePhasePortraitImpl,
 

@@ -1,6 +1,8 @@
 import { afterAll, beforeAll, describe, expect, it } from 'bun:test';
 import * as Comlink from 'comlink';
 import { computePhasePortrait, performPCA } from '@phage-explorer/core';
+import { createGenomicSignatureExperiment } from '../../../core/src/analysis/genomic-signature-experiment';
+import { serializeAnalysisRecord } from '../../../core/src/analysis-result';
 import type { SharedAnalysisWorkerAPI } from './types';
 
 let worker: Worker, api: Comlink.Remote<SharedAnalysisWorkerAPI>;
@@ -11,6 +13,19 @@ beforeAll(() => {
 afterAll(() => { api?.[Comlink.releaseProxy](); worker?.terminate(); });
 
 describe('PCA analysis worker numerical contract', () => {
+  it('recomputes a complete sequence-backed experiment across the worker boundary without a repository', async () => {
+    const sources = ['AAAATTTT', 'CCCCGGGG', 'ACGTACGT', 'NNNN'].map((sequence, id) => ({
+      id, name: `Private ${id}`, accession: null, source: 'local' as const, sequence,
+    }));
+    const expected = await createGenomicSignatureExperiment(sources, { k: 2, includeReverseComplement: true });
+    const computed = await api.createGenomicSignatureExperiment(sources, { k: 2, includeReverseComplement: true });
+    expect(computed).toEqual(expected);
+    const reopened = await api.replayGenomicSignatureExperiment(serializeAnalysisRecord(computed.record));
+    expect(reopened).toEqual(expected);
+    expect(reopened.result!.mean).toBeInstanceOf(Float32Array);
+    expect(reopened.excludedPhageIds).toEqual([3]);
+  });
+
   it('keeps a rank-one genomic signature on one axis after transport and backend initialization', async () => {
     // Replicated frequency rows exceed the optional-native matrix threshold.
     // Four nonzero entries are padded to 256 features; the only contrast has

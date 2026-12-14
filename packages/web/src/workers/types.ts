@@ -29,6 +29,7 @@ import type {
   AnalysisRecord,
 } from '@phage-explorer/core';
 import type { ComparisonGenomeInput, GenomeComparisonExperiment, GenomeComparisonOptions, SequenceDiffResult } from '@phage-explorer/comparison';
+import type { GenomicSignatureSource, GenomicSignatureOptions, GenomicSignatureExperiment } from '../../../core/src/analysis/genomic-signature-experiment';
 
 // Re-export simulation types
 export type {
@@ -415,6 +416,8 @@ export interface AnalysisWorkerAPI {
   // PCA-family compute off main thread
   computeKmerVector(request: KmerVectorRequest): Promise<KmerVector>;
   computeGenomicSignaturePca(request: GenomicSignaturePcaRequest): Promise<PCAResult | null>;
+  createGenomicSignatureExperiment(sources: GenomicSignatureSource[], options?: Partial<GenomicSignatureOptions>): Promise<GenomicSignatureExperiment>;
+  replayGenomicSignatureExperiment(content: string): Promise<GenomicSignatureExperiment>;
   computeBiasDecomposition(request: BiasDecompositionRequest): Promise<BiasDecompositionWorkerResult | null>;
   computePhasePortrait(request: PhasePortraitRequest): Promise<PhasePortraitResult | null>;
 }
