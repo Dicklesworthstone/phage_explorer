@@ -47,6 +47,12 @@ export async function replayAnalysisRecord(
     const { replaySignatureNeighborhoodRecord, exportSignatureNeighborhoodTsv } = await import('./analysis/pca');
     fresh = await replaySignatureNeighborhoodRecord(content);
     table = exportSignatureNeighborhoodTsv;
+  } else if (saved.method.id === 'sequence-genomic-signature-pca') {
+    const { replayGenomicSignatureExperiment, exportGenomicSignatureTsv, exportGenomicSignatureFasta } = await import('./analysis/genomic-signature-experiment');
+    const experiment = await replayGenomicSignatureExperiment(content);
+    fresh = experiment.record;
+    table = () => exportGenomicSignatureTsv(experiment);
+    fasta = () => exportGenomicSignatureFasta(experiment);
   } else if (saved.method.id === 'genbank-codon-reference') {
     const { replayCodonReferenceCorpus } = await import('./analysis/codon-reference-corpus');
     fresh = (await replayCodonReferenceCorpus(content)).record;
