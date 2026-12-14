@@ -3,16 +3,22 @@
  * Hellinger coordinates are square roots of sample-relative abundances.
  * Anderson (2001), doi:10.1111/j.1442-9993.2001.01070.pp.x, equations 1–3:
  * partition squared distances into total/within/among-group sums of squares.
- * No imputation, pseudocount, ordination, or absolute-abundance interpretation.
+ * Optional centered, unscaled PCA of these Hellinger coordinates describes
+ * sample geometry. No imputation, pseudocount, or absolute-abundance inference.
  */
 import { analysisJson, createAnalysisRecord, parseAnalysisRecord, serializeAnalysisRecord, type AnalysisRecord } from '../analysis-result';
 import { describeAbundanceMissingness, validateAbundanceDataset, type AbundanceDataset,
   type AbundanceMissingness } from './abundance';
 import { createSeededRng } from './metagenomic-niche';
+import { computeMatrixPCA } from './pca';
 
 export const ABUNDANCE_COMPARISON_METHOD = {
   id: 'abundance-community-permanova', version: '1',
   implementation: 'Complete nonempty samples; sample-relative Bray–Curtis and Hellinger distances; optional one-way Hellinger PERMANOVA with exact or seeded group-label permutations',
+} as const;
+export const ABUNDANCE_COMPARISON_ORDINATION_METHOD = {
+  id: ABUNDANCE_COMPARISON_METHOD.id, version: '2',
+  implementation: ABUNDANCE_COMPARISON_METHOD.implementation + '; explicit Hellinger ordination by centered unscaled sample covariance, deterministic Float64 Jacobi PCA, complete sample scores and taxon loadings',
 } as const;
 export const ABUNDANCE_COMPARISON_LIMITS = { samples: 200, pairOperations: 20_000_000 } as const;
 export interface AbundanceComparisonOptions {
@@ -20,6 +26,37 @@ export interface AbundanceComparisonOptions {
   permutationBlock: string | null;
   permutations: number;
   seed: number;
+  /** Both declarations are required together. Omission preserves method v1. */
+  ordinationDimensions?: 2 | 3;
+  ordinationMetric?: 'hellinger';
+}
+export interface AbundanceHellingerOrdination {
+  metric: 'hellinger';
+  dimensions: 2 | 3;
+  status: 'estimated' | 'no-variation';
+  transformation: 'square-root-sample-relative-abundance';
+  scaling: 'none';
+  covarianceDivisor: number;
+  solver: { backend: 'typescript-jacobi-f64'; maxIterations: number; tolerance: number };
+  sampleOrder: string[];
+  featureOrder: string[];
+  /** Sample-major scores; all requested axes are present, including zero axes. */
+  coordinates: number[][];
+  /** Axis-major coefficients, in featureOrder. No taxon standardization. */
+  loadings: number[][];
+  mean: number[];
+  /** Eigenvalues of sample covariance, divided by sample count minus one. */
+  eigenvalues: number[];
+  axisInertia: number[];
+  /** Fractions of total centered Hellinger inertia; null when it is zero. */
+  explainedInertia: Array<number | null>;
+  totalInertia: number;
+  residualInertia: number;
+  /** Positive axes among those requested, not a claim about the full rank. */
+  positiveAxes: number;
+}
+export function abundanceComparisonMethod(options: AbundanceComparisonOptions): typeof ABUNDANCE_COMPARISON_METHOD | typeof ABUNDANCE_COMPARISON_ORDINATION_METHOD {
+  return options.ordinationDimensions === undefined ? ABUNDANCE_COMPARISON_METHOD : ABUNDANCE_COMPARISON_ORDINATION_METHOD;
 }
 type Label = string | number;
 export interface AbundanceComparisonResult {
@@ -29,6 +66,8 @@ export interface AbundanceComparisonResult {
   /** Rows are samples; columns are the retained taxa, unlike the source table. */
   relativeAbundance: number[][];
   distances: { brayCurtis: number[][]; hellinger: number[][] };
+  /** Absent from historical v1 results, never silently added during replay. */
+  ordination?: AbundanceHellingerOrdination;
   exclusions: { taxa: string[]; samples: Array<{ id: string; reason: 'incomplete' | 'empty' }> };
   missingness: AbundanceMissingness;
   assignments: Array<{ sample: string; group: Label | null; block: Label | null; distanceToCentroid: number | null }>;
@@ -54,13 +93,18 @@ const REFERENCES = [
   { id: 'bray-curtis', version: 'Bray-Curtis-1957', description: 'doi:10.2307/1942268. Sum absolute coordinate differences divided by sum coordinate totals; applied here to sample-relative abundances.' },
   { id: 'random-permutation-group', version: 'Hemerik-Goeman-2018', description: 'doi:10.1007/s11749-017-0571-1. Exact full label orbit or uniform within-block index permutations with replacement; Monte Carlo p=(extreme+1)/(draws+1).' },
 ];
+const ORDINATION_REFERENCES = [...REFERENCES, {
+  id: 'hellinger-ordination', version: 'Legendre-Gallagher-2001',
+  description: 'doi:10.1007/s004420100716. Centered, unscaled PCA of square-root sample-relative abundances represents Hellinger geometry; axes are descriptive. Covariance eigenvalues times n-1 give inertia, and the untruncated coordinate distances equal Hellinger distances.',
+}];
+const comparisonReferences = (options: AbundanceComparisonOptions) => options.ordinationDimensions === undefined ? REFERENCES : ORDINATION_REFERENCES;
 const object = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v) &&
   (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null);
 const key = (value: Label): string => JSON.stringify([typeof value, value]);
 
 export function resolveAbundanceComparisonOptions(value: unknown = {}): AbundanceComparisonOptions {
-  if (!object(value) || Object.keys(value).some(k => !['groupField', 'permutationBlock', 'permutations', 'seed'].includes(k))) {
-    throw new Error('Community comparison parameters must contain only groupField, permutationBlock, permutations and seed.');
+  if (!object(value) || Object.keys(value).some(k => !['groupField', 'permutationBlock', 'permutations', 'seed', 'ordinationDimensions', 'ordinationMetric'].includes(k))) {
+    throw new Error('Community comparison parameters must contain only groupField, permutationBlock, permutations, seed, ordinationDimensions and ordinationMetric.');
   }
   const result = { groupField: null, permutationBlock: null, permutations: 199, seed: 42, ...value };
   for (const field of ['groupField', 'permutationBlock'] as const) {
@@ -74,7 +118,33 @@ export function resolveAbundanceComparisonOptions(value: unknown = {}): Abundanc
     throw new Error('Community comparisons require 19–999 permutations and a uint32 seed.');
   }
   if (result.permutationBlock !== null && result.groupField === null) throw new Error('Select a grouping field before a permutation block.');
+  if (Object.hasOwn(value, 'ordinationDimensions') || Object.hasOwn(value, 'ordinationMetric')) {
+    if (value.ordinationMetric !== 'hellinger' || value.ordinationDimensions !== 2 && value.ordinationDimensions !== 3) {
+      throw new Error('Ordination requires ordinationMetric: "hellinger" together with ordinationDimensions: 2 or 3. Bray–Curtis ordination is not supported. Omit both to retain distances and the optional group test without ordination.');
+    }
+  }
   return result as AbundanceComparisonOptions;
+}
+
+/** These are the very same retained square-root proportions used for distances.
+ * No second filtering, feature weighting, or sample normalization is allowed. */
+function hellingerOrdination(rows: number[][], samples: string[], taxa: string[], dimensions: 2 | 3): AbundanceHellingerOrdination {
+  const solver = { backend: 'typescript-jacobi-f64' as const, maxIterations: 100, tolerance: 1e-10 };
+  const pca = computeMatrixPCA(rows, { numComponents: dimensions, maxIterations: solver.maxIterations, tolerance: solver.tolerance });
+  const mean = Array.from(pca.mean), covarianceDivisor = samples.length - 1;
+  const loadings = Array.from({ length: dimensions }, (_, axis) => pca.loadings[axis]
+    ? Array.from(pca.loadings[axis]) : Array<number>(taxa.length).fill(0));
+  const eigenvalues = Array.from({ length: dimensions }, (_, axis) => pca.eigenvalues[axis] ?? 0);
+  const coordinates = rows.map(row => loadings.map(loading => row.reduce((score, value, t) => score + (value - mean[t]) * loading[t], 0)));
+  const totalInertia = pca.totalVariance * covarianceDivisor, axisInertia = eigenvalues.map(value => value * covarianceDivisor);
+  return {
+    metric: 'hellinger', dimensions, status: totalInertia === 0 ? 'no-variation' : 'estimated',
+    transformation: 'square-root-sample-relative-abundance', scaling: 'none', covarianceDivisor, solver,
+    sampleOrder: samples.slice(), featureOrder: taxa.slice(), coordinates, loadings, mean, eigenvalues, axisInertia,
+    explainedInertia: axisInertia.map(value => totalInertia === 0 ? null : Math.max(0, Math.min(1, value / totalInertia))),
+    totalInertia, residualInertia: Math.max(0, totalInertia - axisInertia.reduce((sum, value) => sum + value, 0)),
+    positiveAxes: eigenvalues.filter(value => value > 0).length,
+  };
 }
 
 function metadataLabels(dataset: AbundanceDataset, samples: string[], field: string): Label[] {
@@ -221,6 +291,13 @@ export function analyzeAbundanceComparison(input: AbundanceDataset, suppliedOpti
       ] : ['Unrestricted group-label permutations require exchangeable sample units under the null. Correlated, repeated or spatial samples need an appropriate declared design.']),
     ],
   };
+  if (options.ordinationDimensions !== undefined) {
+    result.ordination = hellingerOrdination(coordinates, samples, taxa, options.ordinationDimensions);
+    result.warnings.push(
+      'Ordination represents Hellinger geometry only, not Bray–Curtis. It centers square-root sample-relative abundances without standardizing taxa; covariance uses n-1. Requested axes can omit variation: axis fractions use total inertia and residual inertia is retained.',
+      'Ordination axes are descriptive and depend on the submitted sample and taxon set. Signs are conventional and repeated eigenvalues admit rotated bases. Zero axes contain no resolved variation; no separation or taxon loading establishes a group effect, ecological interaction, or absolute-abundance difference.',
+    );
+  }
   if (groupLabels === null) return result;
   const grouping = partition(groupLabels), sizes = grouping.indices.map(group => group.length);
   for (let g = 0; g < grouping.indices.length; g++) {
@@ -266,20 +343,23 @@ function verifyResult(dataset: AbundanceDataset, supplied: AbundanceComparisonRe
 }
 export async function createAbundanceComparisonRecord(dataset: AbundanceDataset, supplied: AbundanceComparisonResult): Promise<AnalysisRecord> {
   const data = validateAbundanceDataset(dataset), result = verifyResult(data, supplied);
-  const common = { label: 'Sample community distances and optional Hellinger group test', value: analysisJson(result),
+  const common = { label: result.ordination ? 'Sample community distances, Hellinger ordination and optional group test'
+    : 'Sample community distances and optional Hellinger group test', value: analysisJson(result),
     units: 'records' as const, coverage: { available: result.samples.length, total: data.table.samples.length, unit: 'records' as const },
     limitations: result.warnings };
-  return createAnalysisRecord({ method: ABUNDANCE_COMPARISON_METHOD,
+  return createAnalysisRecord({ method: abundanceComparisonMethod(result.options),
     inputs: [{ id: 'abundanceData', accession: null, source: data.source.kind, description: data.source.description, data: analysisJson(data) }],
-    parameters: analysisJson(result.options) as AnalysisRecord['parameters'], seed: result.options.seed, references: REFERENCES,
+    parameters: analysisJson(result.options) as AnalysisRecord['parameters'], seed: result.options.seed, references: comparisonReferences(result.options),
     fields: { comparison: data.source.kind === 'demo' ? { ...common, kind: 'demo', assumptions: ['Explicitly selected synthetic abundance data.'] }
       : { ...common, kind: 'fitted-estimate', fit: { dataInput: 'abundanceData', objective: 'Compare supplied community compositions under the declared one-way group and permutation design.', uncertainty: { kind: 'not-estimated' } } } } });
 }
 export async function replayAbundanceComparison(content: string): Promise<{ dataset: AbundanceDataset; result: AbundanceComparisonResult; record: AnalysisRecord }> {
-  const saved = await parseAnalysisRecord(content, { methodId: ABUNDANCE_COMPARISON_METHOD.id, methodVersion: ABUNDANCE_COMPARISON_METHOD.version });
+  const saved = await parseAnalysisRecord(content, { methodId: ABUNDANCE_COMPARISON_METHOD.id });
   if (saved.inputs.length !== 1 || saved.inputs[0].id !== 'abundanceData') throw new Error('Community comparison requires its exact abundance input.');
+  const options = resolveAbundanceComparisonOptions(saved.parameters);
+  if (saved.method.version !== abundanceComparisonMethod(options).version) throw new Error('Community comparison method version does not match its requested ordination.');
   const dataset = validateAbundanceDataset(saved.inputs[0].data);
-  const result = analyzeAbundanceComparison(dataset, resolveAbundanceComparisonOptions(saved.parameters));
+  const result = analyzeAbundanceComparison(dataset, options);
   const record = await createAbundanceComparisonRecord(dataset, result);
   if (serializeAnalysisRecord(saved) !== serializeAnalysisRecord(record)) throw new Error('Recomputed community comparison differs from the saved method, evidence or result.');
   return { dataset, result, record };
@@ -290,12 +370,14 @@ export async function replayAbundanceComparison(content: string): Promise<{ data
  * numeric cells remain numeric. Empty numerical output means unavailable.
  */
 export function exportAbundanceComparisonTsv(record: AnalysisRecord): string {
-  if (record.method.id !== ABUNDANCE_COMPARISON_METHOD.id || record.method.version !== ABUNDANCE_COMPARISON_METHOD.version ||
+  if (record.method.id !== ABUNDANCE_COMPARISON_METHOD.id || !['1', '2'].includes(record.method.version) ||
       record.inputs.length !== 1 || record.inputs[0].id !== 'abundanceData' || !record.fields.comparison?.value) throw new Error('Unsupported community comparison record.');
   const dataset = validateAbundanceDataset(record.inputs[0].data);
   const result = verifyResult(dataset, record.fields.comparison.value as unknown as AbundanceComparisonResult);
+  const method = abundanceComparisonMethod(result.options);
   if (JSON.stringify(analysisJson(result.options)) !== JSON.stringify(analysisJson(record.parameters)) || record.seed !== result.options.seed ||
-      record.method.implementation !== ABUNDANCE_COMPARISON_METHOD.implementation || JSON.stringify(analysisJson(record.references)) !== JSON.stringify(analysisJson(REFERENCES))) {
+      record.method.version !== method.version || record.method.implementation !== method.implementation ||
+      JSON.stringify(analysisJson(record.references)) !== JSON.stringify(analysisJson(comparisonReferences(result.options)))) {
     throw new Error('Community comparison export contract differs.');
   }
   const text = (value: unknown) => `'${JSON.stringify(value)}`;
@@ -323,5 +405,25 @@ export function exportAbundanceComparisonTsv(record: AnalysisRecord): string {
     lines.push([text(dataset.table.samples[s]), text(dataset.table.taxa[t]), number(dataset.table.counts[t][s])].join('\t'));
   }
   lines.push('sample\tmetadata', ...dataset.metadata.map(row => `${text(row.sampleId)}\t${text(row)}`));
+  if (result.ordination) {
+    const ordination = result.ordination;
+    lines.push('# ordination\t' + text({ metric: ordination.metric, dimensions: ordination.dimensions, status: ordination.status,
+      transformation: ordination.transformation, scaling: ordination.scaling, covarianceDivisor: ordination.covarianceDivisor,
+      solver: ordination.solver, totalInertia: ordination.totalInertia, residualInertia: ordination.residualInertia, positiveAxes: ordination.positiveAxes,
+      sampleOrder: ordination.sampleOrder, featureOrder: ordination.featureOrder }),
+    'ordination_axis\tcovariance_eigenvalue\thellinger_inertia\texplained_inertia_fraction',
+    ...ordination.eigenvalues.map((eigenvalue, axis) => [axis + 1, eigenvalue, ordination.axisInertia[axis], number(ordination.explainedInertia[axis])].join('\t')),
+    'ordination_sample\taxis\thellinger_coordinate\tgroup\tblock');
+    ordination.sampleOrder.forEach((sample, index) => ordination.coordinates[index].forEach((value, axis) => {
+      const assignment = result.assignments[index];
+      lines.push([text(sample), axis + 1, value, text(assignment.group), text(assignment.block)].join('\t'));
+    }));
+    lines.push('ordination_taxon\tmean_square_root_relative_abundance',
+      ...ordination.featureOrder.map((taxon, index) => [text(taxon), ordination.mean[index]].join('\t')),
+      'ordination_axis\ttaxon\tloading');
+    ordination.loadings.forEach((axis, index) => axis.forEach((loading, feature) => {
+      lines.push([index + 1, text(ordination.featureOrder[feature]), loading].join('\t'));
+    }));
+  }
   return lines.join('\n') + '\n';
 }

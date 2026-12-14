@@ -110,6 +110,23 @@ describe('abundance source CLI and standalone worker packaging', () => {
     assert.equal(replay.code, 0, replay.stderr); assert.equal(replay.stdout, result.stdout);
   }, 30000);
 
+  it('computes Hellinger ordination through the real CLI worker and replays every coordinate', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'phage-community-ordination-cli-'));
+    const parameters = join(dir, 'parameters.json');
+    await writeFile(parameters, '{"ordinationMetric":"hellinger","ordinationDimensions":3}', { flag: 'wx' });
+    const result = await run([process.execPath, entry, 'abundance', 'compare', '-', '--params', parameters],
+      dir, 'taxon,S1,S2,S3\nA,1,0,0\nB,0,1,0\nC,0,0,1');
+    assert.equal(result.code, 0, result.stderr);
+    const record = await parseAnalysisRecord(result.stdout), value = record.fields.comparison.value as unknown as AbundanceComparisonResult;
+    assert.equal(record.method.version, '2'); assert.equal(value.ordination!.metric, 'hellinger');
+    assert.deepEqual(value.ordination!.sampleOrder, ['S1', 'S2', 'S3']);
+    assert.deepEqual(value.ordination!.featureOrder, ['A', 'B', 'C']);
+    assert.equal(value.ordination!.positiveAxes, 2);
+    assert.ok(Math.abs(value.ordination!.totalInertia - 2) < 1e-12);
+    const replay = await run([process.execPath, entry, 'abundance', 'replay', '-'], dir, result.stdout);
+    assert.equal(replay.code, 0, replay.stderr); assert.equal(replay.stdout, result.stdout);
+  }, 30000);
+
   it('embeds the worker in a two-stage executable and runs it from a directory with no source files', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'phage-abundance-compiled-'));
     const fixture = join(dir, 'abundance-entry.ts');

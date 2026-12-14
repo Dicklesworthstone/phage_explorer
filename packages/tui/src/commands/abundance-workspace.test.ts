@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { executeAbundanceJob, runAbundanceJob, type readAbundanceFile, AbundanceWorkspace, abundanceTerminalLabel, type AbundanceJob } from './abundance';
 import { createAnalysisRecord, parseAnalysisRecord, serializeAnalysisRecord, type AnalysisJson } from '../../../core/src/analysis-result';
+import type { AbundanceComparisonResult } from '../../../core/src/analysis/abundance-comparison';
 
 const text = 'taxon,S1,S2,S3\nA,1,4,16\nB,16,4,1\n';
 const options = { pseudocount: 0, numNiches: 1, permutations: 19, seed: 0, qvalueThreshold: 1 };
@@ -21,6 +22,26 @@ const localExecutor: typeof runAbundanceJob = (request, _signal, report) => exec
 const virtualRead: typeof readAbundanceFile = async () => text;
 
 describe('interactive terminal abundance workspace', () => {
+  it('accepts Hellinger ordination v2, reopens its exact geometry and preserves it after an invalid metric', async () => {
+    let saved = '';
+    const workspace = new AbundanceWorkspace(localExecutor, async path => path === 'saved.json' ? saved : text);
+    await workspace.load('private.csv');
+    await workspace.compare('{"ordinationMetric":"hellinger","ordinationDimensions":3}');
+    assert.equal(workspace.getSnapshot().error, null);
+    const accepted = workspace.getSnapshot().accepted!, value = accepted.record!.fields.comparison.value as unknown as AbundanceComparisonResult;
+    assert.equal(accepted.record!.method.version, '2');
+    assert.deepEqual(value.ordination!.sampleOrder, ['S1', 'S2', 'S3']);
+    assert.equal(value.ordination!.coordinates.length, 3); assert.equal(value.ordination!.dimensions, 3);
+    assert.match(workspace.getSnapshot().notice!, /Hellinger ordination/);
+    saved = serializeAnalysisRecord(accepted.record!); await workspace.load('saved.json');
+    assert.equal(serializeAnalysisRecord(workspace.getSnapshot().accepted!.record!), saved);
+    assert.match(workspace.getSnapshot().notice!, /Verified community comparison/);
+    const prior = workspace.getSnapshot().accepted;
+    await workspace.compare('{"ordinationMetric":"bray-curtis","ordinationDimensions":2}');
+    assert.match(workspace.getSnapshot().error!, /Ordination requires/);
+    assert.strictEqual(workspace.getSnapshot().accepted, prior);
+    workspace.deactivate();
+  });
   it('compares imported communities, saves/replays their exact result and preserves it after invalid designs', async () => {
     const counts = 'taxon,S1,S2,S3,S4\nA,4,3,1,0\nB,0,1,3,4';
     let saved = '';

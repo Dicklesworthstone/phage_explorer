@@ -12,7 +12,7 @@ const PROMPT_KEYS = new Map<string, Prompt>([['o', 'open'], ['m', 'metadata'], [
 const PROMPTS: Record<Prompt, string> = {
   open: 'Dataset or saved-analysis file', metadata: 'Sample metadata file', parameters: 'Parameter JSON (partial object allowed)',
   'export dataset': 'New dataset export file', 'export analysis': 'New analysis export file',
-  comparison: 'Community parameters JSON: {} for distances, or {"groupField":"habitat","permutationBlock":null,"seed":42}',
+  comparison: 'Community parameters JSON: groupField for a group test; {"ordinationMetric":"hellinger","ordinationDimensions":2} for ordination',
 };
 
 export function AbundanceView({ workspace, initialPath }: { workspace: AbundanceWorkspace; initialPath?: string }): React.ReactElement {
@@ -65,6 +65,13 @@ export function AbundanceView({ workspace, initialPath }: { workspace: Abundance
     `df between=${comparison.test.betweenDf ?? 'unavailable'}; within=${comparison.test.withinDf ?? 'unavailable'}`,
     `Pseudo-F=${number(comparison.test.pseudoF)}; R2=${number(comparison.test.rSquared)}; p=${number(comparison.test.pvalue)}`,
     ...(comparison.permutation ? [`${comparison.permutation.mode}: ${comparison.permutation.used} evaluated / ${comparison.permutation.assignmentsPossible} possible distinct label assignments.`] : []),
+    ...(comparison.ordination ? [
+      `Hellinger ordination: ${comparison.ordination.status}; ${comparison.ordination.positiveAxes} positive / ${comparison.ordination.dimensions} requested axes.`,
+      `Centered square-root relative abundances; no taxon scaling. Total inertia=${number(comparison.ordination.totalInertia)}; residual=${number(comparison.ordination.residualInertia)}.`,
+      'Axes describe Hellinger distances; they do not represent Bray-Curtis geometry or test group separation.',
+      ...comparison.ordination.eigenvalues.map((value, axis) => `H${axis + 1}: covariance eigenvalue=${number(value)}; explained inertia=${number(comparison.ordination!.explainedInertia[axis])}`),
+      ...comparison.ordination.sampleOrder.map((sample, index) => `Ordination ${sample}: ${comparison.ordination!.coordinates[index].map((value, axis) => `H${axis + 1}=${number(value)}`).join('; ')}`),
+    ] : []),
     'Group dispersion can affect inference. Centroid distances are descriptive, not a PERMDISP test.',
     ...comparison.groups.map(group => `Group ${JSON.stringify(group.value)}: n=${group.samples.length}; mean centroid distance=${number(group.meanDistanceToCentroid)}`),
     ...comparison.assignments.map(row => `${row.sample}: group=${JSON.stringify(row.group)}; block=${JSON.stringify(row.block)}; centroid distance=${number(row.distanceToCentroid)}`),

@@ -11,7 +11,7 @@ import {
 } from '../../../core/src/analysis/abundance';
 import { serializeAnalysisRecord, parseAnalysisRecord, type AnalysisRecord } from '../../../core/src/analysis-result';
 import { ABUNDANCE_COMPARISON_METHOD, analyzeAbundanceComparison, createAbundanceComparisonRecord,
-  replayAbundanceComparison, resolveAbundanceComparisonOptions } from '../../../core/src/analysis/abundance-comparison';
+  abundanceComparisonMethod, replayAbundanceComparison, resolveAbundanceComparisonOptions } from '../../../core/src/analysis/abundance-comparison';
 
 export const ABUNDANCE_COMMAND_HELP = `Abundance analysis (local files only; no catalog or network required)
 
@@ -40,6 +40,12 @@ Hellinger PERMANOVA, with at least two samples per group. Add permutationBlock,
 permutations (19–999) and seed as needed. This is a group-label test, separate
 from analyze's taxon-pair correlations. Missing group/block metadata is rejected.
 Group dispersion can affect PERMANOVA; the result is not a causal ecological effect.
+For a sample ordination, add {"ordinationMetric":"hellinger","ordinationDimensions":2}
+(or 3 axes) to compare's parameter file. Both declarations are required together.
+This centers square-root sample-relative abundances without standardizing taxa.
+The record includes every sample coordinate, taxon loading and explained-inertia
+fraction. Bray–Curtis geometry is not represented. Omitting both declarations
+preserves version-1 comparisons; ordination uses method version 2.
 replay recomputes a saved browser/terminal result and rejects differing evidence.
 JSON goes to stdout unless --output names a NEW file. Existing files are never
 replaced. Use '-' for one input stream (INPUT, --metadata or --params).
@@ -414,9 +420,13 @@ export class AbundanceWorkspace {
     if (record.resultId !== result.identity) throw new Error('Worker result identity differs from its record.');
     const dataset = validateAbundanceDataset(record.inputs[0].data);
     if (record.method.id === ABUNDANCE_COMPARISON_METHOD.id) {
-      if (record.method.version !== ABUNDANCE_COMPARISON_METHOD.version) throw new Error('Unsupported community comparison method version.');
+      if (record.method.version !== abundanceComparisonMethod(resolveAbundanceComparisonOptions(record.parameters)).version) {
+        throw new Error('Community comparison method version does not match its requested ordination.');
+      }
       return { accepted: { dataset, record }, options: resolveAbundanceOptions(dataset),
-        notice: result.verified ? 'Verified community comparison: freshly recomputed evidence matches.' : 'Community comparison complete. Press 4 to inspect distances and the group test.' };
+        notice: result.verified ? 'Verified community comparison: freshly recomputed evidence matches.'
+          : record.parameters.ordinationDimensions ? 'Community comparison and Hellinger ordination complete. Press 4 to inspect sample coordinates, inertia and distances.'
+          : 'Community comparison complete. Press 4 to inspect distances and the group test.' };
     }
     if (record.method.id !== 'abundance-clr-nmf') throw new Error('Unsupported abundance analysis method.');
     const options = resolveAbundanceOptions(dataset, record.parameters as Partial<AbundanceOptions>);

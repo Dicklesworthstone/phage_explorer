@@ -1,8 +1,10 @@
 import { describe, it } from 'bun:test';
 import assert from 'node:assert/strict';
 import { analyzeAbundanceComparison, createAbundanceComparisonRecord, replayAbundanceComparison,
-  exportAbundanceComparisonTsv, resolveAbundanceComparisonOptions } from './abundance-comparison';
+  exportAbundanceComparisonTsv, resolveAbundanceComparisonOptions, abundanceComparisonMethod,
+  type AbundanceComparisonResult } from './abundance-comparison';
 import { createAnalysisRecord, serializeAnalysisRecord } from '../analysis-result';
+import { replayAnalysisRecord } from '../analysis-replay';
 import type { AbundanceDataset } from './abundance';
 
 function dataset(rows: Array<Array<number | null>>, labels?: Array<string | number>): AbundanceDataset {
@@ -154,6 +156,142 @@ describe('sample community distances and Hellinger PERMANOVA', () => {
     assert.throws(() => analyzeAbundanceComparison(dataset([[1, 2]])), /2–200/);
     for (const options of [null, [], { unexpected: true }, { seed: -1 }, { seed: NaN }, { permutations: 1000 }, { permutations: 1 }, { groupField: '' }, { groupField: undefined }, { groupField: 2 }]) {
       assert.throws(() => resolveAbundanceComparisonOptions(options));
+    }
+  });
+});
+
+describe('explicit Hellinger community ordination', () => {
+  const ordination = { ordinationDimensions: 3, ordinationMetric: 'hellinger' } as const;
+  it('matches a literal two-community covariance oracle and pads unresolved axes with zero', () => {
+    // X = [[1,0],[0,1]], mean = [.5,.5], covariance = [[.5,-.5],[-.5,.5]].
+    // Eigenvalues are 1 and 0; scores have magnitude sqrt(.5), distance sqrt(2).
+    const result = analyzeAbundanceComparison(dataset([[1, 0], [0, 1]]), ordination), actual = result.ordination!;
+    assert.deepEqual(actual.mean, [.5, .5]); close(actual.eigenvalues[0], 1);
+    assert.deepEqual(actual.eigenvalues.slice(1), [0, 0]); assert.equal(actual.positiveAxes, 1);
+    close(Math.abs(actual.loadings[0][0]), Math.SQRT1_2); close(Math.abs(actual.loadings[0][1]), Math.SQRT1_2);
+    close(actual.loadings[0][0] + actual.loadings[0][1], 0);
+    close(Math.abs(actual.coordinates[0][0]), Math.SQRT1_2); close(actual.coordinates[0][0] + actual.coordinates[1][0], 0);
+    assert.deepEqual(actual.coordinates.map(row => row.slice(1)), [[0, 0], [0, 0]]);
+    assert.deepEqual(actual.loadings.slice(1), [[0, 0], [0, 0]]);
+    close(actual.axisInertia[0], 1); close(actual.totalInertia, 1); close(actual.residualInertia, 0);
+    close(actual.explainedInertia[0], 1); assert.deepEqual(actual.explainedInertia.slice(1), [0, 0]);
+    assert.equal(actual.covarianceDivisor, 1); assert.equal(actual.metric, 'hellinger');
+    assert.equal(actual.scaling, 'none'); assert.equal(actual.solver.backend, 'typescript-jacobi-f64');
+    assert.equal(abundanceComparisonMethod(result.options).version, '2');
+  });
+  it('retains tied eigenspaces and measures omitted inertia against all dimensions', () => {
+    // Four unit communities: centered SS = 3 and all three positive covariance
+    // eigenvalues = 1/3. Two axes retain 2/3 of inertia, not 100% of the plot.
+    const input = dataset([[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]);
+    const partial = analyzeAbundanceComparison(input, { ...ordination, ordinationDimensions: 2 }).ordination!;
+    close(partial.totalInertia, 3); close(partial.residualInertia, 1);
+    partial.eigenvalues.forEach(value => close(value, 1 / 3));
+    partial.axisInertia.forEach(value => close(value, 1)); partial.explainedInertia.forEach(value => close(value, 1 / 3));
+    const full = analyzeAbundanceComparison(input, ordination), actual = full.ordination!;
+    close(actual.totalInertia, full.test.totalSS); close(actual.residualInertia, 0);
+    assert.equal(actual.positiveAxes, 3);
+    for (let i = 0; i < 4; i++) for (let j = 0; j < i; j++) {
+      const distance = Math.hypot(...actual.coordinates[i].map((x, axis) => x - actual.coordinates[j][axis]));
+      close(distance, Math.SQRT2); close(distance, full.distances.hellinger[i][j]);
+    }
+    assert.deepEqual(analyzeAbundanceComparison(input, ordination), full);
+  });
+  it('uses exactly the accepted retained sample/taxon order and observed normalization', () => {
+    const input = dataset([[4, 0, 0], [3, 1, 0], [1, 3, 0], [0, 4, 0], [null, 2, 0], [0, 0, 0]], ['A', 'A', 'B', 'B', 'unobserved', 'empty']);
+    const result = analyzeAbundanceComparison(input, { ...ordination, groupField: 'group' }), actual = result.ordination!;
+    assert.deepEqual(actual.sampleOrder, ['S0', 'S1', 'S2', 'S3']); assert.deepEqual(actual.featureOrder, ['T0', 'T1']);
+    assert.deepEqual(actual.sampleOrder, result.samples); assert.deepEqual(actual.featureOrder, result.taxa);
+    close(actual.totalInertia, result.test.totalSS);
+    const baseline = analyzeAbundanceComparison(input, { groupField: 'group' });
+    assert.deepEqual(result.test, baseline.test); assert.deepEqual(result.distances, baseline.distances);
+    assert.deepEqual(result.permutation, baseline.permutation);
+    for (let i = 0; i < result.samples.length; i++) for (let j = 0; j < i; j++) {
+      close(Math.hypot(...actual.coordinates[i].map((x, axis) => x - actual.coordinates[j][axis])), result.distances.hellinger[i][j]);
+    }
+    const scaled = structuredClone(input); scaled.table.counts = scaled.table.counts.map(row => row.map((value, i) => value === null ? null : value * (i + 1)));
+    assert.deepEqual(analyzeAbundanceComparison(scaled, { ...ordination, groupField: 'group' }).ordination, actual);
+  });
+  it('has an explicit finite no-variation result even when only one observed taxon remains', () => {
+    for (const input of [dataset([[1, 1], [2, 2], [3, 3]]), dataset([[1, 0], [2, 0]])]) {
+      const result = analyzeAbundanceComparison(input, ordination).ordination!;
+      assert.equal(result.status, 'no-variation'); assert.equal(result.totalInertia, 0); assert.equal(result.residualInertia, 0);
+      assert.equal(result.positiveAxes, 0); assert.deepEqual(result.eigenvalues, [0, 0, 0]);
+      assert.deepEqual(result.explainedInertia, [null, null, null]);
+      result.coordinates.forEach(row => assert.deepEqual(row, [0, 0, 0]));
+      assert.ok(!JSON.stringify(result).includes('NaN'));
+    }
+  });
+  it('requires an explicit Hellinger metric and bounded dimensions together', () => {
+    for (const value of [
+      { ordinationDimensions: 2 }, { ordinationMetric: 'hellinger' },
+      { ordinationDimensions: 2, ordinationMetric: 'bray-curtis' },
+      { ordinationDimensions: '2', ordinationMetric: 'hellinger' },
+      { ordinationDimensions: 1, ordinationMetric: 'hellinger' },
+      { ordinationDimensions: 4, ordinationMetric: 'hellinger' },
+      { ordinationDimensions: undefined, ordinationMetric: undefined },
+      { ordinationDimensions: null, ordinationMetric: null },
+    ]) assert.throws(() => resolveAbundanceComparisonOptions(value), /Ordination requires/);
+    assert.deepEqual(resolveAbundanceComparisonOptions(), { groupField: null, permutationBlock: null, permutations: 199, seed: 42 });
+  });
+});
+
+describe('portable Hellinger ordination evidence', () => {
+  const options = { ordinationDimensions: 3, ordinationMetric: 'hellinger', groupField: 'group' } as const;
+  it('preserves a version-1 fingerprint captured before ordination was implemented', async () => {
+    const input: AbundanceDataset = { format: 'phage-explorer-abundance', version: 2, name: 'Legacy Hellinger record', units: 'counts',
+      source: { kind: 'local', description: 'Independent legacy control', reference: null },
+      table: { taxa: ['A', 'B'], samples: ['S1', 'S2'], counts: [[1, 0], [0, 1]] }, metadata: [] };
+    const result = analyzeAbundanceComparison(input), record = await createAbundanceComparisonRecord(input, result);
+    assert.equal(record.method.version, '1'); assert.equal(Object.hasOwn(result, 'ordination'), false);
+    assert.equal(record.cacheKey, '7a55fce5d8f642b61fef377d0926f21ae08903545082caafc6db18cf2c66730b');
+    assert.equal(record.resultId, 'a0310f5f9026ad19e515798f780376ea8f4d4cedc8930c0360b4d8f726984318');
+    assert.equal(serializeAnalysisRecord((await replayAbundanceComparison(serializeAnalysisRecord(record))).record), serializeAnalysisRecord(record));
+    assert.ok(!exportAbundanceComparisonTsv(record).includes('ordination_axis'));
+  });
+  it('replays complete version-2 geometry and exports every coordinate/loading through standalone replay', async () => {
+    const input = fixture(); input.table.samples[0] = '=private'; input.metadata[0].sampleId = '=private';
+    const result = analyzeAbundanceComparison(input, options), record = await createAbundanceComparisonRecord(input, result);
+    const content = serializeAnalysisRecord(record), replay = await replayAbundanceComparison(content);
+    assert.equal(record.method.version, '2'); assert.deepEqual(replay.result, result); assert.equal(serializeAnalysisRecord(replay.record), content);
+    const tsv = exportAbundanceComparisonTsv(record), standalone = await replayAnalysisRecord(content, 'tsv');
+    assert.equal(standalone.exportText, tsv); assert.equal(standalone.record.resultId, record.resultId);
+    const scores = tsv.split('ordination_sample\taxis\thellinger_coordinate\tgroup\tblock\n')[1].split('\nordination_taxon')[0].split('\n');
+    assert.equal(scores.length, 12);
+    assert.ok(scores[0].startsWith('\'"=private"\t1\t')); assert.ok(!tsv.includes('\n=private'));
+    const loadings = tsv.split('ordination_axis\ttaxon\tloading\n')[1].trimEnd().split('\n');
+    assert.equal(loadings.length, 6); assert.ok(tsv.includes('covariance_eigenvalue\thellinger_inertia\texplained_inertia_fraction'));
+    assert.ok(tsv.includes('featureOrder')); assert.ok(tsv.includes('residualInertia'));
+    assert.ok(tsv.includes('Numerical verification')); assert.ok(tsv.includes('original_value'));
+    const zero = dataset([[1], [2]]), zeroRecord = await createAbundanceComparisonRecord(zero,
+      analyzeAbundanceComparison(zero, { ordinationMetric: 'hellinger', ordinationDimensions: 2 }));
+    assert.ok(exportAbundanceComparisonTsv(zeroRecord).includes('1\t0\t0\t\n'));
+  });
+  it('rejects fully rehashed coordinate, loading, metric, source-order, eigenvalue and provenance tampering', async () => {
+    const input = fixture(), result = analyzeAbundanceComparison(input, options), record = await createAbundanceComparisonRecord(input, result);
+    const value = (copy: typeof record) => copy.fields.comparison.value as unknown as AbundanceComparisonResult;
+    for (const mutate of [
+      (copy: typeof record) => { value(copy).ordination!.coordinates[0][0] += .1; },
+      (copy: typeof record) => { value(copy).ordination!.loadings[0][0] += .1; },
+      (copy: typeof record) => { value(copy).ordination!.mean[0] += .1; },
+      (copy: typeof record) => { value(copy).ordination!.eigenvalues[0] += .1; },
+      (copy: typeof record) => { value(copy).ordination!.axisInertia[0] += .1; },
+      (copy: typeof record) => { value(copy).ordination!.explainedInertia[0] = .999; },
+      (copy: typeof record) => { value(copy).ordination!.sampleOrder.reverse(); },
+      (copy: typeof record) => { value(copy).ordination!.featureOrder.reverse(); },
+      (copy: typeof record) => { value(copy).ordination!.residualInertia += .1; },
+      (copy: typeof record) => { value(copy).ordination!.solver.tolerance = .01; },
+      (copy: typeof record) => { (value(copy).ordination as unknown as { metric: string }).metric = 'bray-curtis'; },
+      (copy: typeof record) => { copy.parameters.ordinationMetric = 'bray-curtis'; },
+      (copy: typeof record) => { copy.parameters.ordinationDimensions = 2; },
+      (copy: typeof record) => { copy.method.version = '1'; },
+      (copy: typeof record) => { copy.references.at(-1)!.description = 'forged geometry'; },
+      (copy: typeof record) => { (copy.inputs[0].data as unknown as AbundanceDataset).metadata[0].group = 'changed'; },
+      (copy: typeof record) => { delete value(copy).ordination; },
+    ]) {
+      const copy = structuredClone(record); mutate(copy);
+      const forged = await createAnalysisRecord(copy);
+      await assert.rejects(replayAbundanceComparison(serializeAnalysisRecord(forged)));
+      assert.throws(() => exportAbundanceComparisonTsv(forged));
     }
   });
 });
