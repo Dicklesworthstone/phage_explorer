@@ -5,7 +5,7 @@ import { open } from 'node:fs/promises';
 import { basename } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { createHash } from 'node:crypto';
-import { COMMAND_LIMITS, parseCommandTape, parseCommandPlan, commandValuesEqual, type CommandPlan } from '../packages/core/src/command-session';
+import { COMMAND_LIMITS, parseCommandTape, parseCommandPlan, serializeCommandPlan, commandValuesEqual, type CommandPlan } from '../packages/core/src/command-session';
 import { analysisJson, parseAnalysisRecord, serializeAnalysisRecord } from '../packages/core/src/analysis-result';
 import { WORKFLOW_RESULTS_LIMITS, parseWorkflowResults, workflowResultIndex, type WorkflowResults } from '../packages/core/src/workflow-results';
 import { resolveGCSkewOptions } from '../packages/core/src/analysis/gc-skew';
@@ -63,6 +63,8 @@ bun run workflow analyze-excision --input integrated-locus.json [--flank 50]
 bun run workflow inspect --input workflow.json [--timeout-ms 300000]
 bun run workflow record --input plan.json --output NEW_WORKFLOW.json
   [--results] [--timeout-ms 300000] [--progress]
+bun run workflow rebind-plan --input plan.json --name "New sample recipe"
+  --bindings source-map.json --output NEW_PLAN.json [--timeout-ms 300000]
 bun run workflow replay --input workflow.json [--repetitions 1] [--output analysis.json]
   [--results] [--timeout-ms 300000] [--progress]
 bun run workflow replay-results --input complete-results.json [--output NEW_RESULTS.json]
@@ -286,6 +288,16 @@ Comparison-budget exhaustion fails the job. These are not maximal repeat familie
 or biological structure predictions. Neither new method changes the input bases.
 
 inspect reparses embedded inputs and reports action support; no analyses run.
+rebind-plan creates a separately named, UNEXECUTED plan using sources already
+captured in its bundle. --bindings is a JSON array of objects containing exactly
+fromContentId and toContentId. Bindings apply simultaneously and must be one-to-one.
+Append new genomes to the editable plan first. Whole-genome methods, comparisons,
+mosaic panels and pangenome cohorts retain their settings and explicit references.
+Selected CDS, RNA intervals and nondefault saved views require explicit edits;
+they are never transferred by matching a numeric feature ID or position. Recorded
+tapes are rejected: make an editable copy first. Original inputs, recordings and
+results remain unchanged. Only record computes a new numerical baseline.
+
 record creates a NEW recording from a version-1 phage-explorer-command-plan.
 Plans contain name, context: {bundle: ORIGINAL_GENOME_BUNDLE_JSON}, and ordered
 commands with only actionId and parameters. Use the existing canonical action IDs
@@ -515,6 +527,7 @@ export type WorkflowCommand = { type: 'help' } | { type: 'list-enzymes' } | { ty
   { type: 'fit-pfu-growth'; input: string; output?: string; outputFormat: 'json' | 'tsv'; timeoutMs: number } |
   { type: 'fit-stability'; input: string; output?: string; outputFormat: 'json' | 'tsv'; timeoutMs: number } |
   { type: 'record'; input: string; output: string; timeoutMs: number; progress: boolean; allResults?: boolean } |
+  { type: 'rebind-plan'; input: string; output: string; name: string; bindings: string; timeoutMs: number } |
   { type: 'replay-results'; input: string; output?: string; timeoutMs: number; progress: boolean } |
   { type: 'inspect-results'; input: string; timeoutMs: number } |
   { type: 'extract-result'; input: string; output: string; execution: number; timeoutMs: number } |
@@ -538,10 +551,11 @@ export function parseWorkflowCommand(args: readonly string[]): WorkflowCommand {
     throw new Error('Use growth-template with no options or exactly --version 1|2.');
   }
   const [type, ...rest] = args;
-  if (type !== 'inspect' && type !== 'record' && type !== 'replay' && type !== 'replay-results' && type !== 'inspect-results' && type !== 'extract-result' && type !== 'replay-experiment' && type !== 'inspect-genomes' && type !== 'analyze-experiment' && type !== 'inspect-mosaic' && type !== 'analyze-mosaic' && type !== 'inspect-protein-reference' && type !== 'analyze-protein-structure' && type !== 'fit-growth' && type !== 'fit-pfu-growth' && type !== 'fit-stability' && type !== 'inspect-rna' && type !== 'analyze-rna' && type !== 'analyze-attachment' && type !== 'analyze-excision') {
+  if (type !== 'inspect' && type !== 'record' && type !== 'rebind-plan' && type !== 'replay' && type !== 'replay-results' && type !== 'inspect-results' && type !== 'extract-result' && type !== 'replay-experiment' && type !== 'inspect-genomes' && type !== 'analyze-experiment' && type !== 'inspect-mosaic' && type !== 'analyze-mosaic' && type !== 'inspect-protein-reference' && type !== 'analyze-protein-structure' && type !== 'fit-growth' && type !== 'fit-pfu-growth' && type !== 'fit-stability' && type !== 'inspect-rna' && type !== 'analyze-rna' && type !== 'analyze-attachment' && type !== 'analyze-excision') {
     throw new Error('Choose record, inspect, replay, replay-results, inspect-results, extract-result, replay-experiment, inspect-genomes, analyze-experiment, inspect-mosaic, analyze-mosaic, inspect-protein-reference, analyze-protein-structure, fit-growth, fit-pfu-growth, fit-stability, inspect-rna, analyze-rna, analyze-attachment or analyze-excision; see --help.');
   }
-  const allowed = type === 'extract-result' ? ['--input', '--output', '--execution', '--timeout-ms']
+  const allowed = type === 'rebind-plan' ? ['--input', '--output', '--name', '--bindings', '--timeout-ms']
+    : type === 'extract-result' ? ['--input', '--output', '--execution', '--timeout-ms']
     : type === 'analyze-attachment' || type === 'analyze-excision' ? ['--input', '--flank', '--output', '--format', '--timeout-ms']
     : type === 'inspect-rna' ? ['--input', '--record', '--gene', '--timeout-ms']
     : type === 'analyze-rna' ? ['--input', '--record', '--gene', '--start', '--end', '--strand', '--window', '--step', '--min-loop', '--wobble', '--synonymous', '--output', '--format', '--timeout-ms']
@@ -572,6 +586,12 @@ export function parseWorkflowCommand(args: readonly string[]): WorkflowCommand {
     return Number(value);
   };
   const timeoutMs = integer('--timeout-ms', 300000, 3600000);
+  if (type === 'rebind-plan') {
+    const output = values.get('--output'), name = values.get('--name'), bindings = values.get('--bindings');
+    if (!output || !name || !bindings) throw new Error('rebind-plan requires --name NEW_NAME, --bindings SOURCE_MAP.json and --output NEW_PLAN.json.');
+    if (name.length > 120) throw new Error('The new recipe name must contain 1–120 printable characters.');
+    return { type, input, output, name, bindings, timeoutMs };
+  }
   if (allResults && !values.has('--output')) throw new Error('--results requires --output NEW_RESULTS.json.');
   if (type === 'replay-results') return { type, input, timeoutMs, progress,
     ...(values.has('--output') ? { output: values.get('--output')! } : {}) };
@@ -1296,6 +1316,23 @@ export async function executeWorkflowCommand(command: Exclude<WorkflowCommand, {
     const content = genomeInput ? await readGenomeInput(command.input, signal)
       : await readInput(command.input, signal, attachmentInput ? ATTACHMENT_LIMITS.inputBytes : command.type === 'fit-stability' ? INACTIVATION_LIMITS.bytes : proteinInput ? PROTEIN_STRUCTURE_LIMITS.referenceBytes
         : archiveInput ? WORKFLOW_RESULTS_LIMITS.bytes : COMMAND_LIMITS.bytes, command.type === 'replay-experiment');
+    if (command.type === 'rebind-plan') {
+      const mappingText = await readInput(command.bindings, signal, 64 * 1024);
+      const { rebindResearchPlan } = await import('../packages/tui/src/research-replay');
+      const { loadTerminalGenomeBundle } = await import('../packages/tui/src/local-genome-session');
+      abort(signal);
+      const rebound = await rebindResearchPlan(content, command.name, JSON.parse(mappingText), {
+        signal, parseBundle: loadTerminalGenomeBundle,
+      });
+      const planText = serializeCommandPlan(rebound.plan);
+      abort(signal);
+      await writeNewOutput(command.output, planText, signal);
+      return { format: 'phage-explorer-plan-rebinding', version: 1, headless: true,
+        name: rebound.plan.name, originalPlanSha256: createHash('sha256').update(content).digest('hex'),
+        planSha256: createHash('sha256').update(planText).digest('hex'), bindings: rebound.bindings,
+        changedSteps: rebound.changedStepIndices.map(index => index + 1), commands: rebound.plan.commands.length,
+        interpretation: 'Saved a new unexecuted recipe with explicitly selected captured sources. Original inputs and reference bytes are retained; no commands ran and no numerical results were verified.' };
+    }
     const request: TerminalResearchRequest = command.type === 'inspect' || command.type === 'inspect-genomes' || command.type === 'inspect-mosaic' || command.type === 'inspect-protein-reference' || command.type === 'replay-results' || command.type === 'inspect-results' || command.type === 'fit-growth' || command.type === 'fit-pfu-growth' || command.type === 'fit-stability' ? { type: command.type, content }
       : command.type === 'analyze-attachment' || command.type === 'analyze-excision' ? { type: command.type, content, options: command.options }
       : command.type === 'inspect-rna' ? { type: 'inspect-rna', content, contentId: command.contentId, geneId: command.geneId }

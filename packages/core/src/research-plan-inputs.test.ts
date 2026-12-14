@@ -2,7 +2,7 @@ import { describe, it } from 'bun:test';
 import assert from 'node:assert/strict';
 import { exportLocalGenomeBundle, importLocalGenomes, type GenomeImportResult } from './genome-import';
 import { serializeCommandPlan, type CommandPlan } from './command-session';
-import { extendResearchPlanInputs } from './research-plan-inputs';
+import { extendResearchPlanInputs, rebindResearchPlanInputs, type ResearchPlanCommandRebinder } from './research-plan-inputs';
 
 async function source(name: string, text: string) {
   const parsed = await importLocalGenomes({ name, text });
@@ -95,5 +95,63 @@ describe('research plan input extension', () => {
     const options = { allowAccessionCollisions: false };
     const changed = extendResearchPlanInputs(initial, second.bundle, options); options.allowAccessionCollisions = true;
     await assert.rejects(changed, /Explicitly allow/);
+  });
+});
+
+describe('research recipe source integrity', () => {
+  const rebind: ResearchPlanCommandRebinder = (command, replace) => {
+    const parameters = command.parameters as { contentId: string; referenceText: string };
+    return { ...command, parameters: { ...parameters, contentId: replace(parameters.contentId) } };
+  };
+  async function recipe() {
+    const captured = await source('private originals.fa', '\uFEFF>A\r\nAAAACCCCTTTT\r\n>B\r\nGGGGTTTTCCCC\r\n>C\r\nACGTACGTACGT\r\n');
+    const ids = captured.genomes.map(genome => genome.phage.localGenome!.contentId);
+    const initial = plan(captured.bundle);
+    initial.commands = [{ actionId: 'overlay.gcSkew', parameters: { contentId: ids[0], referenceText: `retain exact ${ids[0]} evidence` } }];
+    return { captured, ids, initial, content: serializeCommandPlan(initial) };
+  }
+  it('preserves complete original bytes and opaque references in a separately named draft', async () => {
+    const f = await recipe();
+    const output = await rebindResearchPlanInputs(f.content, 'New sample', [{ fromContentId: f.ids[0], toContentId: f.ids[1] }], rebind);
+    assert.deepEqual(output.plan.context, f.initial.context);
+    assert.deepEqual(output.changedStepIndices, [0]);
+    assert.deepEqual(output.plan.commands[0].parameters, { contentId: f.ids[1], referenceText: `retain exact ${f.ids[0]} evidence` });
+    assert.equal(serializeCommandPlan(f.initial), f.content);
+    assert.equal(Object.hasOwn(output.plan.commands[0], 'expected'), false);
+  });
+  it('applies swaps simultaneously and rejects partial collapse onto an unchanged recipe source', async () => {
+    const f = await recipe();
+    f.initial.commands.push({ actionId: 'overlay.gcSkew', parameters: { contentId: f.ids[1], referenceText: 'separate' } });
+    const content = serializeCommandPlan(f.initial);
+    const output = await rebindResearchPlanInputs(content, 'Swapped controls', [
+      { fromContentId: f.ids[0], toContentId: f.ids[1] }, { fromContentId: f.ids[1], toContentId: f.ids[0] },
+    ], rebind);
+    assert.deepEqual(output.plan.commands.map(command => (command.parameters as { contentId: string }).contentId), [f.ids[1], f.ids[0]]);
+    await assert.rejects(rebindResearchPlanInputs(content, 'Collapsed', [{ fromContentId: f.ids[0], toContentId: f.ids[1] }], rebind), /collapse distinct/);
+  });
+  it('refuses ambiguous, absent, unused and unchanged bindings before producing a draft', async () => {
+    const f = await recipe(), valid = { fromContentId: f.ids[0], toContentId: f.ids[1] };
+    for (const bindings of [[], [valid, valid], [valid, { fromContentId: f.ids[2], toContentId: f.ids[1] }],
+      [{ fromContentId: f.ids[0], toContentId: f.ids[0] }], [{ fromContentId: f.ids[0], toContentId: 'f'.repeat(64) }],
+      [{ fromContentId: f.ids[2], toContentId: f.ids[1] }]]) {
+      await assert.rejects(rebindResearchPlanInputs(f.content, 'Invalid mapping', bindings, rebind));
+    }
+    await assert.rejects(rebindResearchPlanInputs(f.content, f.initial.name, [valid], rebind), /different name/);
+    await assert.rejects(rebindResearchPlanInputs(JSON.stringify({ ...f.initial, format: 'phage-explorer-commands',
+      commands: f.initial.commands.map(command => ({ ...command, expected: null })) }), 'Tape rewrite', [valid], rebind), /Unsupported command plan/);
+    assert.equal(serializeCommandPlan(f.initial), f.content);
+  });
+  it('snapshots mapping choices before parsing and cancels a late parser without returning a draft', async () => {
+    const f = await recipe();
+    let release!: (value: GenomeImportResult) => void;
+    const held = new Promise<GenomeImportResult>(resolve => { release = resolve; });
+    const bindings = [{ fromContentId: f.ids[0], toContentId: f.ids[1] }];
+    const pending = rebindResearchPlanInputs(f.content, 'Snapshot', bindings, rebind, { parseBundle: () => held });
+    bindings[0].toContentId = f.ids[2]; release(f.captured);
+    assert.equal(((await pending).plan.commands[0].parameters as { contentId: string }).contentId, f.ids[1]);
+    const controller = new AbortController();
+    const cancelled = rebindResearchPlanInputs(f.content, 'Cancelled', bindings, rebind,
+      { signal: controller.signal, parseBundle: () => new Promise(() => {}) });
+    controller.abort(); await assert.rejects(cancelled, { name: 'AbortError' });
   });
 });

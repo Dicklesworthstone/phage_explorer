@@ -452,6 +452,91 @@ export function validateResearchView(value: CommandValue): asserts value is unkn
   if (!['dna', 'aa', 'dual'].includes(String(value.viewMode)) || ![0, 1, 2, -1, -2, -3].includes(Number(value.readingFrame)) || typeof value.readingFrame !== 'number') throw new Error('Unsupported sequence view or reading frame.');
   integer(value.scrollPosition, 0, 4999999);
 }
+/** Inspect source-dependent constraints without running a producer. Call after
+ * the canonical action adapters have validated parameter shape. Returned IDs
+ * are actual genome references only; embedded evidence remains opaque here.
+ */
+export function researchCommandSources(ids: ResearchActionIds,
+  command: { actionId: string; parameters: CommandValue }, genomes: readonly LocalGenome[]): string[] {
+  const sources: string[] = [];
+  const source = (id: string): LocalGenome => {
+    const matches = genomes.filter(genome => genome.phage.localGenome?.contentId === id);
+    if (matches.length !== 1) throw new Error('A command source is missing or duplicated in the captured genome bundle.');
+    sources.push(id); return matches[0];
+  };
+  const checkGenes = (genome: LocalGenome, selected: number[] | null, cds = true) => {
+    if (selected?.some(id => !genome.phage.genes.some(gene => gene.id === id && (!cds || gene.type === 'CDS')))) {
+      throw new Error('A selected feature is absent from this exact captured annotation.');
+    }
+  };
+  if (command.actionId === ids.experiment) return sources;
+  if (command.actionId === ids.pangenome || command.actionId === ids.phylogeny) {
+    const phylogeny = command.actionId === ids.phylogeny;
+    const parameters = phylogeny ? (command.parameters as unknown as ResearchPhylogenyParameters).pangenome
+      : command.parameters as unknown as ResearchPangenomeParameters;
+    const selected = parameters.contentIds.map(source);
+    const input = validatePangenomeInput(pangenomeRequestFromLocalGenomes(selected, parameters.contentIds).input);
+    const options = resolveAlignmentGraphOptions(input, parameters.options);
+    const reference = selected.find(genome => `local-${genome.phage.localGenome!.contentId}` === options.referenceId)!;
+    if (phylogeny && reference.sequence.length > PHYLOGENY_LIMITS.sites) {
+      throw new Error(`Phylogeny reference backbones allow at most ${PHYLOGENY_LIMITS.sites} bases.`);
+    }
+    if (options.alignment === 'provided' && selected.some(genome => genome.sequence.length !== reference.sequence.length)) {
+      throw new Error('Using input columns unchanged requires equal captured sequence lengths.');
+    }
+    if (options.normalization === 'circular' && selected.some(genome => genome.phage.localGenome!.topology === 'linear')) {
+      throw new Error('Complete-circle normalization conflicts with a captured linear sequence.');
+    }
+    if (parameters.annotation) {
+      const annotation = source(parameters.annotation.contentId);
+      if (!isAnnotatedGenomeSource(annotation.phage)) throw new Error('Coding consequences require a captured GenBank or GFF3 annotation.');
+      if (annotation.sequence !== reference.sequence) throw new Error('Annotation bases and origin must exactly match the selected reference.');
+      checkGenes(annotation, parameters.annotation.geneIds);
+    }
+    return sources;
+  }
+  if (command.actionId === ids.mosaic) {
+    const parameters = command.parameters as unknown as ResearchMosaicParameters;
+    [parameters.queryContentId, ...parameters.referenceContentIds].forEach(source);
+    researchMosaicDataset(genomes, parameters);
+    return sources;
+  }
+  const parameters = command.parameters as Record<string, CommandValue>;
+  const genome = source(parameters.contentId as string);
+  if (command.actionId === ids.view) {
+    const view = command.parameters as unknown as ResearchView;
+    checkGenes(genome, view.geneId === null ? null : [view.geneId], false);
+    if (view.scrollPosition >= (view.viewMode === 'aa' ? Math.ceil(genome.sequence.length / 3) : genome.sequence.length)) {
+      throw new Error('Saved position lies outside the exact genome view.');
+    }
+  } else if (command.actionId === ids.codons) {
+    const selected = parameters.method === 'reference-cai' ? parameters.geneIds : parameters.geneId === null ? null : [parameters.geneId];
+    checkGenes(genome, selected as number[] | null);
+  } else if (command.actionId === ids.dotPlot) {
+    const comparison = parameters.comparisonContentId === null ? null : source(parameters.comparisonContentId as string);
+    if (Number(parameters.window) > Math.min(genome.sequence.length, comparison?.sequence.length ?? genome.sequence.length)
+      || genome.sequence.length + (comparison?.sequence.length ?? 0) > DOT_PLOT_EXPERIMENT_LIMITS.bases) {
+      throw new Error('The dot-plot window must fit both axes and the total input must not exceed 5,000,000 bases.');
+    }
+  } else if (command.actionId === ids.comparison || command.actionId === ids.synteny) {
+    const comparison = source(parameters.comparisonContentId as string);
+    if (command.actionId === ids.comparison) [genome, comparison].forEach(researchComparisonGenome);
+    else researchSyntenyInput(genome, comparison);
+  } else if (command.actionId === ids.digest) {
+    if (genome.phage.localGenome!.topology !== 'unknown' && genome.phage.localGenome!.topology !== parameters.topology) {
+      throw new Error('Digest topology conflicts with the captured source annotation.');
+    }
+  } else if (command.actionId === ids.repeats) {
+    validateExactRepeatSourceTopology(genome.phage.localGenome!.topology, parameters as unknown as ResolvedExactRepeatOptions);
+  } else if (command.actionId === ids.rna) {
+    researchRNARequest(genome, command.parameters as unknown as ResearchRNAParameters);
+  } else if (command.actionId === ids.spacers) {
+    researchSpacerGenome(genome, parameters.topology as SpacerGenome['topology']);
+  } else if (command.actionId === ids.nonB) {
+    researchNonBRequest(genome, command.parameters as unknown as ResearchNonBParameters);
+  } else if (command.actionId !== ids.gcSkew) throw new Error('This action has no source-aware recipe adapter.');
+  return sources;
+}
 function abort(signal: AbortSignal): void { if (signal.aborted) throw new DOMException('Workflow cancelled.', 'AbortError'); }
 
 /** A cancelled file read cannot keep an import pending or install stale input.

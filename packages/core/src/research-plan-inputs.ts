@@ -3,7 +3,7 @@
  */
 import { analysisJson } from './analysis-result';
 import { commandValuesEqual, parseCommandPlan, serializeCommandPlan, type CommandPlan } from './command-session';
-import { GENOME_IMPORT_LIMITS, importLocalGenomes, type GenomeInput, type GenomeImportResult, type LocalGenomeView } from './genome-import';
+import { GENOME_IMPORT_LIMITS, importLocalGenomes, type GenomeInput, type GenomeImportResult, type LocalGenome, type LocalGenomeView } from './genome-import';
 
 interface Bundle { format: 'phage-explorer-local-genomes'; version: 1; inputs: GenomeInput[]; view?: LocalGenomeView }
 export interface ResearchPlanInputExtension {
@@ -19,6 +19,21 @@ export interface ResearchPlanInputExtensionOptions {
    */
   parseBundle?: (content: string, signal: AbortSignal) => Promise<GenomeImportResult>;
 }
+export interface ResearchPlanSourceBinding { fromContentId: string; toContentId: string }
+export interface ResearchPlanSourceRebinding {
+  plan: CommandPlan;
+  bindings: ResearchPlanSourceBinding[];
+  /** Zero-based positions in the plan, in execution order. */
+  changedStepIndices: number[];
+}
+export type ResearchPlanSourceRebindingOptions = Pick<ResearchPlanInputExtensionOptions, 'signal' | 'parseBundle'>;
+/** Hosts adapt their canonical actions explicitly. Calling replace for every
+ * actual source reference also checks missing sources and cohort collapse.
+ * Reference JSON and arbitrary strings must never be searched or replaced.
+ */
+export type ResearchPlanCommandRebinder = (command: CommandPlan['commands'][number],
+  replace: (contentId: string) => string, genomes: readonly LocalGenome[], signal: AbortSignal)
+  => CommandPlan['commands'][number] | Promise<CommandPlan['commands'][number]>;
 const object = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
 function check(signal: AbortSignal): void {
   if (signal.aborted) throw new DOMException('Plan input extension cancelled.', 'AbortError');
@@ -113,4 +128,82 @@ export async function extendResearchPlanInputs(content: string, incomingBundle: 
     }
   }
   return { plan: updated, added, duplicates };
+}
+
+/** Build a separately named, unexecuted recipe using sources already captured
+ * in this plan. The original bundle remains byte-exact, including its otherwise
+ * unused originals. Bindings apply simultaneously, so swaps never chain.
+ * Canonical action/parameter validation belongs to the host before and after
+ * this operation; source-aware command validation belongs to its rebinder.
+ */
+export async function rebindResearchPlanInputs(content: string, name: string,
+  bindings: readonly ResearchPlanSourceBinding[], rebind: ResearchPlanCommandRebinder,
+  options: ResearchPlanSourceRebindingOptions = {}): Promise<ResearchPlanSourceRebinding> {
+  const signal = options.signal ?? new AbortController().signal;
+  check(signal);
+  const original = parseCommandPlan(content);
+  const renamed = parseCommandPlan(serializeCommandPlan({ ...original, name }));
+  if (renamed.name.trim() === original.name.trim()) throw new Error('Choose a different name for the new, unexecuted recipe.');
+  if (!Array.isArray(bindings) || !bindings.length || bindings.length > GENOME_IMPORT_LIMITS.records) {
+    throw new Error('Supply 1–100 explicit source bindings.');
+  }
+  const mapping = new Map<string, string>(), targets = new Set<string>();
+  for (const binding of bindings) {
+    if (!object(binding) || Object.keys(binding).sort().join('|') !== 'fromContentId|toContentId'
+      || typeof binding.fromContentId !== 'string' || !/^[a-f0-9]{64}$/.test(binding.fromContentId)
+      || typeof binding.toContentId !== 'string' || !/^[a-f0-9]{64}$/.test(binding.toContentId)) {
+      throw new Error('Each binding requires exactly fromContentId and toContentId as complete genome content IDs.');
+    }
+    if (binding.fromContentId === binding.toContentId) throw new Error('A source binding must select a different captured genome.');
+    if (mapping.has(binding.fromContentId) || targets.has(binding.toContentId)) {
+      throw new Error('Source bindings must be one-to-one, with no repeated source or target.');
+    }
+    mapping.set(binding.fromContentId, binding.toContentId); targets.add(binding.toContentId);
+  }
+  const context = original.context;
+  if (!object(context) || Object.keys(context).join('|') !== 'bundle' || typeof context.bundle !== 'string') {
+    throw new Error('Source reuse requires a plan with its complete captured genome bundle.');
+  }
+  bundle(context.bundle);
+  const parse = options.parseBundle ?? ((text: string) => importLocalGenomes({ name: 'workflow-genomes.json', text }));
+  const parsed = await wait(parse(context.bundle, signal), signal);
+  check(signal);
+  const genomes = structuredClone(parsed.genomes), available = new Set(genomes.map(genome => genome.phage.localGenome!.contentId));
+  for (const [from, to] of mapping) {
+    if (!available.has(from)) throw new Error('A source binding refers to an original genome absent from this plan.');
+    if (!available.has(to)) throw new Error('A replacement genome is absent from this plan. Add its complete original input before reusing the recipe.');
+  }
+  const used = new Set<string>(), changedStepIndices: number[] = [];
+  const replace = (id: string): string => {
+    if (!available.has(id)) throw new Error('A command refers to a genome absent from the captured input bundle.');
+    used.add(id); return mapping.get(id) ?? id;
+  };
+  const commands: CommandPlan['commands'] = [];
+  for (const [index, command] of original.commands.entries()) {
+    check(signal);
+    try {
+      const next = await wait(Promise.resolve(rebind(structuredClone(command), replace, genomes, signal)), signal);
+      check(signal);
+      if (next.actionId !== command.actionId) throw new Error('Source reuse cannot change an analysis action.');
+      if (!commandValuesEqual(next, command)) changedStepIndices.push(index);
+      commands.push(next);
+    } catch (cause) {
+      check(signal);
+      throw new Error(`Step ${index + 1} (${command.actionId}): ${cause instanceof Error ? cause.message : String(cause)}`);
+    }
+  }
+  for (const from of mapping.keys()) {
+    if (!used.has(from)) throw new Error('A requested source binding is unused by this recipe. Choose a genome referenced by a command.');
+  }
+  const finalSources = new Set<string>();
+  for (const source of used) {
+    const target = mapping.get(source) ?? source;
+    if (finalSources.has(target)) throw new Error('This binding would collapse distinct recipe sources onto one genome. Map the complete cohort one-to-one.');
+    finalSources.add(target);
+  }
+  if (!changedStepIndices.length) throw new Error('The requested bindings do not change any recipe command.');
+  const plan = parseCommandPlan(serializeCommandPlan({ ...renamed, commands }));
+  check(signal);
+  return { plan, bindings: [...mapping].sort(([a], [b]) => a.localeCompare(b))
+    .map(([fromContentId, toContentId]) => ({ fromContentId, toContentId })), changedStepIndices };
 }

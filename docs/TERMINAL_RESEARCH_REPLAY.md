@@ -130,6 +130,66 @@ writer: destinations must be new, and source files are never overwritten.
 Numerical verification checks reproducibility of the supplied record; source
 attribution remains the author's declaration.
 
+## Reuse an analysis recipe with new samples
+
+`workflow rebind-plan` creates a separately named, **unexecuted** plan by explicitly
+mapping the old genome sources to other genomes captured in that plan. It retains
+the method settings, seeds, embedded reference files and complete original input
+bundle. It does not alter a recorded tape, replace a prior numerical result or
+run any analysis.
+
+First make an editable copy of a recorded workflow in the browser or terminal
+workflow editor. Add the new samples to that draft using **Add imported genomes to
+editable plan** in the browser or **L** in the terminal, and export the plan with
+**P**. Each replacement must already be captured in this plan. The source IDs are
+shown in the browser plan review and can also be obtained with
+`phage-explorer workflow inspect-genomes --input original-samples.fa` for the
+original input files. Accessions alone do not select a genome.
+
+Create a local `source-map.json` array, replacing the placeholders below with the
+complete 64-character content IDs:
+
+```json
+[
+  { "fromContentId": "OLD_CONTENT_ID", "toContentId": "NEW_CONTENT_ID" }
+]
+```
+
+```bash
+phage-explorer workflow rebind-plan --input captured-plan.json \
+  --name "New cohort analysis" --bindings source-map.json --output new-plan.json
+phage-explorer workflow record --input new-plan.json --results --output new-results.json
+phage-explorer workflow replay-results --input new-results.json
+```
+
+The new name must differ from the original. Bindings apply simultaneously, so a
+swap is handled as a swap rather than a sequence of replacements. Different
+recipe sources cannot collapse onto the same genome, including an unchanged
+source already used by another step. Unused bindings fail with a specific error.
+All requested actions and their captured sources are checked before a new file
+is created. Output files must be new; the source plan and mapping file are never
+overwritten. The command's stdout contains names, hashes, bindings and changed
+step numbers, without genome bases or embedded reference contents.
+
+Supported reuse includes whole-genome GC skew, exact repeats, non-B DNA,
+restriction digests, sourced spacer comparisons, all-CDS codon analyses,
+self/pairwise dot plots, complete comparisons, annotation-order synteny, mosaic
+panels and pangenome cohorts with their linked phylogenies. Ordered axes and
+query/reference roles are preserved. Pangenome reference IDs change together with
+their source, and a mapped annotation must still match the reference's exact
+bases and origin. Embedded captured experiments remain byte-exact fixed steps.
+
+Selected CDS IDs, RNA intervals and positioned or framed views are tied to the
+original source and require an explicit step edit. A mapped navigation step must
+be an unselected DNA view at position 0 and frame 0. Codon and mapped pangenome
+annotations must select all CDS rather than a numeric subset. These restrictions
+prevent a feature number or coordinate from silently acquiring a different
+meaning in another genome. The command reports the affected step so it can be
+edited deliberately before retrying. Topology conflicts, incompatible dot-plot
+windows, unequal supplied alignment columns and missing sources likewise fail
+before output. After recording the new plan, replay verifies the new baseline;
+the original recording remains independently replayable against its own inputs.
+
 ## Source checkout examples
 
 ```bash

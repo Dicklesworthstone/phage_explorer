@@ -3,14 +3,16 @@
  * Loading is declarative; replay explicitly uses only the tape's embedded inputs.
  */
 import { ActionIds } from '../../web/src/keyboard/actionRegistry';
-import { ResearchWorkflow, type ResearchView } from '../../web/src/keyboard/ResearchWorkflow';
+import { ResearchWorkflow, researchCommandSources, type ResearchView, type ResearchPangenomeParameters } from '../../web/src/keyboard/ResearchWorkflow';
 import { executePangenomeRequest } from '../../web/src/workers/PangenomeSession';
-import { COMMAND_LIMITS, parseCommandTape, parseCommandPlan, serializeCommandTape, type CommandTape, type CommandPlan } from '../../core/src/command-session';
+import { COMMAND_LIMITS, parseCommandTape, parseCommandPlan, serializeCommandTape, serializeCommandPlan, type CommandTape, type CommandPlan, type CommandValue } from '../../core/src/command-session';
 import { importLocalGenomes, type LocalGenome, type GenomeImportResult } from '../../core/src/genome-import';
 import { createExactRepeatRecord } from '../../core/src/analysis/exact-repeat-pairs';
 import { createGCSkewRecord } from '../../core/src/analysis/gc-skew';
-import type { AnalysisRecord } from '../../core/src/analysis-result';
+import { analysisJson, parseAnalysisRecord, type AnalysisRecord } from '../../core/src/analysis-result';
 import { WorkflowResultCollector, parseWorkflowResults } from '../../core/src/workflow-results';
+import { rebindResearchPlanInputs, type ResearchPlanSourceBinding, type ResearchPlanSourceRebinding,
+  type ResearchPlanSourceRebindingOptions } from '../../core/src/research-plan-inputs';
 
 const IDS = { view: ActionIds.NavGoto, repeats: ActionIds.OverlayRepeats,
   codons: ActionIds.OverlayCodonAdaptation, pangenome: ActionIds.OverlayPangenomeGraph, phylogeny: ActionIds.OverlayPhylodynamics, gcSkew: ActionIds.OverlayGCSkew,
@@ -244,6 +246,68 @@ export function validateResearchPlan(content: string): CommandPlan {
   if (unsupported) throw new Error(`Step ${unsupported.step} (${unsupported.actionId}): ${unsupported.reason}`);
   host(bundle).workflow.load(serializeCommandTape(tape));
   return plan;
+}
+
+/** Explicit source reuse produces a new draft, never another expected result.
+ * Reuse the canonical adapters and source validators on both sides of every
+ * transformation. No analysis, annotation inference or accession matching runs.
+ */
+export async function rebindResearchPlan(content: string, name: string, bindings: readonly ResearchPlanSourceBinding[],
+  options: ResearchPlanSourceRebindingOptions = {}): Promise<ResearchPlanSourceRebinding> {
+  validateResearchPlan(content);
+  const result = await rebindResearchPlanInputs(content, name, bindings, async (command, replace, genomes, signal) => {
+    const referenced = researchCommandSources(IDS, command, genomes);
+    const replacements = new Map(referenced.map(id => [id, replace(id)]));
+    const changed = (id: string) => replacements.get(id) !== id;
+    if (command.actionId === IDS.experiment) {
+      await parseAnalysisRecord((command.parameters as { recordJson: string }).recordJson.replace(/^\uFEFF/, ''));
+      abort(signal); return command;
+    }
+    if (!referenced.some(changed)) return command;
+    const parameters = command.parameters as Record<string, CommandValue>;
+    const map = (id: string): string => replacements.get(id) ?? id;
+    const graph = (old: ResearchPangenomeParameters): ResearchPangenomeParameters => {
+      if (old.annotation && changed(old.annotation.contentId) && old.annotation.geneIds !== null) {
+        throw new Error('Selected pangenome CDS IDs belong to the original annotation. Choose all CDS or explicitly edit the new annotation/CDS selection before source reuse.');
+      }
+      return { ...old, contentIds: old.contentIds.map(map).sort(),
+        options: { ...old.options, referenceId: 'local-' + map(old.options.referenceId.slice('local-'.length)) },
+        annotation: old.annotation ? { ...old.annotation, contentId: map(old.annotation.contentId) } : null };
+    };
+    let updated: CommandValue;
+    if (command.actionId === IDS.pangenome) {
+      updated = analysisJson(graph(command.parameters as unknown as ResearchPangenomeParameters));
+    } else if (command.actionId === IDS.phylogeny) {
+      updated = { ...parameters, pangenome: analysisJson(graph(parameters.pangenome as unknown as ResearchPangenomeParameters)) };
+    } else if (command.actionId === IDS.mosaic) {
+      updated = { ...parameters, queryContentId: map(parameters.queryContentId as string),
+        referenceContentIds: (parameters.referenceContentIds as string[]).map(map).sort() };
+    } else {
+      const sourceChanged = changed(parameters.contentId as string);
+      if (sourceChanged && command.actionId === IDS.view
+        && (parameters.geneId !== null || parameters.scrollPosition !== 0 || parameters.viewMode !== 'dna' || parameters.readingFrame !== 0)) {
+        throw new Error('This saved view contains a source-specific feature, position or reading frame. Use an unselected DNA view at position 0/frame 0, or explicitly edit the replacement view first.');
+      }
+      if (sourceChanged && command.actionId === IDS.rna) {
+        throw new Error('RNA intervals and CDS coordinates belong to their original genome. Explicitly edit the RNA source, interval and CDS selection before reusing other steps.');
+      }
+      if (sourceChanged && command.actionId === IDS.codons
+        && (parameters.method === 'reference-cai' ? parameters.geneIds !== null : parameters.geneId !== null)) {
+        throw new Error('Selected CDS IDs belong to the original annotation. Choose all CDS or explicitly edit the target CDS selection before source reuse.');
+      }
+      updated = { ...parameters, contentId: map(parameters.contentId as string) };
+      if (command.actionId === IDS.dotPlot || command.actionId === IDS.comparison || command.actionId === IDS.synteny) {
+        updated.comparisonContentId = parameters.comparisonContentId === null ? null : map(parameters.comparisonContentId as string);
+      }
+    }
+    const next = { actionId: command.actionId, parameters: updated };
+    // This also rejects repeated cohort members, conflicting topology, short
+    // axes and reference/annotation disagreement before a draft is returned.
+    researchCommandSources(IDS, next, genomes);
+    abort(signal); return next;
+  }, options);
+  validateResearchPlan(serializeCommandPlan(result.plan));
+  return result;
 }
 
 /** Author an ordinary portable tape through the SAME adapters used by replay.
