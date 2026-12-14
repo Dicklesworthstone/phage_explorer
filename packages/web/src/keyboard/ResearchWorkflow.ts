@@ -437,7 +437,8 @@ export function researchGenomicSignatureSources(genomes: readonly LocalGenome[],
     if (matches.length !== 1) throw new Error('Select every PCA cohort member exactly once from the captured genome bundle.');
     const genome = matches[0];
     return { id: genome.phage.id, name: genome.phage.name, accession: genome.phage.accession,
-      source: 'local', sequence: genome.sequence, host: genome.phage.host, family: genome.phage.family, localContentId: id };
+      source: 'local', sequence: genome.sequence, host: genome.phage.host?.trim() ? genome.phage.host : null,
+      family: genome.phage.family?.trim() ? genome.phage.family : null, localContentId: id };
   }));
 }
 /** Bind a worker's result to its exact submitted cohort, without running PCA on

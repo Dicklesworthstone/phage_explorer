@@ -13,6 +13,9 @@ import { PERIODICITY_METHOD, PERIODICITY_LIMITS, resolvePeriodicityOptions, pars
   exportPeriodicityTsv } from '../packages/core/src/analysis/periodicity';
 import { ANNOTATED_CODON_BIAS_LIMITS, parseAnnotatedCodonBiasRecord, exportAnnotatedCodonBiasTsv } from '../packages/core/src/analysis/codon-bias';
 import { resolveExactRepeatOptions } from '../packages/core/src/analysis/exact-repeat-pairs';
+import { GENOMIC_SIGNATURE_METHOD, resolveGenomicSignatureOptions,
+  type GenomicSignatureOptions } from '../packages/core/src/analysis/genomic-signature-experiment';
+import type { PCAResult } from '../packages/core/src/analysis/pca';
 import { decodeGenomeFile, GENOME_IMPORT_LIMITS } from '../packages/core/src/genome-import';
 import { parseRNAInterval, parseRNAStructureRecord, exportRNAStructureTsv } from '../packages/core/src/analysis/rna-structure-experiment';
 import { resolveRNAStructureOptions, RNA_STRUCTURE_LIMITS, type RNAStructureOptions, type RNAStructureAnalysis } from '../packages/core/src/analysis/rna-structure';
@@ -35,6 +38,7 @@ import { ATTACHMENT_LIMITS, ATTACHMENT_RECONSTRUCTION_METHOD, PROPHAGE_EXCISION_
 import { validateTerminalResearchRequest, validateTerminalAnalysis, isTerminalGenomeSummary, terminalAnalysisRequestSha256, terminalAnalysisParametersMatch, terminalSequenceSummary,
   terminalResultsInspection, terminalResultExtraction, terminalMosaicInspection, terminalMosaicRequestSha256, prepareTerminalPeriodicity,
   prepareTerminalAnnotatedCodonBias,
+  prepareTerminalGenomicSignature, terminalGenomicSignatureRequestSha256, terminalGenomicSignatureExport,
   parseTerminalExactRepeatSource, terminalExactRepeatRequestSha256, terminalExactRepeatRecordMatches, terminalHGTRequestSha256,
   terminalProteinReferenceInspection, terminalProteinStructureRequestSha256, prepareTerminalRNA, terminalRNARequestSha256,
   parseTerminalAttachmentInput, terminalAttachmentRequestSha256, terminalAttachmentRecordMatches, terminalAttachmentSummary,
@@ -75,6 +79,13 @@ bun run workflow extract-result --input complete-results.json --execution 2
 bun run workflow replay-experiment --input experiment.json [--output NEW_FILE]
   [--format json|tsv|fasta] [--timeout-ms 300000]
 bun run workflow inspect-genomes --input genomes.fa
+bun run workflow inspect-signature --input cohort.fa [--records CONTENT_ID,...]
+  [--k 4] [--reverse-complement true|false] [--components 3]
+  [--max-iterations 100] [--tolerance 1e-8] [--timeout-ms 300000]
+bun run workflow analyze-signature --input cohort.fa [--records CONTENT_ID,...]
+  [--k 4] [--reverse-complement true|false] [--components 3]
+  [--max-iterations 100] [--tolerance 1e-8] [--output NEW_FILE]
+  [--format json|tsv|matrix|fasta] [--timeout-ms 300000]
 bun run workflow inspect-rna --input genome.gb [--record CONTENT_ID] [--gene CDS_ID]
   [--timeout-ms 300000]
 bun run workflow analyze-rna --input genome.gb --start POSITION --end POSITION --strand +|-
@@ -508,6 +519,9 @@ to stderr. Exit codes: 0 success, 1 failure, 124 timeout, 130 SIGINT, 143 SIGTER
 Exported analysis JSON contains private sequences. No network or shell commands.
 `;
 export type WorkflowCommand = { type: 'help' } | { type: 'list-enzymes' } | { type: 'mosaic-template' } | { type: 'stability-template' } | { type: 'growth-template'; version: 1 | 2 } |
+  { type: 'inspect-signature'; input: string; contentIds: string[] | null; options: GenomicSignatureOptions; timeoutMs: number } |
+  { type: 'analyze-signature'; input: string; contentIds: string[] | null; options: GenomicSignatureOptions;
+    output?: string; outputFormat: 'json' | 'tsv' | 'matrix' | 'fasta'; timeoutMs: number } |
   { type: 'attachment-template' } | { type: 'excision-template' } |
   { type: 'analyze-attachment'; input: string; options: AttachmentOptions; output?: string;
     outputFormat: 'json' | 'fasta'; timeoutMs: number } |
@@ -551,10 +565,12 @@ export function parseWorkflowCommand(args: readonly string[]): WorkflowCommand {
     throw new Error('Use growth-template with no options or exactly --version 1|2.');
   }
   const [type, ...rest] = args;
-  if (type !== 'inspect' && type !== 'record' && type !== 'rebind-plan' && type !== 'replay' && type !== 'replay-results' && type !== 'inspect-results' && type !== 'extract-result' && type !== 'replay-experiment' && type !== 'inspect-genomes' && type !== 'analyze-experiment' && type !== 'inspect-mosaic' && type !== 'analyze-mosaic' && type !== 'inspect-protein-reference' && type !== 'analyze-protein-structure' && type !== 'fit-growth' && type !== 'fit-pfu-growth' && type !== 'fit-stability' && type !== 'inspect-rna' && type !== 'analyze-rna' && type !== 'analyze-attachment' && type !== 'analyze-excision') {
-    throw new Error('Choose record, inspect, replay, replay-results, inspect-results, extract-result, replay-experiment, inspect-genomes, analyze-experiment, inspect-mosaic, analyze-mosaic, inspect-protein-reference, analyze-protein-structure, fit-growth, fit-pfu-growth, fit-stability, inspect-rna, analyze-rna, analyze-attachment or analyze-excision; see --help.');
+  if (type !== 'inspect' && type !== 'record' && type !== 'rebind-plan' && type !== 'replay' && type !== 'replay-results' && type !== 'inspect-results' && type !== 'extract-result' && type !== 'replay-experiment' && type !== 'inspect-genomes' && type !== 'analyze-experiment' && type !== 'inspect-mosaic' && type !== 'analyze-mosaic' && type !== 'inspect-protein-reference' && type !== 'analyze-protein-structure' && type !== 'fit-growth' && type !== 'fit-pfu-growth' && type !== 'fit-stability' && type !== 'inspect-rna' && type !== 'analyze-rna' && type !== 'analyze-attachment' && type !== 'analyze-excision' && type !== 'inspect-signature' && type !== 'analyze-signature') {
+    throw new Error('Choose record, inspect, replay, replay-results, inspect-results, extract-result, replay-experiment, inspect-genomes, analyze-experiment, inspect-mosaic, analyze-mosaic, inspect-protein-reference, analyze-protein-structure, fit-growth, fit-pfu-growth, fit-stability, inspect-rna, analyze-rna, analyze-attachment, analyze-excision, inspect-signature or analyze-signature; see --help.');
   }
   const allowed = type === 'rebind-plan' ? ['--input', '--output', '--name', '--bindings', '--timeout-ms']
+    : type === 'inspect-signature' ? ['--input', '--records', '--k', '--reverse-complement', '--components', '--max-iterations', '--tolerance', '--timeout-ms']
+    : type === 'analyze-signature' ? ['--input', '--records', '--k', '--reverse-complement', '--components', '--max-iterations', '--tolerance', '--output', '--format', '--timeout-ms']
     : type === 'extract-result' ? ['--input', '--output', '--execution', '--timeout-ms']
     : type === 'analyze-attachment' || type === 'analyze-excision' ? ['--input', '--flank', '--output', '--format', '--timeout-ms']
     : type === 'inspect-rna' ? ['--input', '--record', '--gene', '--timeout-ms']
@@ -586,6 +602,24 @@ export function parseWorkflowCommand(args: readonly string[]): WorkflowCommand {
     return Number(value);
   };
   const timeoutMs = integer('--timeout-ms', 300000, 3600000);
+  if (type === 'inspect-signature' || type === 'analyze-signature') {
+    const contentIds = values.has('--records') ? values.get('--records')!.split(',').map(id => id.trim()).sort() : null;
+    if (contentIds !== null && (contentIds.length < 3 || contentIds.length > 256 || new Set(contentIds).size !== contentIds.length
+      || contentIds.some(id => !/^[a-f0-9]{64}$/.test(id)))) throw new Error('--records requires 3–256 distinct complete genome content IDs, separated by commas.');
+    const reverseComplement = values.get('--reverse-complement') ?? 'true';
+    if (reverseComplement !== 'true' && reverseComplement !== 'false') throw new Error('--reverse-complement must be true or false.');
+    const options = resolveGenomicSignatureOptions({ k: integer('--k', 4, 6), includeReverseComplement: reverseComplement === 'true',
+      numComponents: integer('--components', 3, 3), maxIterations: integer('--max-iterations', 100, 1000),
+      tolerance: Number(values.get('--tolerance') ?? '1e-8') });
+    if (type === 'inspect-signature') return { type, input, contentIds, options, timeoutMs };
+    const outputFormat = values.get('--format') ?? 'json';
+    if (outputFormat !== 'json' && outputFormat !== 'tsv' && outputFormat !== 'matrix' && outputFormat !== 'fasta') {
+      throw new Error('--format must be json, tsv, matrix or fasta.');
+    }
+    if (values.has('--format') && !values.has('--output')) throw new Error('--format requires --output NEW_FILE.');
+    return { type, input, contentIds, options, timeoutMs, outputFormat,
+      ...(values.has('--output') ? { output: values.get('--output')! } : {}) };
+  }
   if (type === 'rebind-plan') {
     const output = values.get('--output'), name = values.get('--name'), bindings = values.get('--bindings');
     if (!output || !name || !bindings) throw new Error('rebind-plan requires --name NEW_NAME, --bindings SOURCE_MAP.json and --output NEW_PLAN.json.');
@@ -881,6 +915,8 @@ export async function runTerminalResearchWorker(request: TerminalResearchRequest
   const compositionInput = submitted.type === 'analyze-hgt' ? parseCompositionIslandInput(submitted.content) : null;
   const plan = submitted.type === 'record' ? parseCommandPlan(submitted.content) : null;
   const saved = submitted.type === 'replay-experiment' ? await parseAnalysisRecord(submitted.content.replace(/^\uFEFF/, '')) : null;
+  const signaturePrepared = submitted.type === 'inspect-signature' || submitted.type === 'analyze-signature'
+    ? await prepareTerminalGenomicSignature(submitted, signal) : null;
   const rnaPrepared = submitted.type === 'inspect-rna' || submitted.type === 'analyze-rna' ? await prepareTerminalRNA(submitted, signal) : null;
   const periodicityPrepared = submitted.type === 'analyze-experiment' && submitted.analysis.method === 'periodicity'
     ? await prepareTerminalPeriodicity(submitted, signal) : null;
@@ -997,6 +1033,29 @@ export async function runTerminalResearchWorker(request: TerminalResearchRequest
             }
             finish(value);
           }).catch(cause => finish(undefined, cause));
+        }
+        else if (value?.type === 'signature-inspected' && submitted.type === 'inspect-signature' && signaturePrepared
+          && commandValuesEqual(value.report, signaturePrepared.inspection)) finish(value);
+        else if (value?.type === 'signature-analyzed' && submitted.type === 'analyze-signature' && signaturePrepared
+          && value.inputFileSha256 === tapeSha256 && value.requestSha256 === terminalGenomicSignatureRequestSha256(submitted)
+          && typeof value.recordJson === 'string' && new TextEncoder().encode(value.recordJson).length <= COMMAND_LIMITS.bytes
+          && (submitted.outputFormat === 'none' ? value.exportText === null
+            : typeof value.exportText === 'string' && value.exportText.length > 0 && new TextEncoder().encode(value.exportText).length <= COMMAND_LIMITS.bytes
+              && (submitted.outputFormat !== 'json' || value.exportText === value.recordJson))) {
+          validating = true;
+          void parseAnalysisRecord(value.recordJson, { methodId: GENOMIC_SIGNATURE_METHOD.id, methodVersion: GENOMIC_SIGNATURE_METHOD.version })
+            .then(async record => {
+              abort(signal);
+              const { researchGenomicSignatureRecordMatches } = await import('../packages/web/src/keyboard/ResearchWorkflow');
+              abort(signal);
+              if (!researchGenomicSignatureRecordMatches(record, signaturePrepared.sources, submitted.options)) {
+                throw new Error('Genomic signature output differs from the exact selected cohort, source metadata or effective settings.');
+              }
+              if (terminalGenomicSignatureExport(record, signaturePrepared.sources, submitted.options, submitted.outputFormat) !== value.exportText) {
+                throw new Error('Genomic signature export differs from its complete worker record.');
+              }
+              finish(value);
+            }).catch(cause => finish(undefined, cause));
         }
         else if (value?.type === 'rna-analyzed' && submitted.type === 'analyze-rna' && rnaPrepared?.analysisRequest
           && value.inputFileSha256 === tapeSha256 && value.requestSha256 === terminalRNARequestSha256(submitted)
@@ -1312,7 +1371,8 @@ export async function executeWorkflowCommand(command: Exclude<WorkflowCommand, {
     const proteinInput = command.type === 'inspect-protein-reference' || command.type === 'analyze-protein-structure';
     const attachmentInput = command.type === 'analyze-attachment' || command.type === 'analyze-excision';
     const genomeInput = command.type === 'inspect-genomes' || command.type === 'analyze-experiment'
-      || command.type === 'inspect-rna' || command.type === 'analyze-rna';
+      || command.type === 'inspect-rna' || command.type === 'analyze-rna'
+      || command.type === 'inspect-signature' || command.type === 'analyze-signature';
     const content = genomeInput ? await readGenomeInput(command.input, signal)
       : await readInput(command.input, signal, attachmentInput ? ATTACHMENT_LIMITS.inputBytes : command.type === 'fit-stability' ? INACTIVATION_LIMITS.bytes : proteinInput ? PROTEIN_STRUCTURE_LIMITS.referenceBytes
         : archiveInput ? WORKFLOW_RESULTS_LIMITS.bytes : COMMAND_LIMITS.bytes, command.type === 'replay-experiment');
@@ -1334,6 +1394,9 @@ export async function executeWorkflowCommand(command: Exclude<WorkflowCommand, {
         interpretation: 'Saved a new unexecuted recipe with explicitly selected captured sources. Original inputs and reference bytes are retained; no commands ran and no numerical results were verified.' };
     }
     const request: TerminalResearchRequest = command.type === 'inspect' || command.type === 'inspect-genomes' || command.type === 'inspect-mosaic' || command.type === 'inspect-protein-reference' || command.type === 'replay-results' || command.type === 'inspect-results' || command.type === 'fit-growth' || command.type === 'fit-pfu-growth' || command.type === 'fit-stability' ? { type: command.type, content }
+      : command.type === 'inspect-signature' ? { type: 'inspect-signature', content, contentIds: command.contentIds, options: command.options }
+      : command.type === 'analyze-signature' ? { type: 'analyze-signature', content, contentIds: command.contentIds, options: command.options,
+        outputFormat: command.output === undefined ? 'none' : command.outputFormat }
       : command.type === 'analyze-attachment' || command.type === 'analyze-excision' ? { type: command.type, content, options: command.options }
       : command.type === 'inspect-rna' ? { type: 'inspect-rna', content, contentId: command.contentId, geneId: command.geneId }
       : command.type === 'analyze-rna' ? { type: 'analyze-rna', content, contentId: command.contentId, geneId: command.geneId,
@@ -1349,6 +1412,26 @@ export async function executeWorkflowCommand(command: Exclude<WorkflowCommand, {
         ...(command.allResults ? { captureResults: true } : {}) };
     const result = await runTerminalResearchWorker(request, signal, runtime.onProgress, runtime.createWorker);
     abort(signal);
+    if (result.type === 'signature-inspected') return result.report;
+    if (result.type === 'signature-analyzed') {
+      if (command.type !== 'analyze-signature') throw new Error('Unexpected genomic signature result.');
+      const record = await parseAnalysisRecord(result.recordJson);
+      abort(signal);
+      const pca = record.fields.pca.kind === 'sequence-score' ? record.fields.pca.value as unknown as PCAResult : null;
+      if (command.output !== undefined) {
+        if (result.exportText === null) throw new Error('The requested genomic signature export was not returned.');
+        await writeNewOutput(command.output, result.exportText, signal);
+      }
+      return { format: 'phage-explorer-genomic-signature-analysis', version: 1, headless: true,
+        inputFileSha256: result.inputFileSha256, requestSha256: result.requestSha256,
+        method: record.method, parameters: record.parameters, cacheKey: record.cacheKey, resultId: record.resultId,
+        inputs: record.inputs.map(({ id, accession, source, sha256 }) => ({ id, accession, source, sha256 })),
+        summary: { genomes: record.inputs.length, projectedGenomes: pca?.projections.length ?? 0,
+          excludedPhageIds: record.fields.exclusions.value, eigenvalues: pca?.eigenvalues ?? [],
+          varianceExplained: pca?.varianceExplained ?? [], totalVariance: pca?.totalVariance ?? null,
+          unavailableReason: record.fields.pca.kind === 'unavailable' ? record.fields.pca.missingInputs : null },
+        interpretation: 'Fresh sequence-derived k-mer PCA and complete-frequency neighbor rankings from the selected captured cohort. This is not numerical replay verification or a claim of homology, taxonomy or phenotype. JSON retains the full replayable experiment; TSV, matrix TSV and FASTA are derived exports.' };
+    }
     if (result.type === 'attachment-analyzed') {
       if (command.type !== 'analyze-attachment' && command.type !== 'analyze-excision') throw new Error('Unexpected attachment/excision result.');
       const record = await parseAnalysisRecord(result.recordJson);

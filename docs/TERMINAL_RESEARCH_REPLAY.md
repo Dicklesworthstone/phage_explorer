@@ -282,3 +282,66 @@ for success, 1 for failure, 124 for timeout, 130 for SIGINT and 143 for SIGTERM.
 
 This adds unattended numerical replay, not arbitrary keyboard macros, interactive
 TUI restoration, repeat-backend portability or predictive biological validation.
+
+## Create genomic signature PCA from local genomes
+
+The native workflow command can create a fresh sequence-backed PCA directly from
+a local multi-record FASTA, GenBank, embedded-FASTA GFF3 or portable genome bundle.
+The existing bounded genome reader also accepts gzip input, including a gzip
+stream without a filename extension. No catalog or browser result is required.
+
+```bash
+phage-explorer workflow inspect-signature --input cohort.fa --k 4
+phage-explorer workflow analyze-signature --input cohort.fa --k 4 \
+  --reverse-complement true --components 3 --output cohort-pca.json
+phage-explorer workflow analyze-signature --input cohort.fa --k 4 \
+  --format tsv --output cohort-neighbors.tsv
+phage-explorer workflow analyze-signature --input cohort.fa --k 4 \
+  --format matrix --output cohort-frequencies.tsv
+phage-explorer workflow analyze-signature --input cohort.fa --k 4 \
+  --format fasta --output cohort-originals.fasta
+```
+
+With no `--records`, every captured input genome is selected. To select a cohort
+from a larger source bundle, pass `--records CONTENT_ID,CONTENT_ID,CONTENT_ID,...`
+using complete identifiers from `inspect-genomes`. Repeated, missing and stale
+identifiers are rejected. The importer and shared PCA source/work limits apply;
+the command never samples a larger cohort to fit those limits.
+
+`inspect-signature` reports selected identities, source lengths, resolved settings
+and whether at least three sources contain a resolved k-mer. It does not fit PCA.
+`analyze-signature` computes normalized k-mer frequencies, a deterministic
+sequence-backed PCA and complete full-frequency neighbor rankings in its owned
+worker. The defaults are k=4, reverse complements enabled, three components,
+100 eigensolver sweeps and tolerance 1e-8. Use `--max-iterations` and
+`--tolerance` for explicit solver settings. Ambiguous-base windows are excluded
+from counts. A genome with no counted k-mers remains in the result and exports
+as an exclusion; fewer than three usable genomes yields an unavailable projection.
+
+JSON contains the complete portable experiment and can be reopened with
+`replay-experiment` or the browser PCA panel. The `tsv` format reports every
+genome and directed neighbor; `matrix` is a TSV of every k-mer frequency, mean
+and loading; `fasta` exports every exact captured sequence. Only JSON preserves
+the entire replayable analysis. Reports printed to stdout contain metadata and
+fit summaries rather than the raw sequences. Destinations use exclusive creation,
+and a declared `--format` requires `--output`.
+
+### Reuse a PCA cohort as a recipe
+
+A version-1 command plan may use canonical action `overlay.genomicSignaturePCA`
+with parameters `{contentIds, options}`. `contentIds` contains the distinct
+captured cohort identifiers. `options` must explicitly contain `k`,
+`includeReverseComplement`, `numComponents`, `maxIterations` and `tolerance`.
+The ordinary `record`, `replay` and complete-results commands execute this action
+through the same producer as direct native analysis.
+
+`rebind-plan` maps all cohort identifiers simultaneously while retaining the
+exact settings. Replacement sources must already be captured in the input bundle,
+and mappings that collapse distinct cohort members are rejected. The output is an
+unexecuted plan; recording it computes a new baseline. The old plan, command tape
+and numerical result remain unchanged. A `research.replayExperiment` command
+continues to verify its fixed captured experiment and does not become a
+source-rebindable PCA recipe.
+
+The native commands and source-bound workflow support do not add a graphical
+terminal PCA scatter plot or an interactive terminal cohort editor.

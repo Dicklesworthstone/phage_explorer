@@ -3472,6 +3472,50 @@ research replay recomputes the full source-bound result. TSV retains both full
 distance matrices, original observations, group/block assignments, metadata,
 attribution and exclusions. Existing CLR/NMF analysis remains separately available.
 
+#### Plot the sample communities with Hellinger ordination
+
+In **Compare sample communities**, request two or three Hellinger axes before
+computing the comparison. The accepted result includes a sample plot, labeled
+axis pairs and a complete coordinate table. Changing the draft controls does
+not relabel an accepted plot or alter its exports. Reopening a saved comparison
+restores its captured settings and recomputes the geometry.
+
+For native analysis, add both declarations to the comparison parameter file:
+
+```json
+{
+  "groupField": "habitat",
+  "permutationBlock": null,
+  "permutations": 199,
+  "seed": 42,
+  "ordinationMetric": "hellinger",
+  "ordinationDimensions": 3
+}
+```
+
+Use the same `abundance compare` and `abundance replay` commands shown above.
+The interactive terminal comparison view includes axis summaries and every
+sample coordinate. Omitting both ordination declarations preserves the exact
+version-1 comparison; requesting them produces version 2. Both versions remain
+supported by standalone replay and complete TSV export.
+
+The ordination uses the exact retained samples and taxa from the distance
+calculation. It centers square-root sample-relative abundances, uses sample
+covariance with denominator n−1, and does not standardize taxa. Records retain
+every requested coordinate, loading, mean and covariance eigenvalue, along with
+the sample/taxon order and solver settings. Inertia fractions use total
+variation across all dimensions; residual inertia reports variation omitted
+by the requested axes. A plot showing two axes can omit further variation even
+when three axes were computed.
+
+Lower-rank data receive explicit zero axes. When the samples have no compositional
+variation, all coordinates and inertia are zero and explained fractions are
+unavailable. The plot represents Hellinger geometry; the Bray–Curtis matrix stays
+a separate descriptive output. Ordination does not change the optional group
+test, and visual separation alone does not establish a group effect or ecological
+interaction. Complete JSON and TSV preserve the geometry together with the
+original observations, metadata and exclusions.
+
 ### Analyze abundance within declared study blocks
 
 The **Abundance Associations & Niche Factors** workspace can restrict association

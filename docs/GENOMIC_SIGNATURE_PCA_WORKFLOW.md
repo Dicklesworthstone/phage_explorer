@@ -67,6 +67,44 @@ phage-explorer workflow replay-experiment --input genomic-signature-pca.json \
 From a source checkout, use `bun run workflow` in place of
 `phage-explorer workflow`. Output destinations must be new files.
 
+## Create and reuse a cohort analysis
+
+The **Saved research workflows** workspace now offers **Record genomic signature
+PCA**. Select an explicit set of imported genomes and all effective settings:
+k-mer length, reverse-complement inclusion, component count, solver sweeps and
+relative tolerance. **Run and record genomic signature PCA** captures the sources
+and result in the active recording. **Add genomic signature PCA to plan** appends
+the same source-bound command to an editable plan. Newly imported genomes must
+first be captured in that plan.
+
+Use the existing recipe-rebinding controls to select replacement cohort members,
+review affected steps, and accept a separately named unexecuted plan. Computing
+it creates a fresh baseline. Earlier recordings and accepted numerical results
+retain their original sources and settings. Exported complete analysis JSON also
+opens in the standalone PCA panel.
+
+The native command can produce a new experiment directly from local genomes:
+
+```bash
+phage-explorer workflow inspect-signature --input cohort.fa --k 4
+phage-explorer workflow analyze-signature --input cohort.fa --k 4 \
+  --reverse-complement true --components 3 --output cohort-pca.json
+phage-explorer workflow analyze-signature --input cohort.fa --k 4 \
+  --format matrix --output cohort-frequencies.tsv
+```
+
+These commands support the existing FASTA, GenBank, embedded-FASTA GFF3 and
+portable genome-bundle importer, including bounded gzip input. Select a subset
+with `--records` and complete content IDs from `inspect-genomes`. The default
+uses all captured input genomes. The other export formats are `json`, `tsv`
+(projections and neighbors), and `fasta` (exact original DNA). Inspection reports
+coverage without fitting; production computes in the owned worker. Numerical
+verification remains the separate `replay-experiment` operation.
+
+[Native command details](TERMINAL_RESEARCH_REPLAY.md#create-genomic-signature-pca-from-local-genomes)
+include explicit solver settings and output rules. The native producer and
+headless plan runner do not add an interactive terminal PCA cohort editor.
+
 ## Numerical contract and limits
 
 Method `sequence-genomic-signature-pca`, version 1, counts resolved A/C/G/T
@@ -102,6 +140,6 @@ degenerate cohorts, exclusions, complete replay, bounded inputs/outputs and
 rehashed changes to both sources and numerical results. Worker tests verify
 transport of the full experiment and typed arrays. The browser journey saves a
 real computed cohort, reopens it without a repository, checks unchanged exports,
-and rejects altered and cancelled late results. It also reproduces the complete
-browser result through the native Bun command and opens a one-component record
-with its second display axis explicitly unfitted.
+and rejects altered and cancelled late results. It also includes assertions for replaying the complete
+browser result through native Bun and opening a one-component record with its
+second display axis explicitly unfitted.

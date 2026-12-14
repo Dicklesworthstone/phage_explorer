@@ -32,6 +32,62 @@ import { ATTACHMENT_LIMITS, ATTACHMENT_RECONSTRUCTION_METHOD, PROPHAGE_EXCISION_
   validateAttachmentInput, validateProphageExcisionInput, resolveAttachmentOptions,
   type AttachmentOptions, type AttachmentReconstructionInput, type ProphageExcisionInput,
   type AttachmentReconstructionResult, type ProphageExcisionResult } from '../../core/src/analysis/prophage-excision';
+import { resolveGenomicSignatureOptions, exportGenomicSignatureTsv, exportGenomicSignatureMatrixTsv, exportGenomicSignatureFasta,
+  type GenomicSignatureExperiment, type GenomicSignatureOptions,
+  type ResolvedGenomicSignatureSource } from '../../core/src/analysis/genomic-signature-experiment';
+
+export type TerminalGenomicSignatureFormat = 'none' | 'json' | 'tsv' | 'matrix' | 'fasta';
+export interface TerminalGenomicSignatureInspection {
+  format: 'phage-explorer-genomic-signature-inspection'; version: 1; headless: true;
+  inputFileSha256: string; options: GenomicSignatureOptions; contentIds: string[];
+  genomes: Array<TerminalGenomeSummary & { id: number; name: string; hasCountedKmers: boolean }>;
+  usableGenomes: number; canFit: boolean;
+  interpretation: string;
+}
+/** Source-only preparation is shared by the parent and its owned worker. It
+ * resolves the explicit cohort, byte/work bounds and all settings before a fit.
+ */
+export async function prepareTerminalGenomicSignature(request: Extract<TerminalResearchRequest, { type: 'inspect-signature' | 'analyze-signature' }>,
+  signal?: AbortSignal): Promise<{ inspection: TerminalGenomicSignatureInspection; sources: ResolvedGenomicSignatureSource[] }> {
+  signal?.throwIfAborted();
+  const { importLocalGenomes } = await import('../../core/src/genome-import');
+  const { researchGenomicSignatureParameters, researchGenomicSignatureSources } = await import('../../web/src/keyboard/ResearchWorkflow');
+  const { genomes } = await importLocalGenomes({ name: 'workflow-input', text: request.content });
+  signal?.throwIfAborted();
+  const parameters = researchGenomicSignatureParameters(request.contentIds ?? genomes.map(genome => genome.phage.localGenome!.contentId), request.options);
+  const sources = researchGenomicSignatureSources(genomes, parameters);
+  const counted = new RegExp(`[ACGT]{${parameters.options.k}}`, 'i');
+  const inventory = sources.map(source => ({ ...genomeSummary(genomes.find(genome => genome.phage.id === source.id)!),
+    id: source.id, name: source.name, hasCountedKmers: counted.test(source.sequence) }));
+  const usableGenomes = inventory.filter(genome => genome.hasCountedKmers).length;
+  signal?.throwIfAborted();
+  return { sources, inspection: { format: 'phage-explorer-genomic-signature-inspection', version: 1, headless: true,
+    inputFileSha256: hashText(request.content), options: parameters.options, contentIds: parameters.contentIds,
+    genomes: inventory, usableGenomes, canFit: usableGenomes >= 3,
+    interpretation: 'Inspected the explicit captured cohort and effective settings without fitting PCA. Genomes with no resolved k-mer are retained as exclusions; at least three usable genomes are required for projections. Composition similarity does not establish homology, taxonomy or phenotype.' } };
+}
+export function terminalGenomicSignatureRequestSha256(request: Extract<TerminalResearchRequest, { type: 'analyze-signature' }>): string {
+  return hashText(JSON.stringify(analysisJson({ inputFileSha256: hashText(request.content),
+    contentIds: request.contentIds, options: request.options, outputFormat: request.outputFormat })));
+}
+/** Rendering only, after the complete AnalysisRecord and submitted source
+ * binding have been checked. This does not refit or independently verify PCA.
+ * It checks that exported bytes represent the same accepted worker record.
+ */
+export function terminalGenomicSignatureExport(record: AnalysisRecord, sources: ResolvedGenomicSignatureSource[],
+  options: GenomicSignatureOptions, format: TerminalGenomicSignatureFormat): string | null {
+  if (format === 'none') return null;
+  if (format === 'json') return serializeAnalysisRecord(record);
+  const experiment: GenomicSignatureExperiment = { sources, options, record,
+    vectors: record.fields.frequencies.value as unknown as GenomicSignatureExperiment['vectors'],
+    sourceIdentities: record.fields.sourceIdentities.value as unknown as GenomicSignatureExperiment['sourceIdentities'],
+    result: record.fields.pca.kind === 'unavailable' ? null : record.fields.pca.value as unknown as GenomicSignatureExperiment['result'],
+    neighborhoods: record.fields.neighborhoods.value as unknown as GenomicSignatureExperiment['neighborhoods'],
+    excludedPhageIds: record.fields.exclusions.value as unknown as number[],
+    unavailableReason: record.fields.pca.kind === 'unavailable' ? record.fields.pca.missingInputs?.[0] ?? null : null };
+  return format === 'tsv' ? exportGenomicSignatureTsv(experiment)
+    : format === 'matrix' ? exportGenomicSignatureMatrixTsv(experiment) : exportGenomicSignatureFasta(experiment);
+}
 
 export type TerminalAttachmentInput = AttachmentReconstructionInput | ProphageExcisionInput;
 export function parseTerminalAttachmentInput(request: { type: 'analyze-attachment' | 'analyze-excision'; content: string }): TerminalAttachmentInput {
@@ -553,6 +609,8 @@ export function terminalExactRepeatRecordMatches(record: AnalysisRecord, source:
   });
 }
 export type TerminalResearchRequest = { type: 'fit-growth'; content: string } |
+  { type: 'inspect-signature'; content: string; contentIds: string[] | null; options: GenomicSignatureOptions } |
+  { type: 'analyze-signature'; content: string; contentIds: string[] | null; options: GenomicSignatureOptions; outputFormat: TerminalGenomicSignatureFormat } |
   { type: 'analyze-hgt'; content: string; options: HGTOptions } |
   { type: 'analyze-exact-repeat-source'; content: string; options: ExactRepeatOptions } |
   { type: 'analyze-attachment'; content: string; options: AttachmentOptions } |
@@ -576,6 +634,8 @@ export type TerminalResearchRequest = { type: 'fit-growth'; content: string } |
   { type: 'replay'; content: string; repetitions: number; exportAnalysis: boolean; captureResults?: boolean } |
   { type: 'replay-experiment'; content: string; outputFormat: 'none' | 'json' | 'tsv' | 'fasta' };
 export type TerminalResearchResult = { type: 'growth-fitted'; inputFileSha256: string; recordJson: string } |
+  { type: 'signature-inspected'; report: TerminalGenomicSignatureInspection } |
+  { type: 'signature-analyzed'; inputFileSha256: string; requestSha256: string; recordJson: string; exportText: string | null } |
   { type: 'hgt-analyzed'; inputFileSha256: string; requestSha256: string; recordJson: string } |
   { type: 'exact-repeats-analyzed'; inputFileSha256: string; requestSha256: string; recordJson: string } |
   { type: 'attachment-analyzed'; inputFileSha256: string; requestSha256: string; recordJson: string } |
@@ -603,6 +663,8 @@ export function validateTerminalResearchRequest(value: unknown): asserts value i
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid terminal research request.');
   const request = value as Record<string, unknown>;
   const allowed = request.type === 'inspect' || request.type === 'inspect-genomes' || request.type === 'inspect-mosaic' || request.type === 'inspect-protein-reference' || request.type === 'record' || request.type === 'replay-results' || request.type === 'inspect-results' || request.type === 'fit-growth' || request.type === 'fit-pfu-growth' || request.type === 'fit-stability' ? ['type', 'content']
+    : request.type === 'inspect-signature' ? ['type', 'content', 'contentIds', 'options']
+    : request.type === 'analyze-signature' ? ['type', 'content', 'contentIds', 'options', 'outputFormat']
     : request.type === 'inspect-rna' ? ['type', 'content', 'contentId', 'geneId']
     : request.type === 'analyze-rna' ? ['type', 'content', 'contentId', 'geneId', 'start', 'end', 'strand', 'options']
     : request.type === 'analyze-hgt' || request.type === 'analyze-exact-repeat-source' || request.type === 'analyze-mosaic' || request.type === 'analyze-protein-structure' || request.type === 'analyze-attachment' || request.type === 'analyze-excision' ? ['type', 'content', 'options']
@@ -619,9 +681,20 @@ export function validateTerminalResearchRequest(value: unknown): asserts value i
     : request.type === 'analyze-hgt' ? COMPOSITION_ISLAND_LIMITS.inputBytes
     : ['inspect-protein-reference', 'analyze-protein-structure'].includes(String(request.type)) ? PROTEIN_STRUCTURE_LIMITS.referenceBytes
     : ['replay-results', 'inspect-results', 'extract-result'].includes(String(request.type)) ? WORKFLOW_RESULTS_LIMITS.bytes : COMMAND_LIMITS.bytes;
-  if (!['inspect', 'record', 'replay', 'replay-results', 'inspect-results', 'extract-result', 'replay-experiment', 'inspect-genomes', 'analyze-experiment', 'analyze-hgt', 'analyze-exact-repeat-source', 'inspect-mosaic', 'analyze-mosaic', 'inspect-protein-reference', 'analyze-protein-structure', 'fit-growth', 'fit-pfu-growth', 'fit-stability', 'inspect-rna', 'analyze-rna', 'analyze-attachment', 'analyze-excision'].includes(String(request.type)) || Object.keys(request).sort().join('|') !== allowed.sort().join('|') ||
+  if (!['inspect', 'record', 'replay', 'replay-results', 'inspect-results', 'extract-result', 'replay-experiment', 'inspect-genomes', 'analyze-experiment', 'analyze-hgt', 'analyze-exact-repeat-source', 'inspect-mosaic', 'analyze-mosaic', 'inspect-protein-reference', 'analyze-protein-structure', 'fit-growth', 'fit-pfu-growth', 'fit-stability', 'inspect-rna', 'analyze-rna', 'analyze-attachment', 'analyze-excision', 'inspect-signature', 'analyze-signature'].includes(String(request.type)) || Object.keys(request).sort().join('|') !== allowed.sort().join('|') ||
     typeof request.content !== 'string' || request.content.length > limit || new TextEncoder().encode(request.content).length > limit) {
     throw new Error(`Expected a supported terminal operation and UTF-8 input of at most ${limit / 1024 / 1024} MiB.`);
+  }
+  if (request.type === 'inspect-signature' || request.type === 'analyze-signature') {
+    if (request.contentIds !== null && (!Array.isArray(request.contentIds) || request.contentIds.length < 3 || request.contentIds.length > 256
+      || new Set(request.contentIds).size !== request.contentIds.length
+      || request.contentIds.some(id => typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id)))) {
+      throw new Error('Select 3–256 distinct complete content IDs from inspect-genomes, or null for all captured sources.');
+    }
+    if (!sameJson(request.options, resolveGenomicSignatureOptions(request.options))) throw new Error('Record all effective genomic signature settings explicitly.');
+    if (request.type === 'analyze-signature' && !['none', 'json', 'tsv', 'matrix', 'fasta'].includes(String(request.outputFormat))) {
+      throw new Error('Choose json, tsv, matrix or fasta for genomic signature export.');
+    }
   }
   if (request.type === 'analyze-exact-repeat-source') {
     const source = parseTerminalExactRepeatSource(request.content as string);
@@ -695,6 +768,19 @@ export async function executeTerminalResearchRequest(request: TerminalResearchRe
   progress: (value: ReplayProgress) => void = () => {}): Promise<TerminalResearchResult> {
   validateTerminalResearchRequest(request);
   request = structuredClone(request);
+  if (request.type === 'inspect-signature' || request.type === 'analyze-signature') {
+    const prepared = await prepareTerminalGenomicSignature(request);
+    if (request.type === 'inspect-signature') return { type: 'signature-inspected', report: prepared.inspection };
+    const { createGenomicSignatureExperiment, exportGenomicSignatureTsv, exportGenomicSignatureMatrixTsv, exportGenomicSignatureFasta } =
+      await import('../../core/src/analysis/genomic-signature-experiment');
+    const experiment = await createGenomicSignatureExperiment(prepared.sources, request.options);
+    const recordJson = serializeAnalysisRecord(experiment.record);
+    const exportText = request.outputFormat === 'none' ? null : request.outputFormat === 'json' ? recordJson
+      : request.outputFormat === 'tsv' ? exportGenomicSignatureTsv(experiment)
+        : request.outputFormat === 'matrix' ? exportGenomicSignatureMatrixTsv(experiment) : exportGenomicSignatureFasta(experiment);
+    return { type: 'signature-analyzed', inputFileSha256: prepared.inspection.inputFileSha256,
+      requestSha256: terminalGenomicSignatureRequestSha256(request), recordJson, exportText };
+  }
   if (request.type === 'analyze-hgt') {
     const input = parseCompositionIslandInput(request.content);
     const { createCompositionIslandExperiment } = await import('../../comparison/src/hgt-tracer');

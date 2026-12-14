@@ -6,6 +6,34 @@ All notable changes to [Phage Explorer](https://github.com/Dicklesworthstone/pha
 
 ## Unreleased
 
+### Reusable PCA cohorts and sample-community ordination
+
+- Select explicit content-bound PCA cohorts in saved browser workflows, record
+  every effective setting, and append the same command to editable plans.
+  Rebind a recipe to newly captured genomes while retaining earlier recordings
+  and results. Native plan recording/replay uses the same sequence-backed method.
+  [Workflow adapter](https://github.com/Dicklesworthstone/phage_explorer/commit/4326858f10a63a718c49affe075a00209f10bf4e);
+  [browser authoring](https://github.com/Dicklesworthstone/phage_explorer/commit/da3a997e04372a6755fd851cc3078d081abf6d80).
+- Create a fresh genomic-signature PCA directly from local genomes with
+  `workflow inspect-signature` and `workflow analyze-signature`. Select exact
+  content IDs, set all PCA options and export complete JSON, projection/neighbor
+  TSV, frequency/loading matrix TSV or original FASTA. Matrix exports now include
+  explicit source names, sequence digests and exclusion status.
+  [Command guide](docs/TERMINAL_RESEARCH_REPLAY.md#create-genomic-signature-pca-from-local-genomes);
+  [self-contained matrix export](https://github.com/Dicklesworthstone/phage_explorer/commit/72e9c111e0e907bafafbbedda28c6d911ee916d2).
+- Add opt-in Hellinger sample ordination to abundance comparisons, with two or
+  three axes, complete sample coordinates and taxon loadings, total and omitted
+  inertia, and exact source order. Preserve version-1 records when ordination is
+  omitted. Replay recomputes the complete version-2 geometry and full TSV exports
+  retain it with the original data and metadata.
+  [Ordination producer and native integration](https://github.com/Dicklesworthstone/phage_explorer/commit/757b2f6dee0a70e47f819703209f34506906b721).
+- Display accepted community ordinations with accessible sample selection,
+  equally scaled axes, axis-pair choices, typed group labels and a complete
+  coordinate table. Distinguish draft settings, omitted variation and
+  no-variation results.
+  [Browser ordination](https://github.com/Dicklesworthstone/phage_explorer/commit/d3973844b6560b0972b7b9ed8288c1aecdc69ee1);
+  [usage and interpretation](README.md#plot-the-sample-communities-with-hellinger-ordination).
+
 ### Reuse analysis recipes and preserve complete signature PCA
 
 - Create a separately named, unexecuted plan using explicit simultaneous genome
