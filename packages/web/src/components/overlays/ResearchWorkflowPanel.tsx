@@ -7,6 +7,7 @@ import { ResearchWorkflow, researchPangenomeParameters, researchPhylogenyParamet
   researchMosaicParameters, researchMosaicDataset, researchSpacerParameters, researchSpacerGenome,
   researchRNAParameters, researchRNARequest, researchRNASource, researchNonBParameters, researchNonBRequest,
   researchComparisonParameters, researchSyntenyParameters, researchSyntenyInput,
+  researchGenomicSignatureParameters, researchGenomicSignatureSources,
   readWorkflowResultsFile, type ResearchView } from '../../keyboard/ResearchWorkflow';
 import { workflowResultIndex, type WorkflowResults } from '../../../../core/src/workflow-results';
 import { COMMAND_LIMITS, parseCommandTape, serializeCommandPlan } from '../../../../core/src/command-session';
@@ -14,6 +15,9 @@ import { CODON_REFERENCE_METHOD, inspectCodonReferenceInput, referenceCodonMetho
   type ReferenceCodonAnalysis, type ZeroCountReplacement } from '../../../../core/src/analysis/codon-reference';
 import { EXACT_REPEAT_METHOD, CIRCULAR_EXACT_REPEAT_METHOD, resolveExactRepeatOptions, validateExactRepeatSourceTopology, exactRepeatArmSegments, exportExactRepeatPairsTsv, type ExactRepeatScan } from '../../../../core/src/analysis/exact-repeat-pairs';
 import { GC_SKEW_METHOD, resolveGCSkewOptions, exportGCSkewTsv, type GCSkewWindow } from '../../../../core/src/analysis/gc-skew';
+import { GENOMIC_SIGNATURE_METHOD, GENOMIC_SIGNATURE_LIMITS, type GenomicSignatureOptions,
+  type ResolvedGenomicSignatureSource } from '../../../../core/src/analysis/genomic-signature-experiment';
+import type { PCAResult, SignatureNeighborhood } from '../../../../core/src/analysis/pca';
 import { RNA_PAIRING_METHOD, type RNAStructureAnalysis } from '../../../../core/src/analysis/rna-structure';
 import { DEFAULT_NON_B_DNA_OPTIONS, NON_B_DNA_METHOD, exportNonBDNATsv,
   type NonBDNAOptions, type NonBDNARequest, type NonBDNAAnalysis } from '../../../../core/src/analysis/non-b-dna';
@@ -131,7 +135,7 @@ export function createBrowserResearchWorkflow(selectPhage: (index: number) => Pr
     pangenome: ActionIds.OverlayPangenomeGraph, phylogeny: ActionIds.OverlayPhylodynamics, gcSkew: ActionIds.OverlayGCSkew,
     dotPlot: ActionIds.OverlayDotPlot, comparison: ActionIds.OverlayComparison, digest: ActionIds.OverlayGel, mosaic: ActionIds.OverlayMosaicRadar,
     spacers: ActionIds.OverlayCRISPR, rna: ActionIds.OverlayRNAStructure, synteny: ActionIds.OverlaySynteny, nonB: ActionIds.OverlayNonBDNA,
-    experiment: ActionIds.ResearchReplayExperiment }, {
+    signaturePca: ActionIds.OverlayGenomicSignaturePCA, experiment: ActionIds.ResearchReplayExperiment }, {
     genomes: () => useLocalGenomes.getState().genomes,
     bundle: () => exportLocalGenomeBundle(useLocalGenomes.getState().genomes),
     parseBundle: async (content, signal) => {
@@ -260,6 +264,11 @@ export function createBrowserResearchWorkflow(selectPhage: (index: number) => Pr
     phylogeny: async (source, options, signal) => {
       const result = await runResearchWorker({ type: 'phylogeny', source, options }, signal);
       if (result.type !== 'analysis') throw new Error('Expected pangenome-backed phylogeny evidence.');
+      return result.record;
+    },
+    signaturePca: async (sources, options, signal) => {
+      const result = await runResearchWorker({ type: 'signature-pca', sources, options }, signal);
+      if (result.type !== 'analysis') throw new Error('Expected sequence-backed genomic signature PCA evidence.');
       return result.record;
     },
   });
@@ -478,6 +487,33 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
     } catch { return null; }
   }, [acceptedAnalysis]);
   const [graphIds, setGraphIds] = useState<string[]>([]);
+  const [signatureIds, setSignatureIds] = useState<string[]>([]);
+  const [signatureK, setSignatureK] = useState('4'), [signatureComponents, setSignatureComponents] = useState('3');
+  const [signatureReverse, setSignatureReverse] = useState(true);
+  const [signatureIterations, setSignatureIterations] = useState('100'), [signatureTolerance, setSignatureTolerance] = useState('1e-8');
+  const signatureDraft = useMemo(() => {
+    try {
+      if (![signatureK, signatureComponents, signatureIterations, signatureTolerance].every(value => value.trim())) {
+        throw new Error('Enter every genomic signature PCA setting explicitly.');
+      }
+      const parameters = researchGenomicSignatureParameters(signatureIds, { k: Number(signatureK),
+        includeReverseComplement: signatureReverse, numComponents: Number(signatureComponents),
+        maxIterations: Number(signatureIterations), tolerance: Number(signatureTolerance) });
+      const sources = researchGenomicSignatureSources(genomes, parameters);
+      return { parameters, bases: sources.reduce((sum, source) => sum + source.sequence.length, 0), error: null };
+    } catch (cause) { return { parameters: null, bases: 0, error: cause instanceof Error ? cause.message : String(cause) }; }
+  }, [genomes, signatureIds, signatureK, signatureReverse, signatureComponents, signatureIterations, signatureTolerance]);
+  const signaturePlanSources = !!planReview && signatureIds.every(id => planReview.review.genomes.some(source => source.contentId === id));
+  const signatureResult = useMemo(() => {
+    const record = acceptedAnalysis;
+    if (record?.method.id !== GENOMIC_SIGNATURE_METHOD.id || record.method.version !== GENOMIC_SIGNATURE_METHOD.version) return null;
+    return { record, sources: record.inputs.map(input => input.data as unknown as ResolvedGenomicSignatureSource),
+      options: record.parameters.options as unknown as GenomicSignatureOptions,
+      pca: record.fields.pca.value as unknown as Pick<PCAResult, 'projections' | 'varianceExplained' | 'eigenvalues' | 'totalVariance'> | null,
+      neighborhoods: record.fields.neighborhoods.value as unknown as SignatureNeighborhood[],
+      exclusions: record.fields.exclusions.value as number[],
+      unavailableReason: record.fields.pca.kind === 'unavailable' ? record.fields.pca.missingInputs.join(' ') : null };
+  }, [acceptedAnalysis]);
   const [graphReference, setGraphReference] = useState('');
   const [graphAlignment, setGraphAlignment] = useState<AlignmentGraphOptions['alignment']>('wavefront');
   const [graphNormalization, setGraphNormalization] = useState<'none' | 'strand' | 'circular'>('none');
@@ -951,7 +987,7 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
         run: recordJson => { if (canAppendPlan && planReview) void changePlan({ type: 'plan-edit', content: planReview.content,
           edit: { kind: 'set-step', index: null, actionId: ActionIds.ResearchReplayExperiment, parametersText: JSON.stringify({ recordJson }) } }); } },
     ]} />
-    <p>Compose captured standalone experiments with explicit navigation, complete genome comparisons, annotation-order synteny, RNA pairing intervals, self/pairwise dot plots, restriction digests, mosaic reference similarity, sourced spacer comparisons, GC skew, repeats, reference-backed or illustrative single-genome CDS, multi-genome pangenomes and their linked phylogenies below. Save their private inputs and replay with fresh result verification. Actions in other panels are not recorded automatically. Import required query and reference genomes before starting genome actions; an experiment-only workflow needs no genome import. Nothing is uploaded.</p>
+    <p>Compose captured standalone experiments with explicit navigation, complete genome comparisons, genomic signature PCA, annotation-order synteny, RNA pairing intervals, self/pairwise dot plots, restriction digests, mosaic reference similarity, sourced spacer comparisons, GC skew, repeats, reference-backed or illustrative single-genome CDS, multi-genome pangenomes and their linked phylogenies below. Save their private inputs and replay with fresh result verification. Actions in other panels are not recorded automatically. Import required query and reference genomes before starting genome actions; an experiment-only workflow needs no genome import. Nothing is uploaded.</p>
     <SavedResearchPanel kind="workflow" suggestedName={state.tape.name} disabled={busy || active}
       capture={state.tape.commands.length && !active ? workflow.commands.export : null} restore={restoreLocal} onActivityChange={setLibraryBusy} />
     <label>Workflow name <input value={name} disabled={busy || active} onChange={event => setName(event.target.value)} /></label>
@@ -1392,6 +1428,49 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
       <p>Missing reference families and unsupported CDS remain unavailable, not zero or fabricated scores.
         CAI is a reference-relative sequence score, not expression, host range or infection probability.</p>
     </fieldset>
+    <fieldset disabled={formLocked} style={{ display: 'grid', gap: '.5rem' }}><legend>Record genomic signature PCA</legend>
+      <p>Select 3–256 imported genomes by content identity. The recipe records the entire chosen cohort and every PCA setting.
+        Exact source files stay in the workflow bundle, so the same recipe can be reviewed and rebound to a different cohort.</p>
+      <div style={{ maxHeight: 200, overflowY: 'auto' }}>{genomes.map(source => {
+        const id = source.phage.localGenome!.contentId;
+        const captured = !planReview || active || planReview.review.genomes.some(item => item.contentId === id);
+        return <label key={id} style={{ display: 'block' }}><input type="checkbox"
+          aria-label={`Workflow PCA genome ${source.phage.name} ${id.slice(0, 12)}`} data-pca-source-id={id}
+          checked={signatureIds.includes(id)} disabled={!signatureIds.includes(id) && (!captured || signatureIds.length >= GENOMIC_SIGNATURE_LIMITS.genomes)}
+          onChange={event => setSignatureIds(ids => event.target.checked ? [...ids, id] : ids.filter(value => value !== id))} />
+          {source.phage.name} · {source.sequence.length.toLocaleString()} bp · {id.slice(0, 12)}{!captured && ' · add to captured plan inputs first'}
+        </label>;
+      })}</div>
+      <button type="button" disabled={signatureIds.length === 0} onClick={() => setSignatureIds([])}>Clear PCA cohort</button>
+      <p data-testid="workflow-pca-cohort">{signatureIds.length} genomes selected{signatureDraft.parameters
+        ? ` · ${signatureDraft.bases.toLocaleString()} exact bases · ${4 ** signatureDraft.parameters.options.k} frequency features per genome` : ''}.</p>
+      {signatureIds.some(id => !genomes.some(source => source.phage.localGenome?.contentId === id)) &&
+        <p>Selected sources are no longer imported. Restore them or clear and select the cohort again; missing sources are never silently omitted.</p>}
+      <label>Workflow PCA k-mer length <input id="workflow-pca-k" type="number" min={1} max={GENOMIC_SIGNATURE_LIMITS.maxK}
+        value={signatureK} onChange={event => setSignatureK(event.target.value)} /></label>
+      <label><input id="workflow-pca-reverse" type="checkbox" checked={signatureReverse}
+        onChange={event => setSignatureReverse(event.target.checked)} /> Include reverse complements in workflow PCA</label>
+      <label>Workflow PCA components <input id="workflow-pca-components" type="number" min={1} max={3}
+        value={signatureComponents} onChange={event => setSignatureComponents(event.target.value)} /></label>
+      <label>Workflow PCA maximum solver sweeps <input id="workflow-pca-iterations" type="number" min={1} max={1000}
+        value={signatureIterations} onChange={event => setSignatureIterations(event.target.value)} /></label>
+      <label>Workflow PCA relative tolerance <input id="workflow-pca-tolerance" type="number" min={0} max={1} step="any"
+        value={signatureTolerance} onChange={event => setSignatureTolerance(event.target.value)} /></label>
+      <p>The tolerance must be greater than zero and less than one. Frequencies use all resolved linear k-mer windows;
+        ambiguous bases interrupt windows and input ends are never joined. Reverse-complement inclusion counts both orientations before normalization.
+        PCA centers features without scaling. Neighbor rankings use the complete frequency vectors, independently of the plotted components.</p>
+      {signatureDraft.error && <p>{signatureDraft.error}</p>}
+      {planReview && !active && !signaturePlanSources && <p>Every selected PCA genome must be captured in this plan. Add imported genomes to the editable plan before adding this step.</p>}
+      <button type="button" disabled={busy || !active || !signatureDraft.parameters} onClick={() => {
+        if (busy || !active || !signatureDraft.parameters) return;
+        const task = workflow.commands.dispatch(ActionIds.OverlayGenomicSignaturePCA, analysisJson(signatureDraft.parameters));
+        invoke(() => task);
+      }}>Run and record genomic signature PCA</button>
+      {appendPlanButton('genomic signature PCA', ActionIds.OverlayGenomicSignaturePCA,
+        signatureDraft.parameters && signaturePlanSources ? () => signatureDraft.parameters : null)}
+      <p>Up to 4 MiB of exact inputs and metadata are accepted. Matrix and complete-neighbor work limits may require a smaller cohort or k.
+        Genomes with no counted windows remain explicit exclusions. Composition and projected proximity do not establish function or ancestry.</p>
+    </fieldset>
     <fieldset disabled={formLocked} style={{ display: 'grid', gap: '.5rem' }}><legend>Record a real pangenome experiment</legend>
       <p>Select 2–24 imported genomes by content identity. Each run records its exact reference, alignment model and optional annotated CDS subset; the original inputs are stored once in the workflow bundle.</p>
       <div style={{ maxHeight: 180, overflowY: 'auto' }}>{genomes.map(g => {
@@ -1586,6 +1665,35 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
         </button>)}
         <p>The complete analysis JSON reopens in the synteny workspace. Source rows, ordered roles, every matrix cell and block remain in exports and complete workflow results.</p>
         <details><summary>Annotation comparison coverage and interpretation</summary><ul>{syntenyResult.record.fields.synteny.limitations.map((limitation, index) => <li key={index}>{limitation}</li>)}</ul></details>
+      </section>}
+      {signatureResult && <section aria-label="Recorded genomic signature PCA results">
+        <h4>Accepted genomic signature PCA</h4>
+        <p>{signatureResult.record.fields.pca.coverage.available}/{signatureResult.sources.length} genomes have counted k-mers;
+          {' '}{signatureResult.exclusions.length} excluded. Accepted k: {signatureResult.options.k};
+          {' '}reverse complements: {signatureResult.options.includeReverseComplement ? 'included' : 'excluded'};
+          {' '}components: {signatureResult.options.numComponents}; solver sweeps: {signatureResult.options.maxIterations}; tolerance: {signatureResult.options.tolerance}.</p>
+        {signatureResult.unavailableReason ? <p role="status">{signatureResult.unavailableReason}</p> : <p>
+          Variance explained: {signatureResult.pca!.varianceExplained.map((fraction, index) => `PC${index + 1} ${(100 * fraction).toFixed(2)}%`).join(' · ')}.
+          {' '}Total variance: {signatureResult.pca!.totalVariance.toPrecision(6)}.
+        </p>}
+        <div style={{ overflowX: 'auto' }}><table aria-label="Recorded PCA cohort projections"><thead><tr>
+          <th>Genome</th><th>Content identity</th><th>Bases</th><th>PC1</th><th>PC2</th><th>PC3</th><th>Nearest full-frequency neighbor</th><th>Euclidean distance</th>
+        </tr></thead><tbody>{signatureResult.sources.map(source => {
+          const projection = signatureResult.pca?.projections.find(row => row.phageId === source.id);
+          const neighborhood = signatureResult.neighborhoods.find(row => row.selectedPhageId === source.id);
+          const nearest = neighborhood?.neighbors[0];
+          return <tr key={source.id}><td>{source.name}{signatureResult.exclusions.includes(source.id) && ' · no counted windows'}</td>
+            <td>{source.localContentId?.slice(0, 12) ?? source.accession ?? source.id}</td><td>{source.sequence.length}</td>
+            <td>{projection?.pc1.toPrecision(6) ?? 'Unavailable'}</td>
+            <td>{projection && signatureResult.options.numComponents >= 2 ? projection.pc2.toPrecision(6) : 'Unavailable'}</td>
+            <td>{projection?.pc3?.toPrecision(6) ?? 'Unavailable'}</td>
+            <td>{nearest?.name ?? neighborhood?.unavailableReason ?? 'Unavailable'}</td><td>{nearest?.featureDistance.toPrecision(6) ?? 'Unavailable'}</td>
+          </tr>;
+        })}</tbody></table></div>
+        <p>The accepted cohort and settings stay attached to this result while you edit a new recipe.
+          Export workflow analysis to retain every frequency, loading, projection and neighbor. That JSON also reopens in the genomic signature PCA workspace
+          for the interactive plot, full matrix TSV and exact input FASTA.</p>
+        <details><summary>PCA coverage and interpretation</summary><ul>{signatureResult.record.fields.pca.limitations.map((limitation, index) => <li key={index}>{limitation}</li>)}</ul></details>
       </section>}
       {treeResult && <section aria-label="Recorded phylogeny results">
         <h4>{treeResult.source.name}: accepted unrooted phylogeny</h4>

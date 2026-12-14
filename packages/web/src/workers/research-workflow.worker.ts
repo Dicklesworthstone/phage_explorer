@@ -17,6 +17,7 @@ import type { MosaicDataset, MosaicRadarConfig } from '../../../core/src/analysi
 import type { RNAStructureRequest } from '../../../core/src/analysis/rna-structure-experiment';
 import { executeNonBDNARequest, type NonBDNARequest } from '../../../core/src/analysis/non-b-dna';
 import type { PangenomePhylogenySource, PhylogenyOptions } from '../../../core/src/analysis/aligned-phylogeny';
+import type { GenomicSignatureOptions, ResolvedGenomicSignatureSource } from '../../../core/src/analysis/genomic-signature-experiment';
 import { searchSpacerReferences, createSpacerRecord, type SpacerGenome, type SpacerLibrary,
   type SpacerSearchOptions } from '../../../core/src/analysis/spacer-reference';
 
@@ -32,6 +33,7 @@ export type ResearchWorkerRequest = { type: 'parse'; input: GenomeInput } |
   { type: 'rna'; request: RNAStructureRequest } |
   { type: 'non-b-dna'; request: NonBDNARequest } |
   { type: 'phylogeny'; source: PangenomePhylogenySource; options: PhylogenyOptions } |
+  { type: 'signature-pca'; sources: ResolvedGenomicSignatureSource[]; options: GenomicSignatureOptions } |
   { type: 'spacers'; genome: SpacerGenome; library: SpacerLibrary; options: SpacerSearchOptions } |
   { type: 'mosaic'; dataset: MosaicDataset; options: Required<MosaicRadarConfig> } |
   { type: 'dot-plot'; genome: LocalGenome; comparison: LocalGenome | null; options: { bins: number; window: number } } |
@@ -189,6 +191,10 @@ export async function executeResearchRequest(request: ResearchWorkerRequest): Pr
   if (request.type === 'phylogeny') {
     const { createPangenomePhylogenyExperiment } = await import('../../../core/src/analysis/aligned-phylogeny');
     return { type: 'analysis', record: (await createPangenomePhylogenyExperiment(request.source, request.options)).record };
+  }
+  if (request.type === 'signature-pca') {
+    const { createGenomicSignatureExperiment } = await import('../../../core/src/analysis/genomic-signature-experiment');
+    return { type: 'analysis', record: (await createGenomicSignatureExperiment(request.sources, request.options)).record };
   }
   if (request.type === 'rna') {
     const { executeRNAStructureRequest } = await import('../../../core/src/analysis/rna-structure-experiment');

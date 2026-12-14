@@ -4,7 +4,9 @@ import assert from 'node:assert/strict';
 import createReconciler from 'react-reconciler';
 import { ConcurrentRoot, DefaultEventPriority, NoEventPriority } from 'react-reconciler/constants';
 import { exportLocalGenomeBundle, importLocalGenomes } from '../../../../core/src/genome-import';
-import { parseCommandPlan, serializeCommandPlan } from '../../../../core/src/command-session';
+import { parseCommandPlan, parseCommandTape, serializeCommandPlan } from '../../../../core/src/command-session';
+import { parseAnalysisRecord } from '../../../../core/src/analysis-result';
+import type { PCAResult, SignatureNeighborhood } from '../../../../core/src/analysis/pca';
 import { parseWorkflowResults } from '../../../../core/src/workflow-results';
 import { replayResearchTape } from '../../../../tui/src/research-replay';
 import type { ResearchWorkerRequest } from '../../workers/research-workflow.worker';
@@ -268,5 +270,103 @@ describe('mounted saved-plan input controls', () => {
     const accepted = parseCommandPlan(await downloads.at(-1)!.text());
     assert.equal(accepted.name, 'Keep original source');
     assert.deepEqual(accepted.commands, parseCommandPlan(f.plan).commands);
+  }, 30000);
+
+  it('records a chosen PCA cohort, authors its recipe and rebinds it without relabeling prior results', async () => {
+    const original = await importLocalGenomes({ name: 'composition.fa', text: '>A\nAAAA\n>C\nCCCC\n>G\nGGGG\n>Unresolved\nNNNN\n' });
+    const replacement = await importLocalGenomes({ name: 'replacement.fa', text: '>T\nTTTT\n' });
+    const ids = original.genomes.map(source => source.phage.localGenome!.contentId);
+    useLocalGenomes.setState({ genomes: original.genomes });
+    const fail = (error: unknown) => errors.push(error);
+    root = renderer.createContainer(container, ConcurrentRoot, null, false, null, '', fail, fail, fail, noop, null);
+    await settle(() => { renderer.updateContainerSync(<ResearchWorkflowPanel />, root!, null); renderer.flushSyncWork(); });
+    await click('Start workflow recording');
+    for (const id of ids) await settle(() => invoke(find(node => node.props['data-pca-source-id'] === id), 'onChange', { target: { checked: true } }));
+    for (const [id, value] of [['workflow-pca-k', '1'], ['workflow-pca-components', '3'],
+      ['workflow-pca-iterations', '200'], ['workflow-pca-tolerance', '1e-9']]) {
+      await settle(() => invoke(find(node => node.props.id === id), 'onChange', { target: { value } }));
+    }
+    await settle(() => invoke(find(node => node.props.id === 'workflow-pca-reverse'), 'onChange', { target: { checked: false } }));
+    await click('Run and record genomic signature PCA');
+    await until(() => container.all().some(node => node.props['aria-label'] === 'Recorded genomic signature PCA results'));
+    assert.match(find(node => node.props['aria-label'] === 'Recorded genomic signature PCA results').textContent, /3\/4 genomes.*1 excluded/);
+    const acceptedTable = find(node => node.props['aria-label'] === 'Recorded PCA cohort projections').textContent;
+    assert.match(acceptedTable, /Unresolved.*no counted windows/);
+    await click('Stop workflow recording');
+    await click('Export workflow analysis');
+    const firstRecord = await parseAnalysisRecord(await downloads.at(-1)!.text());
+    const frequencies = firstRecord.fields.frequencies.value as unknown as Array<{ name: string; frequencies: number[] }>;
+    assert.deepEqual(Object.fromEntries(frequencies.map(row => [row.name, row.frequencies])), {
+      A: [1, 0, 0, 0], C: [0, 1, 0, 0], G: [0, 0, 1, 0], Unresolved: [0, 0, 0, 0],
+    });
+    // These three basis vectors have sample covariance eigenvalues 1/2, 1/2, 0.
+    const firstPca = firstRecord.fields.pca.value as unknown as PCAResult;
+    for (const [index, expected] of [.5, .5, 0].entries()) assert(Math.abs(firstPca.eigenvalues[index] - expected) < 1e-9);
+    const neighborhoods = firstRecord.fields.neighborhoods.value as unknown as SignatureNeighborhood[];
+    for (const row of neighborhoods) for (const neighbor of row.neighbors) assert(Math.abs(neighbor.featureDistance - Math.SQRT2) < 1e-12);
+    await click('Export research workflow');
+    const originalTape = await downloads.at(-1)!.text();
+    const expectedParameters = { contentIds: [...ids].sort(), options: {
+      k: 1, includeReverseComplement: false, numComponents: 3, maxIterations: 200, tolerance: 1e-9,
+    } };
+    assert.deepEqual(parseCommandTape(originalTape).commands[0].parameters, expectedParameters);
+
+    await click('Make editable copy of loaded workflow');
+    await until(() => container.all().some(node => node.props['data-testid'] === 'workflow-plan-review'));
+    await click('Add genomic signature PCA to plan');
+    await until(() => find(node => node.props['data-testid'] === 'workflow-plan-review').textContent.includes('2 requested commands'));
+    await click('Export editable command plan');
+    const plan = parseCommandPlan(await downloads.at(-1)!.text());
+    assert.deepEqual(plan.commands, Array.from({ length: 2 }, () => ({ actionId: 'overlay.genomicSignaturePCA', parameters: expectedParameters })));
+    assert(plan.commands.every(command => !Object.hasOwn(command, 'expected')));
+    await click('Compute command plan');
+    await until(() => container.all().some(node => node.props['data-testid'] === 'workflow-plan-output'));
+    const originalOutput = find(node => node.props['aria-label'] === 'Computed plan outputs').textContent;
+    await click('Export all computed results');
+    const originalArchiveText = await downloads.at(-1)!.text(), originalArchive = await parseWorkflowResults(originalArchiveText);
+    assert.deepEqual(originalArchive.records, [firstRecord]);
+
+    await settle(() => useLocalGenomes.setState({ genomes: [...original.genomes, ...replacement.genomes] }));
+    const newId = replacement.genomes[0].phage.localGenome!.contentId;
+    assert.equal(find(node => node.props['data-pca-source-id'] === newId).props.disabled, true, 'New imported sources must first join the plan bundle');
+    await click('Add imported genomes to editable plan');
+    await until(() => find(node => node.props['data-testid'] === 'workflow-plan-status').textContent.includes('Added 1 captured genomes'));
+    await settle(() => invoke(find(node => node.type === 'select' && node.props['data-source-id'] === ids[2]), 'onChange', { target: { value: newId } }));
+    await click('Review new source bindings');
+    await until(() => container.all().some(node => node.props['data-testid'] === 'workflow-plan-bindings-review'));
+    assert.equal(find(node => node.props['aria-label'] === 'Commands with new sources').children.length, 2);
+    assert.equal(find(node => node.props['aria-label'] === 'Computed plan outputs').textContent, originalOutput);
+    await click('Use recipe with new genomes');
+    assert.equal(find(node => node.props['aria-label'] === 'Recorded PCA cohort projections').textContent, acceptedTable);
+    assert.equal(find(node => node.props['aria-label'] === 'Computed plan outputs').textContent, originalOutput);
+    await click('Export all computed results');
+    assert.equal(await downloads.at(-1)!.text(), originalArchiveText, 'Previous complete numerical evidence survives cohort edits');
+    await click('Export research workflow');
+    assert.equal(await downloads.at(-1)!.text(), originalTape, 'Original recorded expectations are unchanged');
+    await click('Export editable command plan');
+    const rebound = parseCommandPlan(await downloads.at(-1)!.text());
+    assert.deepEqual(rebound.commands.map(command => command.parameters), Array.from({ length: 2 }, () => ({
+      ...expectedParameters, contentIds: [ids[0], ids[1], ids[3], newId].sort(),
+    })));
+    await click('Compute command plan');
+    await until(() => find(node => node.props['aria-label'] === 'Computed plan outputs').textContent !== originalOutput);
+    await click('Export all computed results');
+    const freshArchiveText = await downloads.at(-1)!.text(), freshArchive = await parseWorkflowResults(freshArchiveText);
+    const nextRecord = freshArchive.records[0];
+    assert.notEqual(nextRecord.resultId, firstRecord.resultId);
+    assert.deepEqual(nextRecord.inputs.map(input => (input.data as { sequence: string }).sequence).sort(), ['AAAA', 'CCCC', 'NNNN', 'TTTT']);
+    const nextFrequencies = nextRecord.fields.frequencies.value as unknown as typeof frequencies;
+    assert.deepEqual(Object.fromEntries(nextFrequencies.map(row => [row.name, row.frequencies])), {
+      A: [1, 0, 0, 0], C: [0, 1, 0, 0], T: [0, 0, 0, 1], Unresolved: [0, 0, 0, 0],
+    });
+    assert.equal(find(node => node.props['aria-label'] === 'Recorded PCA cohort projections').textContent, acceptedTable,
+      'Computing a separate plan does not relabel the original recorded analysis');
+    await click('Load computed workflow for replay');
+    await until(() => container.all().some(node => node.type === 'button' && node.textContent === 'Replay and verify loaded complete results'));
+    await click('Replay and verify loaded complete results');
+    await until(() => container.all().some(node => node.type === 'button' && node.textContent === 'Export complete workflow results JSON' && !node.props.disabled));
+    assert.equal(find(node => node.props['data-testid'] === 'workflow-result').props['data-result-id'], nextRecord.resultId);
+    await click('Export complete workflow results JSON');
+    assert.equal(await downloads.at(-1)!.text(), freshArchiveText);
   }, 30000);
 });
