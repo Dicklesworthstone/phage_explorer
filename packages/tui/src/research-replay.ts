@@ -18,8 +18,8 @@ const IDS = { view: ActionIds.NavGoto, repeats: ActionIds.OverlayRepeats,
   codons: ActionIds.OverlayCodonAdaptation, pangenome: ActionIds.OverlayPangenomeGraph, phylogeny: ActionIds.OverlayPhylodynamics, gcSkew: ActionIds.OverlayGCSkew,
   dotPlot: ActionIds.OverlayDotPlot, comparison: ActionIds.OverlayComparison, digest: ActionIds.OverlayGel, mosaic: ActionIds.OverlayMosaicRadar,
   spacers: ActionIds.OverlayCRISPR, rna: ActionIds.OverlayRNAStructure, synteny: ActionIds.OverlaySynteny, nonB: ActionIds.OverlayNonBDNA,
-  experiment: ActionIds.ResearchReplayExperiment };
-const SUPPORTED: readonly string[] = [IDS.view, IDS.codons, IDS.pangenome, IDS.phylogeny, IDS.gcSkew, IDS.dotPlot, IDS.comparison, IDS.digest, IDS.mosaic, IDS.spacers, IDS.rna, IDS.synteny, IDS.nonB, IDS.experiment];
+  experiment: ActionIds.ResearchReplayExperiment, signaturePca: ActionIds.OverlayGenomicSignaturePCA };
+const SUPPORTED: readonly string[] = [IDS.view, IDS.codons, IDS.pangenome, IDS.phylogeny, IDS.gcSkew, IDS.dotPlot, IDS.comparison, IDS.digest, IDS.mosaic, IDS.spacers, IDS.rna, IDS.synteny, IDS.nonB, IDS.experiment, IDS.signaturePca];
 const REPEAT_LIMIT = 'Legacy repeat recordings bind a browser transport and kernel implementation. Replay this tape in the browser; terminal execution will not relabel a different backend as verified.';
 export interface ReplayProgress { phase: 'inputs' | 'commands'; completed: number; total: number; actionId: string | null }
 export interface ReplayStep {
@@ -182,6 +182,12 @@ function host(bundle: string | null) {
       const result = await createReferenceCodonExperiment(referenceGenomeFromPhage(genome.phage), genome.sequence, referenceText, options);
       abort(signal); return result.record;
     },
+    signaturePca: async (sources, options, signal) => {
+      abort(signal);
+      const { createGenomicSignatureExperiment } = await import('../../core/src/analysis/genomic-signature-experiment');
+      abort(signal);
+      return (await createGenomicSignatureExperiment(sources, options, signal)).record;
+    },
     pangenome: async (request, signal) => {
       abort(signal);
       const result = await executePangenomeRequest(request);
@@ -275,7 +281,9 @@ export async function rebindResearchPlan(content: string, name: string, bindings
         annotation: old.annotation ? { ...old.annotation, contentId: map(old.annotation.contentId) } : null };
     };
     let updated: CommandValue;
-    if (command.actionId === IDS.pangenome) {
+    if (command.actionId === IDS.signaturePca) {
+      updated = { ...parameters, contentIds: (parameters.contentIds as string[]).map(map).sort() };
+    } else if (command.actionId === IDS.pangenome) {
       updated = analysisJson(graph(command.parameters as unknown as ResearchPangenomeParameters));
     } else if (command.actionId === IDS.phylogeny) {
       updated = { ...parameters, pangenome: analysisJson(graph(parameters.pangenome as unknown as ResearchPangenomeParameters)) };

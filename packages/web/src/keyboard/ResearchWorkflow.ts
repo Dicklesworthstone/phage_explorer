@@ -30,9 +30,15 @@ import { GENOME_COMPARISON_METHOD, GENOME_COMPARISON_LIMITS, resolveGenomeCompar
   type ComparisonGenomeInput, type GenomeComparisonOptions } from '../../../comparison/src/comparison-experiment';
 import { SYNTENY_EXPERIMENT_METHOD, SYNTENY_EXPERIMENT_PARAMETERS, validateSyntenyInput,
   type SyntenyExperimentInput } from '../../../comparison/src/synteny-experiment';
+import { GENOMIC_SIGNATURE_METHOD, GENOMIC_SIGNATURE_LIMITS, resolveGenomicSignatureOptions, validateGenomicSignatureSources,
+  type GenomicSignatureOptions, type ResolvedGenomicSignatureSource } from '../../../core/src/analysis/genomic-signature-experiment';
 
 export interface ResearchView extends LocalGenomeView { geneId: number | null }
-export interface ResearchActionIds { view: string; repeats: string; codons: string; pangenome?: string; phylogeny?: string; gcSkew?: string; dotPlot?: string; comparison?: string; synteny?: string; digest?: string; mosaic?: string; spacers?: string; rna?: string; nonB?: string; experiment?: string }
+export interface ResearchActionIds { view: string; repeats: string; codons: string; pangenome?: string; phylogeny?: string; gcSkew?: string; dotPlot?: string; comparison?: string; synteny?: string; digest?: string; mosaic?: string; spacers?: string; rna?: string; nonB?: string; experiment?: string; signaturePca?: string }
+export interface ResearchGenomicSignatureParameters {
+  contentIds: string[];
+  options: GenomicSignatureOptions;
+}
 export interface ResearchPangenomeParameters {
   contentIds: string[];
   options: AlignmentGraphOptions;
@@ -65,6 +71,7 @@ export interface ResearchEnvironment {
   dotPlot?: (genome: LocalGenome, comparison: LocalGenome | null, options: { bins: number; window: number }, signal: AbortSignal) => Promise<AnalysisRecord>;
   comparison?: (genomeA: ComparisonGenomeInput, genomeB: ComparisonGenomeInput, options: GenomeComparisonOptions, signal: AbortSignal) => Promise<AnalysisRecord>;
   synteny?: (input: SyntenyExperimentInput, signal: AbortSignal) => Promise<AnalysisRecord>;
+  signaturePca?: (sources: ResolvedGenomicSignatureSource[], options: GenomicSignatureOptions, signal: AbortSignal) => Promise<AnalysisRecord>;
   digest?: (genome: LocalGenome, options: RestrictionDigestOptions, signal: AbortSignal) => Promise<AnalysisRecord>;
   mosaic?: (dataset: MosaicDataset, options: Required<MosaicRadarConfig>, signal: AbortSignal) => Promise<AnalysisRecord>;
   spacers?: (genome: SpacerGenome, library: SpacerLibrary, options: SpacerSearchOptions, signal: AbortSignal) => Promise<AnalysisRecord>;
@@ -400,6 +407,57 @@ function integer(value: CommandValue, min: number, max: number): void {
 }
 function geneId(value: CommandValue): void { if (value !== null) integer(value, 1, 50000); }
 /** Resolve all model defaults when recording, rather than letting a future default change replay. */
+/** A source-bound cohort can be reused on new captured genomes without turning
+ * an old numerical result into a new baseline. Every effective setting travels
+ * with the command; fitting and source order remain the shared producer's job.
+ */
+export function researchGenomicSignatureParameters(contentIds: readonly string[],
+  options: Partial<GenomicSignatureOptions> = {}): ResearchGenomicSignatureParameters {
+  const value = { contentIds: [...contentIds].sort(), options: resolveGenomicSignatureOptions(options) };
+  validateResearchGenomicSignature(analysisJson(value));
+  return value;
+}
+export function validateResearchGenomicSignature(value: CommandValue): void {
+  fields(value, ['contentIds', 'options']);
+  if (!Array.isArray(value.contentIds) || value.contentIds.length < 3 || value.contentIds.length > GENOMIC_SIGNATURE_LIMITS.genomes
+    || new Set(value.contentIds).size !== value.contentIds.length) throw new Error('Choose 3–256 distinct content-bound genomes for genomic signature PCA.');
+  value.contentIds.forEach(contentId);
+  const options = resolveGenomicSignatureOptions(value.options);
+  if (!commandValuesEqual(analysisJson(options), value.options)) throw new Error('Record every effective genomic signature PCA setting explicitly.');
+  const dimensions = 4 ** options.k, count = value.contentIds.length;
+  if (count * dimensions > GENOMIC_SIGNATURE_LIMITS.matrixElements || count * (count - 1) * dimensions > GENOMIC_SIGNATURE_LIMITS.neighborOperations) {
+    throw new Error('Genomic signature matrix or complete-neighbor work limit exceeded. Choose fewer genomes or a smaller k.');
+  }
+}
+export function researchGenomicSignatureSources(genomes: readonly LocalGenome[],
+  parameters: ResearchGenomicSignatureParameters): ResolvedGenomicSignatureSource[] {
+  validateResearchGenomicSignature(analysisJson(parameters));
+  return validateGenomicSignatureSources(parameters.contentIds.map(id => {
+    const matches = genomes.filter(genome => genome.phage.localGenome?.contentId === id);
+    if (matches.length !== 1) throw new Error('Select every PCA cohort member exactly once from the captured genome bundle.');
+    const genome = matches[0];
+    return { id: genome.phage.id, name: genome.phage.name, accession: genome.phage.accession,
+      source: 'local', sequence: genome.sequence, host: genome.phage.host, family: genome.phage.family, localContentId: id };
+  }));
+}
+/** Bind a worker's result to its exact submitted cohort, without running PCA on
+ * the UI/transport thread a second time. Full numerical replay remains explicit.
+ */
+export function researchGenomicSignatureRecordMatches(record: AnalysisRecord, sources: readonly ResolvedGenomicSignatureSource[],
+  options: GenomicSignatureOptions): boolean {
+  return commandValuesEqual(analysisJson(record.method), analysisJson(GENOMIC_SIGNATURE_METHOD))
+    && record.inputs.length === sources.length && record.inputs.every((input, index) => input.id === String(sources[index].id)
+      && input.source === sources[index].source && input.accession === sources[index].accession
+      && commandValuesEqual(input.data, analysisJson(sources[index])))
+    && commandValuesEqual(record.parameters, analysisJson({ options, backend: 'typescript-jacobi-f64', normalize: true,
+      covariance: 'centered-sample-n-minus-one', featureScaling: 'none', rowOrder: 'ascending-genome-id',
+      missingKmers: 'exclude-empty-from-fit-and-neighbors', rankingSpace: 'full-kmer-frequencies', metric: 'euclidean' }))
+    && record.seed === null && record.references.length === 0
+    && record.fields.sourceIdentities?.kind === 'sequence-score' && record.fields.frequencies?.kind === 'sequence-score'
+    && (record.fields.pca?.kind === 'sequence-score' || record.fields.pca?.kind === 'unavailable')
+    && record.fields.neighborhoods?.kind === 'sequence-score' && record.fields.exclusions?.kind === 'sequence-score';
+}
+
 export function researchPangenomeParameters(contentIds: readonly string[], options: AlignmentGraphOptions,
   annotation: ResearchPangenomeParameters['annotation'] = null): ResearchPangenomeParameters {
   if (contentIds.length < 2 || contentIds.length > 24) throw new Error('Choose 2–24 distinct content-bound genomes.');
@@ -470,6 +528,11 @@ export function researchCommandSources(ids: ResearchActionIds,
     }
   };
   if (command.actionId === ids.experiment) return sources;
+  if (command.actionId === ids.signaturePca) {
+    const parameters = command.parameters as unknown as ResearchGenomicSignatureParameters;
+    researchGenomicSignatureSources(parameters.contentIds.map(source), parameters);
+    return sources;
+  }
   if (command.actionId === ids.pangenome || command.actionId === ids.phylogeny) {
     const phylogeny = command.actionId === ids.phylogeny;
     const parameters = phylogeny ? (command.parameters as unknown as ResearchPhylogenyParameters).pangenome
@@ -709,6 +772,23 @@ export class ResearchWorkflow {
           throw new Error('CDS adaptation evidence must distinguish counted coding sequences from illustrative host scores.');
         }
         return this.result(record, [genome], signal);
+      },
+    });
+    if ((ids.signaturePca === undefined) !== (environment.signaturePca === undefined)) throw new Error('Genomic signature PCA action and executor must be supplied together.');
+    if (ids.signaturePca !== undefined) adapters.set(ids.signaturePca, {
+      validate: validateResearchGenomicSignature,
+      prepare: async (parameters, signal) => {
+        const values = parameters as unknown as ResearchGenomicSignatureParameters;
+        const genomes = await this.selectedGenomes(values.contentIds, signal);
+        const sources = researchGenomicSignatureSources(genomes, values);
+        const produced = await environment.signaturePca!(structuredClone(sources), structuredClone(values.options), signal);
+        abort(signal);
+        const record = await parseAnalysisRecord(serializeAnalysisRecord(produced));
+        abort(signal);
+        if (!researchGenomicSignatureRecordMatches(record, sources, values.options)) {
+          throw new Error('PCA evidence does not match the captured cohort, complete source metadata, method or settings.');
+        }
+        return this.result(record, genomes, signal);
       },
     });
     if ((ids.pangenome === undefined) !== (environment.pangenome === undefined)) throw new Error('Pangenome action and executor must be supplied together.');
@@ -971,7 +1051,8 @@ export class ResearchWorkflow {
     if (adapters.size !== 3 + Number(ids.pangenome !== undefined) + Number(ids.gcSkew !== undefined)
       + Number(ids.dotPlot !== undefined) + Number(ids.comparison !== undefined) + Number(ids.digest !== undefined) + Number(ids.mosaic !== undefined)
       + Number(ids.spacers !== undefined) + Number(ids.rna !== undefined) + Number(ids.phylogeny !== undefined)
-      + Number(ids.synteny !== undefined) + Number(ids.nonB !== undefined) + Number(ids.experiment !== undefined)) throw new Error('Research actions must use distinct canonical IDs.');
+      + Number(ids.synteny !== undefined) + Number(ids.nonB !== undefined) + Number(ids.experiment !== undefined)
+      + Number(ids.signaturePca !== undefined)) throw new Error('Research actions must use distinct canonical IDs.');
     this.commands = new CommandSession(adapters, (context, signal) => this.validateContext(context, signal));
     this.commands.subscribe(() => {
       this.commandRevision++;
