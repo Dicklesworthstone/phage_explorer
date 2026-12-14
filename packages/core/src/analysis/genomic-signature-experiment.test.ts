@@ -220,6 +220,7 @@ describe('sequence-backed genomic signature experiments', () => {
     expect(table.split('\n').filter(line => line.startsWith('genome\t'))).toHaveLength(3);
     expect(table.split('\n').filter(line => line.startsWith('neighbor\t'))).toHaveLength(6);
     const matrix = exportGenomicSignatureMatrixTsv(experiment);
+    expect(matrix).toContain("'=SUM(1,2)\\tΩ\\nrow");
     expect(matrix).toContain('kmer\tmean\tloading_pc1\tloading_pc2\tloading_pc3\tfrequency_1\tfrequency_2\tfrequency_3');
     expect(matrix.split('\n').find(line => line.startsWith('A\t'))!.split('\t').slice(-3)).toEqual(['1', '0', '0.5']);
     expect(matrix.split('\n').filter(line => /^[ACGT]\t/.test(line))).toHaveLength(4);
@@ -229,6 +230,29 @@ describe('sequence-backed genomic signature experiments', () => {
     expect(fasta.match(/^>/gm)).toHaveLength(3);
     // The original Unicode and controls remain exact in portable JSON.
     expect((await replayGenomicSignatureExperiment(serializeAnalysisRecord(experiment.record))).sources[0].name).toBe(sources[1].name);
+  });
+
+  it('makes a standalone matrix interpretable by source name, exact DNA identity and exclusion status', async () => {
+    const experiment = await createGenomicSignatureExperiment([...fixture(), {
+      id: 4, name: 'Unresolved', accession: 'shared-accession', source: 'local', sequence: 'NNNN',
+    }], options);
+    const lines = exportGenomicSignatureMatrixTsv(experiment).trimEnd().split('\n');
+    const metadata = lines.filter(line => line.startsWith('# genome\t')).map(line => line.split('\t'));
+    expect(metadata.map(row => row.slice(1, 6))).toEqual([
+      ['frequency_1', '1', 'A-only', 'shared-accession', 'local'],
+      ['frequency_2', '2', 'C-only', 'shared-accession', 'catalog'],
+      ['frequency_3', '3', 'Equal A/C', '', 'local'],
+      ['frequency_4', '4', 'Unresolved', 'shared-accession', 'local'],
+    ]);
+    expect(metadata[0][6]).toBe(createHash('sha256').update('AAAA').digest('hex'));
+    expect(metadata[0][7]).toBe('a'.repeat(64));
+    expect(metadata.map(row => row[10])).toEqual(['included', 'included', 'included', 'no-counted-kmers']);
+    const names = new Map(metadata.map(row => [row[1], row[3]]));
+    const headings = lines.find(line => line.startsWith('kmer\t'))!.split('\t');
+    const a = lines.find(line => line.startsWith('A\t'))!.split('\t');
+    const frequencies = Object.fromEntries(headings.flatMap((column, index) => names.has(column)
+      ? [[names.get(column)!, Number(a[index])]] : []));
+    expect(frequencies).toEqual({ 'A-only': 1, 'C-only': 0, 'Equal A/C': 0.5, Unresolved: 0 });
   });
 
   it('integrates complete recomputation and JSON/TSV/FASTA export through the shared analysis dispatcher', async () => {

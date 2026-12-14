@@ -1,6 +1,8 @@
 import { test, expect } from '@playwright/test';
 import { resolve } from 'node:path';
-import { readFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { createServer, loadConfigFromFile, mergeConfig, type InlineConfig } from 'vite';
 
 declare global {
@@ -8,6 +10,7 @@ declare global {
     signatureExperimentFixture: {
       select: (name: string) => void;
       forge: (content: string) => Promise<string>;
+      singleComponent: (content: string) => Promise<string>;
       holdReply: boolean;
       replyPending: boolean;
       releaseReply: () => void;
@@ -22,7 +25,7 @@ const fixtureSource = String.raw`
   import React, { useEffect, useState } from 'react';
   import { createRoot } from 'react-dom/client';
   import { flushSync } from 'react-dom';
-  import { importLocalGenomes, createAnalysisRecord, serializeAnalysisRecord } from '@phage-explorer/core';
+  import { importLocalGenomes, createAnalysisRecord, serializeAnalysisRecord, createGenomicSignatureExperiment } from '@phage-explorer/core';
   import { createLocalGenomeRepository } from '@phage-explorer/db-runtime/local-genomes';
   import { GenomicSignaturePCAOverlay } from './components/overlays/GenomicSignaturePCAOverlay';
   import { OverlayProvider, useOverlay } from './components/overlays/OverlayProvider';
@@ -36,6 +39,12 @@ const fixtureSource = String.raw`
       const record = JSON.parse(content);
       record.fields.pca.value.projections[0].pc1 += 10;
       return serializeAnalysisRecord(await createAnalysisRecord(record));
+    },
+    async singleComponent(content) {
+      const record = JSON.parse(content);
+      const experiment = await createGenomicSignatureExperiment(record.inputs.map(input => input.data),
+        { ...record.parameters.options, numComponents: 1 });
+      return serializeAnalysisRecord(experiment.record);
     },
   };
   const NativeWorker = window.Worker;
@@ -114,6 +123,16 @@ test('complete genomic signature PCA survives source loss and rejects altered or
     expect(original.fields.exclusions.value).toHaveLength(1);
     await expect(evidence).toHaveAttribute('data-result-id', original.resultId);
 
+    // An independent JavaScript engine must reproduce the browser's complete
+    // numerical record, not merely validate a hash produced by the same engine.
+    const nativeInput = info.outputPath('browser-pca.json'), nativeOutput = info.outputPath('native-pca.json');
+    await writeFile(nativeInput, originalText, { flag: 'wx', mode: 0o600 });
+    const native = await promisify(execFile)('bun', [resolve(root, '../../scripts/research-workflow.ts'),
+      'replay-experiment', '--input', nativeInput, '--format', 'json', '--output', nativeOutput],
+    { cwd: root, timeout: 30000, maxBuffer: 1024 * 1024 });
+    expect(JSON.parse(native.stdout)).toMatchObject({ verified: true, resultId: original.resultId });
+    expect(JSON.parse(await readFile(nativeOutput, 'utf8'))).toEqual(original);
+
     const library = overlay.locator('details[aria-label="Saved genomic signature PCA experiments"]');
     await library.locator('summary').click();
     await library.getByLabel('Snapshot name', { exact: true }).fill('Private signature cohort');
@@ -164,6 +183,13 @@ test('complete genomic signature PCA survives source loss and rejects altered or
     const matrix = await readFile(tsvPath!, 'utf8');
     expect(matrix).toContain('AAAA');
     expect(matrix).toContain('Unresolved');
+
+    const single = await page.evaluate(text => window.signatureExperimentFixture.singleComponent(text), originalText);
+    await fileInput.setInputFiles({ name: 'single-component.json', mimeType: 'application/json', buffer: Buffer.from(single) });
+    await expect(evidence).toHaveAttribute('data-result-id', JSON.parse(single).resultId);
+    await expect(overlay).toContainText('PC2 not fitted');
+    await expect(overlay).not.toContainText('NaN');
+    expect(JSON.parse(await exportJson())).toEqual(JSON.parse(single));
     expect(errors).toEqual([]);
   } finally { await server.close(); }
 });

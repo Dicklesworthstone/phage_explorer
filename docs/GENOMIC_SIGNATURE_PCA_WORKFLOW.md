@@ -14,7 +14,7 @@ The **Portable genomic signature experiment** section offers four exports.
 | --- | --- |
 | Complete PCA JSON | Exact original DNA, source metadata and digests, every resolved setting, frequency vectors, means, loadings, eigenvalues, explained variance, projections, neighbor rankings and exclusions |
 | PCA and neighbors TSV | Every source, its projection or unavailable state, and all directed neighbor rankings with full-space and projected distances |
-| Frequencies and loadings TSV | Every k-mer feature, its mean and fitted loadings, and every source's normalized frequency |
+| Frequencies and loadings TSV | Every k-mer feature, mean, loading and normalized frequency, plus a column-to-genome map with names, accessions, exact sequence digests and exclusion status |
 | Original DNA FASTA | All exact captured sequences, including sequences excluded from the fit |
 
 Open **Saved genomic signature PCA experiments on this device**, enter a name,
@@ -102,4 +102,6 @@ degenerate cohorts, exclusions, complete replay, bounded inputs/outputs and
 rehashed changes to both sources and numerical results. Worker tests verify
 transport of the full experiment and typed arrays. The browser journey saves a
 real computed cohort, reopens it without a repository, checks unchanged exports,
-and rejects altered and cancelled late results.
+and rejects altered and cancelled late results. It also reproduces the complete
+browser result through the native Bun command and opens a one-component record
+with its second display axis explicitly unfitted.

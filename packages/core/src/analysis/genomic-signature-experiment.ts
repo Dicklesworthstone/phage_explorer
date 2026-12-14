@@ -252,8 +252,21 @@ export function exportGenomicSignatureTsv(experiment: GenomicSignatureExperiment
 /** Every frequency and published PCA loading, with explicit feature ordering. */
 export function exportGenomicSignatureMatrixTsv(experiment: GenomicSignatureExperiment): string {
   const { result } = experiment;
+  const sources = new Map(experiment.sources.map(source => [source.id, source]));
+  const identities = new Map(experiment.sourceIdentities.map(source => [source.phageId, source]));
+  const fitted = new Set(result?.projections.map(point => point.phageId) ?? []);
+  const excluded = new Set(experiment.excludedPhageIds);
   const lines = ['# ' + GENOMIC_SIGNATURE_METHOD.id + ' v' + GENOMIC_SIGNATURE_METHOD.version + '; result=' + experiment.record.resultId,
-    '# columns frequency_ID refer to exact genome IDs in the experiment; unavailable PCA means/loadings remain blank.',
+    '# columns frequency_ID map to the source metadata below; unavailable PCA means/loadings remain blank.',
+    '# genome_columns\tcolumn\tid\tname\taccession\tsource\tsequence_sha256\tlocal_content_id\tlength_bp\tgc_fraction\tfit_status',
+    ...experiment.vectors.map(vector => {
+      const source = sources.get(vector.phageId)!;
+      return ['# genome', 'frequency_' + vector.phageId, vector.phageId, source.name, source.accession,
+        source.source, identities.get(vector.phageId)!.sequenceSha256, source.localContentId,
+        vector.genomeLength, vector.gcContent,
+        excluded.has(vector.phageId) ? 'no-counted-kmers' : fitted.has(vector.phageId) ? 'included' : 'unavailable']
+        .map(cell).join('\t');
+    }),
     ['kmer', 'mean', ...Array.from({ length: result?.loadings.length ?? experiment.options.numComponents }, (_, i) => 'loading_pc' + (i + 1)),
       ...experiment.vectors.map(vector => 'frequency_' + vector.phageId)].join('\t')];
   const components = result?.loadings.length ?? experiment.options.numComponents;
