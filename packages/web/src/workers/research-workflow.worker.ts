@@ -3,7 +3,7 @@ import { importLocalGenomes, type GenomeInput, type LocalGenome, type GenomeImpo
 import { createReferenceCodonExperiment, referenceGenomeFromPhage, type ReferenceCodonOptions } from '../../../core/src/analysis/codon-reference';
 import { parseAnalysisRecord, type AnalysisRecord } from '../../../core/src/analysis-result';
 import { COMMAND_LIMITS, parseCommandTape, serializeCommandPlan, type CommandPlan } from '../../../core/src/command-session';
-import { extendResearchPlanInputs } from '../../../core/src/research-plan-inputs';
+import { extendResearchPlanInputs, type ResearchPlanSourceBinding, type ResearchPlanSourceRebinding } from '../../../core/src/research-plan-inputs';
 import type { ResearchRecordingResult, ResearchTapeInspection } from '../../../tui/src/research-replay';
 import type { ComparisonGenomeInput, GenomeComparisonOptions } from '../../../comparison/src/comparison-experiment';
 import type { SyntenyExperimentInput } from '../../../comparison/src/synteny-experiment';
@@ -27,6 +27,7 @@ export type ResearchWorkerRequest = { type: 'parse'; input: GenomeInput } |
   { type: 'plan-fork'; content: string; name: string } |
   { type: 'plan-edit'; content: string; edit: ResearchPlanEdit } |
   { type: 'plan-add-genomes'; content: string; bundle: string; allowAccessionCollisions: boolean } |
+  { type: 'plan-rebind'; content: string; name: string; bindings: ResearchPlanSourceBinding[] } |
   { type: 'plan-record'; content: string } |
   { type: 'rna'; request: RNAStructureRequest } |
   { type: 'non-b-dna'; request: NonBDNARequest } |
@@ -46,7 +47,8 @@ export type ResearchWorkerRequest = { type: 'parse'; input: GenomeInput } |
 export type ResearchWorkerResult = { type: 'parsed'; result: GenomeImportResult } | { type: 'analysis'; record: AnalysisRecord } |
   { type: 'experiment-inspected'; record: AnalysisRecord; inputSha256: string } |
   { type: 'experiment-replayed'; record: AnalysisRecord; inputSha256: string; exportText: string | null; formats: Array<'json' | 'tsv' | 'fasta'> } |
-  { type: 'plan-reviewed'; plan: CommandPlan; genomes: ResearchTapeInspection['genomes']; inputExtension?: { added: number; duplicates: number } } |
+  { type: 'plan-reviewed'; plan: CommandPlan; genomes: ResearchTapeInspection['genomes']; inputExtension?: { added: number; duplicates: number };
+    sourceRebinding?: Omit<ResearchPlanSourceRebinding, 'plan'> } |
   { type: 'plan-recorded'; result: ResearchRecordingResult & { allResultsJson: string } };
 
 /** Edits never carry output expectations or replace captured input sources. */
@@ -152,6 +154,13 @@ export async function executeResearchRequest(request: ResearchWorkerRequest): Pr
     const extension = await extendResearchPlanInputs(request.content, request.bundle, { allowAccessionCollisions: request.allowAccessionCollisions });
     const reviewed = await reviewPlan(serializeCommandPlan(extension.plan));
     return { ...reviewed, inputExtension: { added: extension.added, duplicates: extension.duplicates } };
+  }
+  if (request.type === 'plan-rebind') {
+    if (Object.keys(request).sort().join('|') !== 'bindings|content|name|type') throw new Error('Invalid plan source binding request.');
+    const { rebindResearchPlan } = await import('../../../tui/src/research-replay');
+    const rebinding = await rebindResearchPlan(request.content, request.name, request.bindings);
+    const reviewed = await reviewPlan(serializeCommandPlan(rebinding.plan));
+    return { ...reviewed, sourceRebinding: { bindings: rebinding.bindings, changedStepIndices: rebinding.changedStepIndices } };
   }
   if (request.type === 'plan-fork') {
     const tape = parseCommandTape(request.content);

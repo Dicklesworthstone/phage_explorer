@@ -291,6 +291,8 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
   const [archiveSaveSource, setArchiveSaveSource] = useState<'' | 'loaded' | 'verified'>('');
   const [planReview, setPlanReview] = useState<ReviewedResearchPlan | null>(null);
   const [extendCollisions, setExtendCollisions] = useState(false);
+  const [rebindName, setRebindName] = useState('');
+  const [rebindTargets, setRebindTargets] = useState<Record<string, string>>({});
   const [planReplacement, setPlanReplacement] = useState<ReviewedResearchPlan | null>(null);
   const [planName, setPlanName] = useState('');
   const [planStepEdit, setPlanStepEdit] = useState<{ index: number | null; actionId: string; parametersText: string } | null>(null);
@@ -654,6 +656,7 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
   };
   const acceptPlan = (next: ReviewedResearchPlan, notice: string) => {
     setPlanReview(next); setPlanReplacement(null); setPlanName(next.review.plan.name); setPlanStepEdit(null);
+    setRebindName(`${next.review.plan.name.slice(0, 106)} (new sources)`); setRebindTargets({});
     setPlanNotice(notice);
   };
   const reviewPlanResponse = (reviewed: ResearchWorkerResult, notice: string, replacement: boolean) => {
@@ -661,7 +664,9 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
     const next = { content: serializeCommandPlan(reviewed.plan), review: reviewed };
     if (replacement && planReview && next.content !== planReview.content) {
       setPlanReplacement(next);
-      setPlanNotice('Replacement reviewed. Choose whether to replace the editable plan. Completed outputs and the loaded recording are unchanged.');
+      setPlanNotice(reviewed.sourceRebinding
+        ? 'New source bindings reviewed. Inspect the affected commands, then choose whether to use the proposed draft. No commands ran.'
+        : 'Replacement reviewed. Choose whether to replace the editable plan. Completed outputs and the loaded recording are unchanged.');
     } else acceptPlan(next, notice);
   };
   const loadPlan = async (source: File | string, signal?: AbortSignal) => {
@@ -694,7 +699,7 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
       if (inputOperation.current === controller) { inputOperation.current = null; setInputBusy(false); }
     }
   };
-  const changePlan = async (request: Extract<ResearchWorkerRequest, { type: 'plan-review' | 'plan-edit' | 'plan-fork' | 'plan-add-genomes' }>, replacement = false) => {
+  const changePlan = async (request: Extract<ResearchWorkerRequest, { type: 'plan-review' | 'plan-edit' | 'plan-fork' | 'plan-add-genomes' | 'plan-rebind' }>, replacement = false) => {
     if (planLocked) return;
     inputOperation.current?.abort(); const controller = new AbortController(); inputOperation.current = controller;
     setInputBusy(true); setError(null); setPlanNotice('Validating the complete proposed draft and its captured inputs…');
@@ -754,6 +759,16 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
       const bundle = exportLocalGenomeBundle(genomes);
       void changePlan({ type: 'plan-add-genomes', content: planReview.content, bundle, allowAccessionCollisions: extendCollisions });
     } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
+  };
+  const reviewPlanBindings = () => {
+    if (planLocked || planDirty || !planReview || inputOperation.current
+      || workflow.commands.getSnapshot().mode !== 'idle') return;
+    const bindings = planReview.review.genomes.flatMap(source => {
+      const target = rebindTargets[source.contentId];
+      return target && target !== source.contentId ? [{ fromContentId: source.contentId, toContentId: target }] : [];
+    });
+    if (!bindings.length) { setError('Choose at least one new genome for the recipe.'); return; }
+    void changePlan({ type: 'plan-rebind', content: planReview.content, name: rebindName, bindings }, true);
   };
   const preparePlanGenomes = async () => {
     if (planLocked || planDirty || !planReview || inputOperation.current
@@ -962,11 +977,24 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
       <p>Forking preserves the original recording and omits its output expectations from the new draft.
         Replaying the original still verifies its original results; computing the edited plan records a separate baseline.</p>
       {planReplacement && <section aria-label="Review plan replacement">
-        <h5>Replace the editable plan?</h5>
+        <h5>{planReplacement.review.sourceRebinding ? 'Use this recipe with new genomes?' : 'Replace the editable plan?'}</h5>
         <p>Current: {planReview?.review.plan.name} · {planReview?.review.plan.commands.length} commands.</p>
         <p>Proposed: {planReplacement.review.plan.name} · {planReplacement.review.plan.commands.length} commands · {planReplacement.review.genomes.length} captured genomes.</p>
+        {planReplacement.review.sourceRebinding && <div data-testid="workflow-plan-bindings-review">
+          <p>These replacements apply together. Original source files, analysis settings and embedded references remain captured. Computing this draft will create new results.</p>
+          <ul aria-label="Reviewed source bindings">{planReplacement.review.sourceRebinding.bindings.map(binding => <li key={binding.fromContentId}>
+            {planReview?.review.genomes.find(source => source.contentId === binding.fromContentId)?.accession}{' '}
+            <code style={{ overflowWrap: 'anywhere' }}>{binding.fromContentId}</code> →{' '}
+            {planReplacement.review.genomes.find(source => source.contentId === binding.toContentId)?.accession}{' '}
+            <code style={{ overflowWrap: 'anywhere' }}>{binding.toContentId}</code>
+          </li>)}</ul>
+          <ol aria-label="Commands with new sources">{planReplacement.review.sourceRebinding.changedStepIndices.map(index => {
+            const command = planReplacement.review.plan.commands[index];
+            return <li key={index}>Step {index + 1}: {ActionRegistry[command.actionId as keyof typeof ActionRegistry]?.title ?? command.actionId}</li>;
+          })}</ol>
+        </div>}
         <button type="button" disabled={busy || active} onClick={() => acceptPlan(planReplacement,
-          'Reviewed replacement installed as an unexecuted draft. The loaded recording and completed outputs are unchanged.')}>Replace editable plan</button>{' '}
+          'Reviewed replacement installed as an unexecuted draft. The loaded recording and completed outputs are unchanged.')}>{planReplacement.review.sourceRebinding ? 'Use recipe with new genomes' : 'Replace editable plan'}</button>{' '}
         <button type="button" disabled={busy || active} onClick={() => { setPlanReplacement(null); setPlanNotice('Kept the current editable plan. The proposed replacement was discarded.'); }}>Keep current plan</button>
       </section>}
       {planReview && <div data-testid="workflow-plan-review">
@@ -989,6 +1017,33 @@ export function ResearchWorkflowPanel({ onSelectPhage }: { onSelectPhage?: (inde
           <button type="button" disabled={planLocked || planDirty || !genomes.length} onClick={extendPlanInputs}>Add imported genomes to editable plan</button>
           <p>{genomes.length} imported genomes available to append. Import or capture additional genomes above before extending this plan.</p>
         </section>
+        <details aria-label="Reuse plan with new genomes">
+          <summary>Reuse these commands with different genomes</summary>
+          <p>Choose a replacement for each source you want to change. Add new genomes to this plan above first.
+            Review the affected commands before accepting the new draft, then compute it to create a new baseline.</p>
+          <fieldset disabled={planLocked || planDirty} style={{ display: 'grid', gap: '.5rem' }}>
+            <legend>Choose new recipe sources</legend>
+            <label>Recipe copy name <input value={rebindName} maxLength={120} onChange={event => setRebindName(event.target.value)} /></label>
+            {planReview.review.genomes.map(source => <label key={source.contentId}>
+              Replace {source.accession} ({source.bases} bases · {source.contentId.slice(0, 12)}){' '}
+              <select value={rebindTargets[source.contentId] ?? ''} data-source-id={source.contentId}
+                aria-label={`New genome for ${source.accession} (${source.contentId.slice(0, 12)})`}
+                onChange={event => {
+                  const target = event.target.value;
+                  setRebindTargets(previous => ({ ...previous, [source.contentId]: target }));
+                }}>
+                <option value="">Keep this source</option>
+                {planReview.review.genomes.filter(target => target.contentId !== source.contentId).map(target =>
+                  <option key={target.contentId} value={target.contentId}>{target.accession} · {target.bases} bases · {target.contentId.slice(0, 12)}</option>)}
+              </select>
+            </label>)}
+            <p>Replacements keep analysis settings and embedded references. Genome-specific CDS selections and intervals need explicit target edits before reuse;
+              review identifies any blocked step. Captured standalone experiments retain their own original inputs.</p>
+            <button type="button" disabled={planLocked || planDirty || !rebindName.trim()
+              || !Object.values(rebindTargets).some(Boolean) || !planReview.review.plan.commands.length}
+              onClick={reviewPlanBindings}>Review new source bindings</button>
+          </fieldset>
+        </details>
         <button type="button" disabled={planLocked || planDirty || !planReview.review.genomes.length} onClick={() => { void preparePlanGenomes(); }}>
           Prepare plan genomes for import
         </button>

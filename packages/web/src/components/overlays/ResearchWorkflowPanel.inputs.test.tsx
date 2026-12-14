@@ -5,6 +5,8 @@ import createReconciler from 'react-reconciler';
 import { ConcurrentRoot, DefaultEventPriority, NoEventPriority } from 'react-reconciler/constants';
 import { exportLocalGenomeBundle, importLocalGenomes } from '../../../../core/src/genome-import';
 import { parseCommandPlan, serializeCommandPlan } from '../../../../core/src/command-session';
+import { parseWorkflowResults } from '../../../../core/src/workflow-results';
+import { replayResearchTape } from '../../../../tui/src/research-replay';
 import type { ResearchWorkerRequest } from '../../workers/research-workflow.worker';
 import { useLocalGenomes } from '../../db/local-genomes';
 import { ResearchWorkflowPanel } from './ResearchWorkflowPanel';
@@ -55,7 +57,7 @@ const config: HostConfig = {
 };
 const renderer = createReconciler(config), RealWorker = globalThis.Worker;
 let container: Node, root: ReturnType<typeof renderer.createContainer> | undefined, errors: unknown[];
-let downloads: Blob[], holdExtension: boolean, heldReplies: Array<() => void>;
+let downloads: Blob[], holdExtension: boolean, holdRebinding: boolean, heldReplies: Array<() => void>;
 let priorGenomes: ReturnType<typeof useLocalGenomes.getState>;
 const originals: Array<{ owner: object; key: string; descriptor?: PropertyDescriptor }> = [];
 function replace(owner: object, key: string, value: unknown) {
@@ -72,7 +74,7 @@ class OwnedWorker {
     this.worker = new RealWorker(url, options);
     this.worker.onmessage = event => {
       const deliver = this.onmessage;
-      if (this.type === 'plan-add-genomes' && holdExtension) heldReplies.push(() => deliver?.(event));
+      if (this.type === 'plan-add-genomes' && holdExtension || this.type === 'plan-rebind' && holdRebinding) heldReplies.push(() => deliver?.(event));
       else deliver?.(event);
     };
     this.worker.onerror = event => this.onerror?.(event);
@@ -98,13 +100,14 @@ function invoke(node: Node, event: string, value: unknown = {}) {
   const fn = node.props[event]; assert.equal(typeof fn, 'function'); (fn as (value: unknown) => void)(value);
 }
 const click = (label: string) => settle(() => invoke(find(node => node.type === 'button' && node.textContent === label), 'onClick'));
-async function setup() {
+async function setup(withNavigation = false) {
   const original = await importLocalGenomes({ name: 'old.fa', text: '\uFEFF>OLD\r\nGGCCGGGG\r\n' });
   const extra = await importLocalGenomes({ name: 'new.fa', text: '>NEW\nAAAAGGGG\n' });
   const contentId = original.genomes[0].phage.localGenome!.contentId;
   const plan = serializeCommandPlan({ format: 'phage-explorer-command-plan', version: 1, name: 'Saved private plan',
     context: { bundle: exportLocalGenomeBundle(original.genomes) },
-    commands: [{ actionId: 'overlay.gcSkew', parameters: { contentId, windowSize: 4, stepSize: 4 } }] });
+    commands: [{ actionId: 'overlay.gcSkew', parameters: { contentId, windowSize: 4, stepSize: 4 } },
+      ...(withNavigation ? [{ actionId: 'nav.goto', parameters: { contentId, geneId: null, viewMode: 'dna', readingFrame: 0, scrollPosition: 4 } }] : [])] });
   useLocalGenomes.setState({ genomes: original.genomes });
   const fail = (error: unknown) => errors.push(error);
   root = renderer.createContainer(container, ConcurrentRoot, null, false, null, '', fail, fail, fail, noop, null);
@@ -119,7 +122,7 @@ async function setup() {
 
 describe('mounted saved-plan input controls', () => {
   beforeEach(() => {
-    errors = []; downloads = []; heldReplies = []; holdExtension = false; container = new Node('root');
+    errors = []; downloads = []; heldReplies = []; holdExtension = false; holdRebinding = false; container = new Node('root');
     priorGenomes = useLocalGenomes.getState();
     replace(globalThis, 'IS_REACT_ACT_ENVIRONMENT', true);
     replace(globalThis, 'window', Object.assign(new EventTarget(), { innerWidth: 1200,
@@ -175,5 +178,95 @@ describe('mounted saved-plan input controls', () => {
     assert.equal(find(node => node.props['aria-label'] === 'Command plan genomes').children.length, 1);
     assert.match(find(node => node.props['data-testid'] === 'workflow-plan-review').textContent, /Newer accepted edit/);
     assert.doesNotMatch(find(node => node.props['data-testid'] === 'workflow-plan-status').textContent, /Added 1 captured genomes/);
+  }, 30000);
+
+  it('previews explicit new sources without execution and computes a separate replayable baseline only after acceptance', async () => {
+    const f = await setup();
+    await click('Compute command plan');
+    await until(() => container.all().some(node => node.props['data-testid'] === 'workflow-plan-output'));
+    const originalOutput = find(node => node.props['aria-label'] === 'Computed plan outputs').textContent;
+    await click('Export computed workflow');
+    const originalTape = await downloads.at(-1)!.text();
+    await settle(() => useLocalGenomes.setState({ genomes: [...f.original.genomes, ...f.extra.genomes] }));
+    await click('Add imported genomes to editable plan');
+    await until(() => find(node => node.props['data-testid'] === 'workflow-plan-status').textContent.includes('Added 1 captured genomes'));
+    await click('Export editable command plan');
+    const originalDraft = parseCommandPlan(await downloads.at(-1)!.text());
+    const oldId = f.original.genomes[0].phage.localGenome!.contentId, newId = f.extra.genomes[0].phage.localGenome!.contentId;
+    await settle(() => invoke(find(node => node.type === 'select' && node.props['data-source-id'] === oldId), 'onChange', { target: { value: newId } }));
+    await click('Review new source bindings');
+    await until(() => container.all().some(node => node.props['data-testid'] === 'workflow-plan-bindings-review'));
+    assert.match(find(node => node.props['aria-label'] === 'Reviewed source bindings').textContent, /OLD.*NEW/);
+    assert.match(find(node => node.props['aria-label'] === 'Commands with new sources').textContent, /Step 1/);
+    assert.equal(find(node => node.props['aria-label'] === 'Computed plan outputs').textContent, originalOutput);
+    assert.equal(find(node => node.props['data-testid'] === 'workflow-plan-review').children[0].textContent,
+      'Saved private plan · 1 requested commands · 2 embedded genomes.');
+    await click('Keep current plan');
+    await click('Export editable command plan');
+    assert.deepEqual(parseCommandPlan(await downloads.at(-1)!.text()), originalDraft);
+    await click('Review new source bindings');
+    await until(() => container.all().some(node => node.props['data-testid'] === 'workflow-plan-bindings-review'));
+    await click('Use recipe with new genomes');
+    await click('Export editable command plan');
+    const rebound = parseCommandPlan(await downloads.at(-1)!.text());
+    assert.equal(rebound.name, 'Saved private plan (new sources)');
+    assert.deepEqual(rebound.commands, [{ actionId: 'overlay.gcSkew', parameters: { contentId: newId, windowSize: 4, stepSize: 4 } }]);
+    assert.deepEqual(rebound.context, originalDraft.context, 'Every captured original survives source rebinding');
+    assert.equal(find(node => node.props['aria-label'] === 'Computed plan outputs').textContent, originalOutput);
+    await click('Export computed workflow');
+    assert.equal(await downloads.at(-1)!.text(), originalTape, 'Old expectations still belong to their original inputs');
+    await click('Compute command plan');
+    await until(() => find(node => node.props['aria-label'] === 'Computed plan outputs').textContent !== originalOutput);
+    await click('Export all computed results');
+    const archiveText = await downloads.at(-1)!.text(), archive = await parseWorkflowResults(archiveText);
+    assert.deepEqual(archive.records[0].fields.windows.value, [
+      { start: 0, end: 4, g: 0, c: 0, resolvedBases: 4, skew: null, cumulative: 0 },
+      { start: 4, end: 8, g: 4, c: 0, resolvedBases: 4, skew: 1, cumulative: 1 },
+    ]);
+    assert.equal((await replayResearchTape(archive.tapeJson, { captureResults: true })).allResultsJson, archiveText);
+    assert.equal(parseCommandPlan(f.plan).name, 'Saved private plan');
+  }, 30000);
+
+  it('keeps the accepted draft and previous result when a coordinate-dependent step blocks source reuse', async () => {
+    const f = await setup(true);
+    await click('Compute command plan');
+    await until(() => container.all().some(node => node.props['data-testid'] === 'workflow-plan-output'));
+    const output = find(node => node.props['aria-label'] === 'Computed plan outputs').textContent;
+    await settle(() => useLocalGenomes.setState({ genomes: [...f.original.genomes, ...f.extra.genomes] }));
+    await click('Add imported genomes to editable plan');
+    await until(() => find(node => node.props['data-testid'] === 'workflow-plan-status').textContent.includes('Added 1 captured genomes'));
+    await click('Export editable command plan');
+    const previous = await downloads.at(-1)!.text();
+    await settle(() => invoke(find(node => node.type === 'select' && node.props['data-source-id'] === f.original.genomes[0].phage.localGenome!.contentId),
+      'onChange', { target: { value: f.extra.genomes[0].phage.localGenome!.contentId } }));
+    await click('Review new source bindings');
+    await until(() => container.all().some(node => node.props.role === 'alert' && node.textContent.includes('Step 2')));
+    assert.equal(container.all().some(node => node.props['data-testid'] === 'workflow-plan-bindings-review'), false);
+    assert.equal(find(node => node.props['aria-label'] === 'Computed plan outputs').textContent, output);
+    await click('Export editable command plan');
+    assert.equal(await downloads.at(-1)!.text(), previous);
+  }, 30000);
+
+  it('ignores a cancelled late source review after a newer accepted edit', async () => {
+    const f = await setup();
+    await settle(() => useLocalGenomes.setState({ genomes: [...f.original.genomes, ...f.extra.genomes] }));
+    await click('Add imported genomes to editable plan');
+    await until(() => find(node => node.props['data-testid'] === 'workflow-plan-status').textContent.includes('Added 1 captured genomes'));
+    await settle(() => invoke(find(node => node.type === 'select' && node.props['data-source-id'] === f.original.genomes[0].phage.localGenome!.contentId),
+      'onChange', { target: { value: f.extra.genomes[0].phage.localGenome!.contentId } }));
+    holdRebinding = true;
+    await click('Review new source bindings');
+    await until(() => heldReplies.length === 1);
+    await click('Cancel current work');
+    const label = find(node => node.type === 'label' && node.textContent === 'Command plan name ');
+    await settle(() => invoke(label.all().find(node => node.type === 'input')!, 'onChange', { target: { value: 'Keep original source' } }));
+    await click('Apply plan name');
+    await until(() => find(node => node.props['data-testid'] === 'workflow-plan-review').textContent.includes('Keep original source'));
+    await settle(() => heldReplies[0]());
+    assert.equal(container.all().some(node => node.props['data-testid'] === 'workflow-plan-bindings-review'), false);
+    await click('Export editable command plan');
+    const accepted = parseCommandPlan(await downloads.at(-1)!.text());
+    assert.equal(accepted.name, 'Keep original source');
+    assert.deepEqual(accepted.commands, parseCommandPlan(f.plan).commands);
   }, 30000);
 });
